@@ -32,10 +32,18 @@ object AlbumArtCache {
     fun extractYoutubeVideoId(rawUrl: String): String? {
         val trimmed = rawUrl.trim()
         if (trimmed.isEmpty()) return null
+        val host = runCatching { Uri.parse(trimmed).host?.lowercase().orEmpty() }.getOrDefault("")
+        val isYoutubeHost = host == "youtu.be" ||
+            host.endsWith(".youtu.be") ||
+            host == "youtube.com" ||
+            host.endsWith(".youtube.com") ||
+            host == "youtube-nocookie.com" ||
+            host.endsWith(".youtube-nocookie.com")
+        if (!isYoutubeHost) return null
         val patterns = listOf(
-            Regex("""(?:v=|/)([0-9A-Za-z_-]{11})(?:[?&/#]|$)"""),
-            Regex("""youtu\.be/([0-9A-Za-z_-]{11})"""),
-            Regex("""shorts/([0-9A-Za-z_-]{11})""")
+            Regex("""[?&]v=([0-9A-Za-z_-]{11})(?:[&#]|$)"""),
+            Regex("""youtu\.be/([0-9A-Za-z_-]{11})(?:[?&/#]|$)"""),
+            Regex("""/(?:shorts|embed|live)/([0-9A-Za-z_-]{11})(?:[?&/#]|$)""")
         )
         for (regex in patterns) {
             val match = regex.find(trimmed)

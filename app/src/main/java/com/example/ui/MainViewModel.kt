@@ -42,9 +42,15 @@ enum class LibraryTab(val title: String) {
 enum class AppDestination {
     LIBRARY,
     PORTAL_DOWNLOADER,
-    EQUALIZER,
     FAVORITES
 }
+
+data class PulseSnackbarMessage(
+    val id: Long = System.nanoTime(),
+    val text: String,
+    val actionLabel: String? = null,
+    val onAction: (() -> Unit)? = null
+)
 
 data class LibraryUiState(
     val allTracks: List<AudioTrack> = emptyList(),
@@ -55,6 +61,7 @@ data class LibraryUiState(
     val folders: List<FolderGroup> = emptyList(),
     val searchQuery: String = "",
     val isScanning: Boolean = false,
+    val hasLoadedOnce: Boolean = false,
     val hasAudioPermission: Boolean = false
 )
 
@@ -68,9 +75,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val downloadManager = DownloadCaptureManager(application)
 
     private val scannedTracks = MutableStateFlow<List<AudioTrack>>(emptyList())
+    private val hiddenTrackUris = MutableStateFlow<Set<String>>(emptySet())
     private val searchQuery = MutableStateFlow("")
     private val isScanning = MutableStateFlow(false)
+    private val hasLoadedOnce = MutableStateFlow(false)
     private val hasAudioPermission = MutableStateFlow(false)
+    private var hasRestoredLastSession = false
 
     private val _selectedTab = MutableStateFlow(LibraryTab.SONGS)
     val selectedTab: StateFlow<LibraryTab> = _selectedTab.asStateFlow()
@@ -78,8 +88,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _currentDestination = MutableStateFlow(AppDestination.LIBRARY)
     val currentDestination: StateFlow<AppDestination> = _currentDestination.asStateFlow()
 
-    private val _statusMessage = MutableStateFlow<String?>(null)
-    val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
+    private val _isEqualizerSheetOpen = MutableStateFlow(false)
+    val isEqualizerSheetOpen: StateFlow<Boolean> = _isEqualizerSheetOpen.asStateFlow()
+
+    private val _requestedAlbumName = MutableStateFlow<String?>(null)
+    val requestedAlbumName: StateFlow<String?> = _requestedAlbumName.asStateFlow()
+
+    private val _snackbarMessage = MutableStateFlow<PulseSnackbarMessage?>(null)
+    val snackbarMessage: StateFlow<PulseSnackbarMessage?> = _snackbarMessage.asStateFlow()
 
     val preferences: StateFlow<PlayerPreferences> = prefsRepo.preferencesFlow.stateIn(
         scope = viewModelScope,
@@ -88,6 +104,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     val playerState: StateFlow<PlayerUiState> = playbackController.uiState
+    val playbackPositionMs: StateFlow<Long> = playbackController.playbackPositionMs
     val equalizerState: StateFlow<EqualizerUiState> = AudioEffectManager.state
     val downloadTasks: StateFlow<List<DownloadTask>> = downloadManager.tasks
 
@@ -105,7 +122,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         repository.playlistTracksFlow,
         searchQuery,
         isScanning,
-        hasAudioPermission
+        hasAudioPermission,
+        hiddenTrackUris,
+        hasLoadedOnce
     ) { args: Array<Any?> ->
         @Suppress("UNCHECKED_CAST")
         val mediaTracks = args[0] as List<AudioTrack>
@@ -120,6 +139,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val query = args[5] as String
         val scanning = args[6] as Boolean
         val permitted = args[7] as Boolean
+        @Suppress("UNCHECKED_CAST")
+        val hidden = args[8] as Set<String>
+        val loadedOnce = args[9] as Boolean
 
         val importedTracks = importedEntities.mapIndexed { idx, entity ->
             AudioTrack(
@@ -140,10 +162,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         val combinedMap = linkedMapOf<String, AudioTrack>()
         mediaTracks.forEach { track ->
-            combinedMap[track.contentUri] = track.copy(isFavorite = track.contentUri in favUris)
+            if (track.contentUri !in hidden) {
+                combinedMap[track.contentUri] = track.copy(isFavorite = track.contentUri in favUris)
+            }
         }
         importedTracks.forEach { track ->
-            if (!combinedMap.containsKey(track.contentUri)) {
+            if (track.contentUri !in hidden && !combinedMap.containsKey(track.contentUri)) {
                 combinedMap[track.contentUri] = track
             }
         }
@@ -175,7 +199,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val albums = allTracks.groupBy { it.album }.map { (albumName, tracks) ->
             AlbumGroup(
                 name = albumName,
-                artist = tracks.firstOrNull()?.artist ?: "Unknown Artist",
+                artist = tracks.firstOrNull()?.artist ?: "Unknown artist",
                 albumArtUri = tracks.firstNotNullOfOrNull { it.albumArtUri },
                 tracks = tracks
             )
@@ -194,6 +218,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             folders = folders,
             searchQuery = query,
             isScanning = scanning,
+            hasLoadedOnce = loadedOnce,
             hasAudioPermission = permitted
         )
     }.stateIn(
@@ -203,6 +228,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     init {
+        playbackController.onSessionPersist = { uris, index, posMs, source ->
+            viewModelScope.launch {
+                prefsRepo.savePlaybackSession(uris, index, posMs, source)
+            }
+        }
+        playbackController.onSessionCleared = {
+            viewModelScope.launch {
+                prefsRepo.clearPlaybackSession()
+            }
+        }
+        playbackController.onFavoriteToggleFromNotification = { trackUri ->
+            viewModelScope.launch {
+                val favs = repository.favoriteUrisFlow.first().toSet()
+                repository.toggleFavorite(trackUri, trackUri in favs)
+            }
+        }
+
         viewModelScope.launch {
             prefsRepo.ensureCleanDspMigration()
             val savedPrefs = prefsRepo.preferencesFlow.first()
@@ -228,6 +270,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+        // Restore last queue, song, and position (paused) once library tracks become available
+        viewModelScope.launch {
+            libraryState.collect { lib ->
+                if (!hasRestoredLastSession && lib.allTracks.isNotEmpty()) {
+                    hasRestoredLastSession = true
+                    val saved = prefsRepo.preferencesFlow.first().savedSession
+                    if (saved.queueUris.isNotEmpty()) {
+                        val byUri = lib.allTracks.associateBy { it.contentUri }
+                        val restoredQueue = saved.queueUris.mapNotNull { byUri[it] }
+                        if (restoredQueue.isNotEmpty()) {
+                            val idx = saved.currentIndex.coerceIn(0, restoredQueue.lastIndex)
+                            playbackController.restorePausedSession(
+                                tracks = restoredQueue,
+                                startIndex = idx,
+                                positionMs = saved.positionMs,
+                                sourceLabel = saved.sourceLabel
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         viewModelScope.launch {
             downloadManager.completedEvents.collect { event ->
                 repository.recordDownload(
@@ -236,25 +301,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     savedUri = event.savedUri,
                     sourceUrl = event.sourceUrl
                 )
-                refreshLibrary()
-                _statusMessage.value = "Saved ${event.fileName} to offline library"
+                refreshLibrary(announceResult = false)
+                showSnackbar("Saved ${event.fileName}")
             }
         }
+    }
+
+    fun showSnackbar(text: String, actionLabel: String? = null, onAction: (() -> Unit)? = null) {
+        _snackbarMessage.value = PulseSnackbarMessage(
+            text = text,
+            actionLabel = actionLabel,
+            onAction = onAction
+        )
+    }
+
+    fun clearSnackbar() {
+        _snackbarMessage.value = null
     }
 
     fun onPermissionUpdated(granted: Boolean) {
         hasAudioPermission.value = granted
         if (granted) {
-            refreshLibrary()
+            refreshLibrary(announceResult = false)
+        } else {
+            hasLoadedOnce.value = true
         }
     }
 
-    fun refreshLibrary() {
+    fun refreshLibrary(announceResult: Boolean = false) {
         viewModelScope.launch {
             isScanning.value = true
             val found = repository.scanDeviceTracks()
             scannedTracks.value = found
+            hasLoadedOnce.value = true
             isScanning.value = false
+            if (announceResult) {
+                val total = libraryState.value.allTracks.size.coerceAtLeast(found.size)
+                showSnackbar("Found $total songs")
+            }
         }
     }
 
@@ -266,7 +350,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (repository.importAudioFile(uri)) count++
             }
             if (count > 0) {
-                _statusMessage.value = "Imported $count audio file(s)"
+                showSnackbar("Imported $count ${if (count == 1) "song" else "songs"}")
             }
         }
     }
@@ -277,6 +361,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun navigateTo(destination: AppDestination) {
         _currentDestination.value = destination
+    }
+
+    fun openEqualizerSheet() {
+        _isEqualizerSheetOpen.value = true
+    }
+
+    fun closeEqualizerSheet() {
+        _isEqualizerSheetOpen.value = false
+    }
+
+    fun openAlbumFromTrack(albumName: String) {
+        _currentDestination.value = AppDestination.LIBRARY
+        _selectedTab.value = LibraryTab.ALBUMS
+        _requestedAlbumName.value = albumName
+    }
+
+    fun clearRequestedAlbum() {
+        _requestedAlbumName.value = null
     }
 
     fun setSearchQuery(query: String) {
@@ -295,17 +397,58 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun cycleAnimationStyle() {
-        val entries = PlayerAnimationStyle.entries
-        val current = preferences.value.animationStyle
-        val next = entries[(current.ordinal + 1) % entries.size]
-        setAnimationStyle(next)
-        _statusMessage.value = "Animation: ${next.label}"
+    fun playTrack(
+        track: AudioTrack,
+        queue: List<AudioTrack>,
+        sourceLabel: String = "Songs"
+    ) {
+        val index = queue.indexOfFirst { it.contentUri == track.contentUri }.coerceAtLeast(0)
+        playbackController.playQueue(queue, index, sourceLabel)
     }
 
-    fun playTrack(track: AudioTrack, queue: List<AudioTrack>) {
-        val index = queue.indexOfFirst { it.contentUri == track.contentUri }.coerceAtLeast(0)
-        playbackController.playQueue(queue, index)
+    fun playNext(track: AudioTrack) {
+        playbackController.playNext(track)
+        showSnackbar("Playing next: ${track.title}")
+    }
+
+    fun addToQueue(track: AudioTrack) {
+        playbackController.addToQueue(track)
+        showSnackbar("Added to queue")
+    }
+
+    fun moveQueueItem(fromIndex: Int, toIndex: Int) {
+        playbackController.moveQueueItem(fromIndex, toIndex)
+    }
+
+    fun removeQueueItemWithUndo(index: Int) {
+        val removed = playbackController.removeQueueItem(index) ?: return
+        val (track, oldIndex) = removed
+        showSnackbar(
+            text = "Removed ${track.title} from queue",
+            actionLabel = "Undo",
+            onAction = { playbackController.reinsertQueueItem(track, oldIndex) }
+        )
+    }
+
+    fun stopAndHideMiniPlayerWithUndo() {
+        if (playbackController.stopAndHide()) {
+            showSnackbar(
+                text = "Playback stopped",
+                actionLabel = "Undo",
+                onAction = { playbackController.restoreStoppedSession() }
+            )
+        }
+    }
+
+    fun removeTrackWithUndo(track: AudioTrack) {
+        hiddenTrackUris.update { it + track.contentUri }
+        showSnackbar(
+            text = "Removed ${track.title}",
+            actionLabel = "Undo",
+            onAction = {
+                hiddenTrackUris.update { it - track.contentUri }
+            }
+        )
     }
 
     fun playSavedDownloadUri(savedUri: String, fileName: String) {
@@ -322,13 +465,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.title.equals(fileName.substringBeforeLast('.'), true)
             }
             if (match != null) {
-                playTrack(match, found)
+                playTrack(match, found, sourceLabel = "Downloads")
             } else {
                 val fallbackTrack = AudioTrack(
                     id = System.currentTimeMillis(),
                     contentUri = savedUri,
                     title = fileName.substringBeforeLast('.'),
-                    artist = "PulseWave Download",
+                    artist = "PulseWave download",
                     album = "PulseWave",
                     folderName = "PulseWave",
                     mimeType = "audio/mpeg",
@@ -337,7 +480,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     albumArtUri = null,
                     dateAddedSec = System.currentTimeMillis() / 1000L
                 )
-                playbackController.playQueue(listOf(fallbackTrack), 0)
+                playbackController.playQueue(listOf(fallbackTrack), 0, sourceLabel = "Downloads")
             }
         }
     }
@@ -366,7 +509,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val id = repository.createPlaylist(name)
             if (id > 0) {
-                _statusMessage.value = "Created playlist \"$name\""
+                showSnackbar("Created playlist \"$name\"")
             }
         }
     }
@@ -380,18 +523,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun deletePlaylist(playlistId: Long) {
         viewModelScope.launch {
             repository.deletePlaylist(playlistId)
-            _statusMessage.value = "Playlist deleted"
+            showSnackbar("Playlist deleted")
         }
     }
 
     fun addTrackToPlaylist(playlistId: Long, playlistName: String, track: AudioTrack) {
         viewModelScope.launch {
             val added = repository.addTrackToPlaylist(playlistId, track.contentUri)
-            _statusMessage.value = if (added) {
-                "Added to \"$playlistName\""
-            } else {
-                "Already in \"$playlistName\""
-            }
+            showSnackbar(if (added) "Added to \"$playlistName\"" else "Already in \"$playlistName\"")
         }
     }
 
@@ -410,7 +549,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun resetEqToClean() {
         AudioEffectManager.resetToCleanBypass()
         persistEqState()
-        _statusMessage.value = "Audio reset to pure clean bypass"
+        showSnackbar("Equalizer reset to flat")
     }
 
     fun setEqBandLevel(bandIndex: Int, levelMb: Int) {
@@ -453,7 +592,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 bassBoost = s.bassBoostStrength,
                 virtualizer = s.virtualizerStrength
             )
-            _statusMessage.value = "Saved EQ preset \"$name\""
+            showSnackbar("Saved preset \"$name\"")
         }
     }
 
@@ -474,10 +613,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 virtualizer = s.virtualizerStrength
             )
         }
-    }
-
-    fun clearStatusMessage() {
-        _statusMessage.value = null
     }
 
     override fun onCleared() {

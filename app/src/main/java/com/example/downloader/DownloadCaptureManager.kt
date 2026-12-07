@@ -26,8 +26,10 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
@@ -89,6 +91,8 @@ class DownloadCaptureManager(private val context: Context) {
                 val reqBuilder = Request.Builder()
                     .url(url)
                     .header("User-Agent", userAgent.ifBlank { "Mozilla/5.0 (Linux; Android 14)" })
+                    .header("Accept", "audio/*, application/octet-stream;q=0.9, */*;q=0.5")
+                    .header("Accept-Encoding", "identity")
                 if (!cookies.isNullOrBlank()) {
                     reqBuilder.header("Cookie", cookies)
                 }
@@ -102,13 +106,34 @@ class DownloadCaptureManager(private val context: Context) {
                     }
                     val body = response.body ?: error("Empty download response")
                     val serverDisposition = response.header("Content-Disposition") ?: contentDisposition
-                    val serverMime = response.header("Content-Type") ?: mimeType ?: "audio/mpeg"
+                    val serverMime = response.header("Content-Type") ?: mimeType
 
-                    // Guard against accidentally saving an HTML webpage/ad instead of audio
-                    if (serverMime.contains("text/html", ignoreCase = true)) {
+                    // Guard against obvious HTML/JSON/image webpages before peeking actual bytes
+                    val lowerMime = serverMime?.lowercase().orEmpty()
+                    if (lowerMime.contains("text/html") ||
+                        lowerMime.contains("application/json") ||
+                        lowerMime.startsWith("image/")
+                    ) {
+                        if (!isExplicitDownload) return@launch
+                        error("Converter returned non-audio content ($lowerMime)")
+                    }
+
+                    // Peek first 32 bytes to verify true audio container format & reject hidden HTML/JSON error pages
+                    val bufferedStream = BufferedInputStream(body.byteStream(), 32 * 1024)
+                    bufferedStream.mark(64)
+                    val headerPeek = ByteArray(32)
+                    val peekRead = bufferedStream.read(headerPeek)
+                    bufferedStream.reset()
+
+                    if (peekRead <= 0) {
+                        error("Downloaded audio stream was empty")
+                    }
+                    if (looksLikeTextOrHtml(headerPeek, peekRead)) {
                         if (!isExplicitDownload) return@launch
                         error("Converter returned a webpage instead of an audio stream")
                     }
+
+                    val detectedFormat = detectAudioFormatFromMagic(headerPeek, peekRead)
 
                     if (!isExplicitDownload) {
                         upsertTask(
@@ -121,25 +146,31 @@ class DownloadCaptureManager(private val context: Context) {
                         )
                     }
 
-                    val rawGuessed = URLUtil.guessFileName(url, serverDisposition, serverMime)
-                    val chosenName = if (!preferredTitle.isNullOrBlank() &&
+                    val rawGuessed = URLUtil.guessFileName(url, serverDisposition, detectedFormat?.mime ?: serverMime)
+                    val preferredBase = preferredTitle?.takeIf { it.isNotBlank() }
+                    val chosenName = if (preferredBase != null &&
                         (rawGuessed.startsWith("download", true) || rawGuessed.length > 80 || !rawGuessed.contains("."))
                     ) {
-                        "$preferredTitle.mp3"
+                        val ext = detectedFormat?.ext ?: extensionFromMime(serverMime)
+                        "$preferredBase.$ext"
                     } else {
                         rawGuessed
                     }
 
-                    val finalName = sanitizeAudioFileName(chosenName, serverMime)
+                    val finalName = sanitizeAudioFileName(
+                        rawName = chosenName,
+                        mimeType = detectedFormat?.mime ?: serverMime,
+                        forcedExt = detectedFormat?.ext
+                    )
                     updateTask(taskId) { it.copy(fileName = finalName) }
 
                     val totalBytes = body.contentLength()
-                    val resolvedMime = normalizeAudioMime(finalName, serverMime)
+                    val resolvedMime = detectedFormat?.mime ?: normalizeAudioMime(finalName, serverMime)
                     val savedUri = writeStreamToMusicMediaStore(
                         fileName = finalName,
                         mimeType = resolvedMime,
                         totalBytes = totalBytes,
-                        inputStream = body.byteStream(),
+                        inputStream = bufferedStream,
                         onProgress = { pct ->
                             updateTask(taskId) { it.copy(progressPercent = pct) }
                         }
@@ -200,10 +231,20 @@ class DownloadCaptureManager(private val context: Context) {
             runCatching {
                 val pureBase64 = base64Payload.substringAfter("base64,", base64Payload)
                 val bytes = Base64.decode(pureBase64, Base64.DEFAULT)
-                val resolvedMime = normalizeAudioMime(finalName, mimeType)
+                if (bytes.isEmpty() || looksLikeTextOrHtml(bytes, bytes.size)) {
+                    error("Captured audio payload was empty or invalid")
+                }
+                val detected = detectAudioFormatFromMagic(bytes, bytes.size)
+                val resolvedName = sanitizeAudioFileName(
+                    rawName = suggestedName ?: "track_${System.currentTimeMillis()}.${detected?.ext ?: "mp3"}",
+                    mimeType = detected?.mime ?: mimeType,
+                    forcedExt = detected?.ext
+                )
+                val resolvedMime = detected?.mime ?: normalizeAudioMime(resolvedName, mimeType)
+                updateTask(taskId) { it.copy(fileName = resolvedName) }
                 val savedUri = bytes.inputStream().use { stream ->
                     writeStreamToMusicMediaStore(
-                        fileName = finalName,
+                        fileName = resolvedName,
                         mimeType = resolvedMime,
                         totalBytes = bytes.size.toLong(),
                         inputStream = stream,
@@ -225,7 +266,7 @@ class DownloadCaptureManager(private val context: Context) {
                 _completedEvents.tryEmit(
                     DownloadCompletedEvent(
                         id = taskId,
-                        fileName = finalName,
+                        fileName = resolvedName,
                         savedUri = savedUri,
                         sourceUrl = "portal-blob"
                     )
@@ -284,14 +325,15 @@ class DownloadCaptureManager(private val context: Context) {
                     out.flush()
                 } ?: error("Failed to open output stream")
 
+                if (downloaded <= 0L) {
+                    error("Downloaded audio stream was empty")
+                }
+
                 val doneValues = ContentValues().apply {
                     put(MediaStore.Audio.Media.IS_PENDING, 0)
                 }
                 resolver.update(itemUri, doneValues, null, null)
-                return itemUri.toString().replace(
-                    "content://media/external_primary/",
-                    "content://media/external/"
-                )
+                return itemUri.toString()
             } catch (t: Throwable) {
                 resolver.delete(itemUri, null, null)
                 throw t
@@ -327,6 +369,10 @@ class DownloadCaptureManager(private val context: Context) {
                 }
                 out.flush()
             }
+            if (downloaded <= 0L) {
+                targetFile.delete()
+                error("Downloaded audio stream was empty")
+            }
             MediaScannerConnection.scanFile(
                 context,
                 arrayOf(targetFile.absolutePath),
@@ -337,24 +383,87 @@ class DownloadCaptureManager(private val context: Context) {
         }
     }
 
-    private fun sanitizeAudioFileName(rawName: String, mimeType: String?): String {
+    private data class DetectedAudioFormat(val ext: String, val mime: String)
+
+    private fun looksLikeTextOrHtml(bytes: ByteArray, length: Int): Boolean {
+        val snippet = String(bytes, 0, length.coerceAtMost(32), Charsets.US_ASCII).trimStart().lowercase()
+        return snippet.startsWith("<!doctype") ||
+            snippet.startsWith("<html") ||
+            snippet.startsWith("<head") ||
+            snippet.startsWith("<script") ||
+            snippet.startsWith("{\"") ||
+            snippet.startsWith("[{\"")
+    }
+
+    private fun detectAudioFormatFromMagic(bytes: ByteArray, length: Int): DetectedAudioFormat? {
+        if (length < 4) return null
+        val b0 = bytes[0].toInt() and 0xFF
+        val b1 = bytes[1].toInt() and 0xFF
+        val b2 = bytes[2].toInt() and 0xFF
+        val b3 = bytes[3].toInt() and 0xFF
+
+        // ID3v2 tag header ("ID3") or raw MPEG audio frame sync (0xFF 0xE0..0xFF)
+        if ((b0 == 0x49 && b1 == 0x44 && b2 == 0x33) || (b0 == 0xFF && (b1 and 0xE0) == 0xE0)) {
+            return DetectedAudioFormat("mp3", "audio/mpeg")
+        }
+        // ISO BMFF / MP4 / M4A ("....ftyp")
+        if (length >= 8 && bytes[4] == 'f'.code.toByte() && bytes[5] == 't'.code.toByte() &&
+            bytes[6] == 'y'.code.toByte() && bytes[7] == 'p'.code.toByte()
+        ) {
+            return DetectedAudioFormat("m4a", "audio/mp4")
+        }
+        // Ogg ("OggS")
+        if (b0 == 0x4F && b1 == 0x67 && b2 == 0x67 && b3 == 0x53) {
+            return DetectedAudioFormat("ogg", "audio/ogg")
+        }
+        // FLAC ("fLaC")
+        if (b0 == 0x66 && b1 == 0x4C && b2 == 0x61 && b3 == 0x43) {
+            return DetectedAudioFormat("flac", "audio/flac")
+        }
+        // WAV ("RIFF....WAVE")
+        if (length >= 12 && b0 == 0x52 && b1 == 0x49 && b2 == 0x46 && b3 == 0x46 &&
+            bytes[8] == 'W'.code.toByte() && bytes[9] == 'A'.code.toByte() &&
+            bytes[10] == 'V'.code.toByte() && bytes[11] == 'E'.code.toByte()
+        ) {
+            return DetectedAudioFormat("wav", "audio/wav")
+        }
+        // Matroska / WebM EBML header (0x1A 0x45 0xDF 0xA3)
+        if (b0 == 0x1A && b1 == 0x45 && b2 == 0xDF && b3 == 0xA3) {
+            return DetectedAudioFormat("webm", "audio/webm")
+        }
+        return null
+    }
+
+    private fun extensionFromMime(mimeType: String?): String {
+        return when {
+            mimeType?.contains("mp4", true) == true || mimeType?.contains("m4a", true) == true || mimeType?.contains("aac", true) == true -> "m4a"
+            mimeType?.contains("webm", true) == true -> "webm"
+            mimeType?.contains("ogg", true) == true || mimeType?.contains("opus", true) == true -> "ogg"
+            mimeType?.contains("wav", true) == true -> "wav"
+            mimeType?.contains("flac", true) == true -> "flac"
+            else -> "mp3"
+        }
+    }
+
+    private fun sanitizeAudioFileName(
+        rawName: String,
+        mimeType: String?,
+        forcedExt: String? = null
+    ): String {
         val cleaned = rawName
             .replace(Regex("[\\\\/:*?\"<>|]"), "_")
             .trim()
-            .ifBlank { "PulseWave_${System.currentTimeMillis()}.mp3" }
+            .ifBlank { "PulseWave_${System.currentTimeMillis()}.${forcedExt ?: "mp3"}" }
+        val base = cleaned.substringBeforeLast('.').ifBlank { "PulseWave_${System.currentTimeMillis()}" }
+        if (forcedExt != null) {
+            return "$base.$forcedExt"
+        }
         val lower = cleaned.lowercase()
         val hasAudioExt = lower.endsWith(".mp3") || lower.endsWith(".m4a") ||
             lower.endsWith(".aac") || lower.endsWith(".ogg") ||
-            lower.endsWith(".wav") || lower.endsWith(".flac")
+            lower.endsWith(".wav") || lower.endsWith(".flac") || lower.endsWith(".webm")
         if (hasAudioExt) return cleaned
-        val base = cleaned.substringBeforeLast('.').ifBlank { "PulseWave_${System.currentTimeMillis()}" }
-        val ext = when {
-            mimeType?.contains("mp4", true) == true || mimeType?.contains("m4a", true) == true -> "m4a"
-            mimeType?.contains("ogg", true) == true -> "ogg"
-            mimeType?.contains("wav", true) == true -> "wav"
-            else -> "mp3"
-        }
-        return "$base.$ext"
+        return "$base.${extensionFromMime(mimeType)}"
     }
 
     private fun normalizeAudioMime(fileName: String, mimeType: String?): String {
@@ -365,6 +474,7 @@ class DownloadCaptureManager(private val context: Context) {
             lower.endsWith(".ogg") -> "audio/ogg"
             lower.endsWith(".wav") -> "audio/wav"
             lower.endsWith(".flac") -> "audio/flac"
+            lower.endsWith(".webm") -> "audio/webm"
             mimeType?.startsWith("audio/") == true -> mimeType
             else -> "audio/mpeg"
         }

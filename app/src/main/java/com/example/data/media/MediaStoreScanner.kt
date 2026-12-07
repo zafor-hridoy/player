@@ -45,7 +45,12 @@ class MediaStoreScanner(private val context: Context) {
         }.toTypedArray()
 
         // Capture all MP3s and music files across the entire device (including Download, WhatsApp, Music, etc.)
-        val selection = "${MediaStore.Audio.Media.MIME_TYPE} LIKE 'audio/%' OR ${MediaStore.Audio.Media.IS_MUSIC} != 0"
+        val baseSelection = "(${MediaStore.Audio.Media.MIME_TYPE} LIKE 'audio/%' OR ${MediaStore.Audio.Media.IS_MUSIC} != 0)"
+        val selection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            "$baseSelection AND ${MediaStore.Audio.Media.IS_PENDING} = 0"
+        } else {
+            baseSelection
+        }
         val sortOrder = "${MediaStore.Audio.Media.DATE_ADDED} DESC"
 
         runCatching {

@@ -2,30 +2,28 @@ package com.example.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-// Dark Mode — Deep Obsidian & Electric Cyan
-val ObsidianBg = Color(0xFF070A0F)
-val ObsidianSurface = Color(0xFF0E141D)
-val ObsidianSurfaceVariant = Color(0xFF151E2B)
-val ObsidianSurfaceHigh = Color(0xFF1C2738)
-val ElectricCyan = Color(0xFF00E5FF)
-val SoftIceCyan = Color(0xFF80F3FF)
-val TealGlow = Color(0xFF00B8D4)
-val IceWhite = Color(0xFFF1F5F9)
-val CoolSlate = Color(0xFF94A3B8)
-val ObsidianBorder = Color(0xFF1E293B)
+// Dark Theme Tokens
+val DarkBg = Color(0xFF0D0F1E)
+val DarkSurface = Color(0xFF161931)
+val DarkSurfaceRaised = Color(0xFF1E2240)
+val DarkOutline = Color(0xFF2A2F55)
+val DarkTextPrimary = Color(0xFFEEF0FF)
+val DarkTextSecondary = Color(0xFF9AA0C8)
+val DarkAccent = Color(0xFF8B7CFF)
+val DarkAccentAlt = Color(0xFF3FE0C5) // Playing & success states only
+val DarkDanger = Color(0xFFFF6B7A)
 
-// Light Mode — Crisp Alabaster & Deep Cyan
-val AlabasterBg = Color(0xFFF6F9FC)
-val AlabasterSurface = Color(0xFFFFFFFF)
-val AlabasterSurfaceVariant = Color(0xFFEAF2F8)
-val AlabasterSurfaceHigh = Color(0xFFDCE9F4)
-val DeepElectricCyan = Color(0xFF0097B2)
-val DeepCyanContainer = Color(0xFFCFF4FC)
-val DeepCyanOnContainer = Color(0xFF003642)
-val InkDark = Color(0xFF0F172A)
-val MutedSlate = Color(0xFF475569)
-val LightBorder = Color(0xFFCBD5E1)
+// Light Theme Tokens
+val LightBg = Color(0xFFF5F6FB)
+val LightSurface = Color(0xFFFFFFFF)
+val LightSurfaceRaised = Color(0xFFEEF0FA)
+val LightOutline = Color(0xFFDDE0F0)
+val LightTextPrimary = Color(0xFF15172E)
+val LightTextSecondary = Color(0xFF5B6085)
+val LightAccent = Color(0xFF5B47F0)
+val LightAccentAlt = Color(0xFF12A890) // Playing & success states only
+val LightDanger = Color(0xFFE0445A)
 
-// Semantic Status
-val EmeraldSuccess = Color(0xFF10B981)
-val CoralError = Color(0xFFF43F5E)
+// Signature Gradient Stops (135°, #8B7CFF -> #3FE0C5)
+val SignatureGradientStart = Color(0xFF8B7CFF)
+val SignatureGradientEnd = Color(0xFF3FE0C5)

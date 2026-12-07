@@ -4,58 +4,86 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
-import android.app.Service
+import android.content.Context
 import android.content.Intent
-import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.media.MediaMetadata
-import android.media.session.MediaSession
-import android.media.session.PlaybackState
-import android.net.Uri
 import android.os.Binder
 import android.os.Build
+import android.os.Bundle
 import android.os.IBinder
-import android.view.KeyEvent
 import androidx.annotation.OptIn
+import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.graphics.drawable.IconCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioTrackBufferSizeProvider
+import androidx.media3.session.CommandButton
+import androidx.media3.session.MediaNotification
+import androidx.media3.session.MediaSession
+import androidx.media3.session.MediaSessionService
+import androidx.media3.session.MediaStyleNotificationHelper
+import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionResult
 import com.example.MainActivity
 import com.example.R
-import com.example.data.media.AlbumArtCache
+import com.example.data.media.ArtworkPaletteCache
+import com.google.common.collect.ImmutableList
+import com.google.common.util.concurrent.Futures
+import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.ByteArrayOutputStream
 
-class PlaybackService : Service() {
+@OptIn(UnstableApi::class)
+class PlaybackService : MediaSessionService() {
 
     companion object {
         private const val OLD_CHANNEL_ID = "pulsewave_playback"
-        private const val CHANNEL_ID = "pulsewave_playback_v2"
+        private const val CHANNEL_ID = "pulsewave_playback_v3"
         private const val NOTIFICATION_ID = 1001
+        private const val PAUSED_DISMISSIBLE_DELAY_MS = 10L * 60L * 1000L // 10 minutes
 
-        const val ACTION_PLAY_PAUSE = "com.example.playback.ACTION_PLAY_PAUSE"
-        const val ACTION_NEXT = "com.example.playback.ACTION_NEXT"
-        const val ACTION_PREV = "com.example.playback.ACTION_PREV"
-        const val ACTION_STOP = "com.example.playback.ACTION_STOP"
+        const val EXTRA_OPEN_NOW_PLAYING = "com.example.playback.EXTRA_OPEN_NOW_PLAYING"
+        const val ACTION_NOTIFICATION_DISMISSED = "com.example.playback.ACTION_NOTIFICATION_DISMISSED"
+        const val CMD_TOGGLE_FAVORITE = "com.example.playback.CMD_TOGGLE_FAVORITE"
+        const val CMD_CLOSE_PLAYER = "com.example.playback.CMD_CLOSE_PLAYER"
     }
 
     inner class PlaybackBinder : Binder() {
         fun getPlayer(): ExoPlayer = exoPlayer
-        fun promoteToForeground() {
-            updateNotificationAndSession(forceForeground = true)
+
+        fun setFavoriteCallback(callback: ((trackUri: String) -> Unit)?) {
+            onFavoriteToggleRequested = callback
+        }
+
+        fun updateFavoriteState(favoriteUris: Set<String>) {
+            this@PlaybackService.favoriteUris = favoriteUris
+            refreshCustomLayoutAndNotification()
+        }
+
+        fun notifySessionChanged() {
+            loadArtworkAndRefresh()
+        }
+
+        fun stopPlaybackAndNotification() {
+            stopAndDismissSelf()
         }
     }
 
@@ -63,14 +91,22 @@ class PlaybackService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private lateinit var exoPlayer: ExoPlayer
-    private lateinit var platformSession: MediaSession
-    private var artworkLoadJob: Job? = null
-    private var sessionTickerJob: Job? = null
-    private var lastArtKey: String? = null
-    private var cachedNotificationArt: Bitmap? = null
-    private var isForegroundStarted = false
+    private lateinit var sessionPlayer: ForwardingPlayer
+    private var mediaSession: MediaSession? = null
 
-    @OptIn(UnstableApi::class)
+    private var artworkLoadJob: Job? = null
+    private var pauseDismissTimerJob: Job? = null
+    private var lastArtKey: String? = null
+    private var cachedArtworkBitmap: Bitmap? = null
+    private var cachedArtworkBytes: ByteArray? = null
+    private var favoriteUris: Set<String> = emptySet()
+    private var onFavoriteToggleRequested: ((trackUri: String) -> Unit)? = null
+    private var isPausedDismissible: Boolean = false
+    private var latestNotificationCallback: MediaNotification.Provider.Callback? = null
+
+    private val toggleFavoriteCommand = SessionCommand(CMD_TOGGLE_FAVORITE, Bundle.EMPTY)
+    private val closePlayerCommand = SessionCommand(CMD_CLOSE_PLAYER, Bundle.EMPTY)
+
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
@@ -81,102 +117,105 @@ class PlaybackService : Service() {
             .setSpatializationBehavior(C.SPATIALIZATION_BEHAVIOR_NEVER)
             .build()
 
-        // Use stock DefaultRenderersFactory with 32-bit float PCM output enabled and
-        // AudioTrack playback-params disabled so vocals stay untouched by resampling/stretching.
-        val renderersFactory = DefaultRenderersFactory(this)
+        // Bit-clean 16-bit PCM pipeline with gapless transitions and automatic audio focus + noisy handling
+        val pcmBufferProvider = DefaultAudioTrackBufferSizeProvider.Builder()
+            .setMinPcmBufferDurationUs(500_000)
+            .setMaxPcmBufferDurationUs(1_000_000)
+            .setPcmBufferMultiplicationFactor(4)
+            .build()
+
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(15_000, 50_000, 500, 1_000)
+            .build()
+
+        val renderersFactory = object : DefaultRenderersFactory(this) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean
+            ): AudioSink {
+                return DefaultAudioSink.Builder(context)
+                    .setEnableFloatOutput(false)
+                    .setEnableAudioTrackPlaybackParams(false)
+                    .setAudioTrackBufferSizeProvider(pcmBufferProvider)
+                    .setAudioProcessors(emptyArray())
+                    .build()
+            }
+        }
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
-            .setEnableAudioFloatOutput(true)
             .setEnableAudioOutputPlaybackParameters(false)
 
         exoPlayer = ExoPlayer.Builder(this, renderersFactory)
+            .setLoadControl(loadControl)
             .setAudioAttributes(audioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_LOCAL)
             .build()
             .apply {
-                // Keep ~2 dB headroom below 0 dBFS so hot tracks never clip or pump emulator audio
-                volume = 0.80f
+                volume = 1.0f
                 skipSilenceEnabled = false
-                setPlaybackParameters(PlaybackParameters(1.0f, 1.0f))
+                setPlaybackParameters(PlaybackParameters.DEFAULT)
             }
 
         AudioEffectManager.attachToSession(exoPlayer.audioSessionId)
 
-        platformSession = MediaSession(this, "PulseWaveSession").apply {
-            setCallback(object : MediaSession.Callback() {
-                override fun onPlay() {
-                    if (exoPlayer.playbackState == Player.STATE_IDLE && exoPlayer.mediaItemCount > 0) {
-                        exoPlayer.prepare()
-                    }
-                    exoPlayer.play()
-                    updateNotificationAndSession(forceForeground = true)
-                }
-
-                override fun onPause() {
-                    exoPlayer.pause()
-                    updateNotificationAndSession(forceForeground = false)
-                }
-
-                override fun onSkipToNext() {
-                    skipToNextInternal()
-                }
-
-                override fun onSkipToPrevious() {
-                    skipToPrevInternal()
-                }
-
-                override fun onSeekTo(pos: Long) {
-                    exoPlayer.seekTo(pos.coerceAtLeast(0L))
-                    syncPlaybackStateOnly()
-                }
-
-                override fun onStop() {
-                    exoPlayer.pause()
-                    stopForegroundAndCancelNotification()
-                }
-
-                override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
-                    val keyEvent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
-                    } ?: return super.onMediaButtonEvent(mediaButtonIntent)
-
-                    if (keyEvent.action == KeyEvent.ACTION_DOWN && keyEvent.repeatCount == 0) {
-                        when (keyEvent.keyCode) {
-                            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
-                            KeyEvent.KEYCODE_HEADSETHOOK -> {
-                                if (exoPlayer.isPlaying) onPause() else onPlay()
-                                return true
-                            }
-                            KeyEvent.KEYCODE_MEDIA_PLAY -> {
-                                onPlay()
-                                return true
-                            }
-                            KeyEvent.KEYCODE_MEDIA_PAUSE -> {
-                                onPause()
-                                return true
-                            }
-                            KeyEvent.KEYCODE_MEDIA_NEXT -> {
-                                onSkipToNext()
-                                return true
-                            }
-                            KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
-                                onSkipToPrevious()
-                                return true
-                            }
-                            KeyEvent.KEYCODE_MEDIA_STOP -> {
-                                onStop()
-                                return true
-                            }
-                        }
-                    }
-                    return super.onMediaButtonEvent(mediaButtonIntent)
-                }
-            })
-            isActive = true
+        // Wrap ExoPlayer to supply crisp 512x512 artwork bytes to MediaSession / Lock Screen without touching audio
+        sessionPlayer = object : ForwardingPlayer(exoPlayer) {
+            override fun getMediaMetadata(): MediaMetadata {
+                val base = super.getMediaMetadata()
+                val artBytes = cachedArtworkBytes ?: return base
+                return base.buildUpon()
+                    .setArtworkData(artBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+                    .build()
+            }
         }
+
+        val sessionCallback = object : MediaSession.Callback {
+            override fun onConnect(
+                session: MediaSession,
+                controller: MediaSession.ControllerInfo
+            ): MediaSession.ConnectionResult {
+                val sessionCommands = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS
+                    .buildUpon()
+                    .add(toggleFavoriteCommand)
+                    .add(closePlayerCommand)
+                    .build()
+                return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+                    .setAvailableSessionCommands(sessionCommands)
+                    .build()
+            }
+
+            override fun onCustomCommand(
+                session: MediaSession,
+                controller: MediaSession.ControllerInfo,
+                customCommand: SessionCommand,
+                args: Bundle
+            ): ListenableFuture<SessionResult> {
+                when (customCommand.customAction) {
+                    CMD_TOGGLE_FAVORITE -> {
+                        val currentUri = exoPlayer.currentMediaItem?.mediaId
+                        if (!currentUri.isNullOrBlank()) {
+                            onFavoriteToggleRequested?.invoke(currentUri)
+                        }
+                        return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                    }
+                    CMD_CLOSE_PLAYER -> {
+                        stopAndDismissSelf()
+                        return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                    }
+                }
+                return super.onCustomCommand(session, controller, customCommand, args)
+            }
+        }
+
+        mediaSession = MediaSession.Builder(this, sessionPlayer)
+            .setId("PulseWaveSession")
+            .setSessionActivity(createOpenNowPlayingIntent())
+            .setCallback(sessionCallback)
+            .setCustomLayout(buildCustomLayoutButtons())
+            .build()
+
+        setMediaNotificationProvider(PulseMediaNotificationProvider())
 
         exoPlayer.addListener(object : Player.Listener {
             override fun onAudioSessionIdChanged(audioSessionId: Int) {
@@ -184,231 +223,169 @@ class PlaybackService : Service() {
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
-                if (isPlaying) startSessionTicker() else stopSessionTicker()
-                updateNotificationAndSession(forceForeground = isPlaying)
+                if (isPlaying) {
+                    isPausedDismissible = false
+                    pauseDismissTimerJob?.cancel()
+                    pauseDismissTimerJob = null
+                } else if (exoPlayer.mediaItemCount > 0) {
+                    schedulePausedDismissibleTimer()
+                }
+                refreshCustomLayoutAndNotification()
             }
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-                exoPlayer.setPlaybackParameters(PlaybackParameters(1.0f, 1.0f))
+                exoPlayer.volume = 1.0f
+                exoPlayer.skipSilenceEnabled = false
+                exoPlayer.setPlaybackParameters(PlaybackParameters.DEFAULT)
                 loadArtworkAndRefresh()
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
-                updateNotificationAndSession(
-                    forceForeground = exoPlayer.playWhenReady && playbackState != Player.STATE_IDLE
-                )
-            }
-
-            override fun onPositionDiscontinuity(
-                oldPosition: Player.PositionInfo,
-                newPosition: Player.PositionInfo,
-                reason: Int
-            ) {
-                syncPlaybackStateOnly()
+                refreshCustomLayoutAndNotification()
             }
         })
     }
 
-    override fun onBind(intent: Intent?): IBinder = binder
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = mediaSession
+
+    override fun onBind(intent: Intent?): IBinder? {
+        if (intent?.action == SERVICE_INTERFACE) {
+            return super.onBind(intent)
+        }
+        return binder
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_PLAY_PAUSE -> {
-                if (exoPlayer.isPlaying) {
-                    exoPlayer.pause()
-                    updateNotificationAndSession(forceForeground = false)
-                } else {
-                    if (exoPlayer.playbackState == Player.STATE_IDLE && exoPlayer.mediaItemCount > 0) {
-                        exoPlayer.prepare()
-                    }
-                    exoPlayer.play()
-                    updateNotificationAndSession(forceForeground = true)
-                }
-            }
-            ACTION_NEXT -> skipToNextInternal()
-            ACTION_PREV -> skipToPrevInternal()
-            ACTION_STOP -> {
-                exoPlayer.pause()
-                stopForegroundAndCancelNotification()
-                stopSelf()
-            }
-            else -> {
-                if (exoPlayer.mediaItemCount > 0) {
-                    updateNotificationAndSession(forceForeground = true)
-                }
-            }
+        if (intent?.action == ACTION_NOTIFICATION_DISMISSED) {
+            stopAndDismissSelf()
+            return START_NOT_STICKY
         }
-        return START_NOT_STICKY
+        return super.onStartCommand(intent, flags, startId)
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        if (!exoPlayer.playWhenReady || exoPlayer.mediaItemCount == 0) {
-            stopForegroundAndCancelNotification()
+        val player = mediaSession?.player
+        if (player == null || !player.playWhenReady || player.mediaItemCount == 0) {
             stopSelf()
         }
     }
 
     override fun onDestroy() {
-        stopSessionTicker()
+        pauseDismissTimerJob?.cancel()
         artworkLoadJob?.cancel()
         serviceScope.cancel()
         AudioEffectManager.release()
-        platformSession.isActive = false
-        platformSession.release()
+        mediaSession?.run {
+            release()
+            mediaSession = null
+        }
         exoPlayer.release()
         super.onDestroy()
     }
 
-    private fun skipToNextInternal() {
-        if (exoPlayer.hasNextMediaItem()) {
-            exoPlayer.seekToNextMediaItem()
-            exoPlayer.play()
-        } else if (exoPlayer.mediaItemCount > 0) {
-            exoPlayer.seekToDefaultPosition(0)
-            exoPlayer.play()
-        }
-        updateNotificationAndSession(forceForeground = true)
+    private fun isCurrentTrackFavorite(): Boolean {
+        val uri = exoPlayer.currentMediaItem?.mediaId ?: return false
+        return uri in favoriteUris
     }
 
-    private fun skipToPrevInternal() {
-        if (exoPlayer.currentPosition > 3500L) {
-            exoPlayer.seekTo(0L)
-        } else if (exoPlayer.hasPreviousMediaItem()) {
-            exoPlayer.seekToPreviousMediaItem()
-            exoPlayer.play()
-        } else {
-            exoPlayer.seekTo(0L)
-        }
-        updateNotificationAndSession(forceForeground = exoPlayer.isPlaying || exoPlayer.playWhenReady)
+    private fun buildCustomLayoutButtons(): ImmutableList<CommandButton> {
+        val fav = isCurrentTrackFavorite()
+        val favButton = CommandButton.Builder(
+            if (fav) CommandButton.ICON_HEART_FILLED else CommandButton.ICON_HEART_UNFILLED
+        )
+            .setDisplayName(if (fav) "Remove favorite" else "Favorite")
+            .setCustomIconResId(
+                if (fav) R.drawable.ic_notif_heart_filled else R.drawable.ic_notif_heart_outline
+            )
+            .setSessionCommand(toggleFavoriteCommand)
+            .setSlots(CommandButton.SLOT_OVERFLOW)
+            .build()
+
+        val closeButton = CommandButton.Builder(CommandButton.ICON_UNDEFINED)
+            .setDisplayName("Close")
+            .setCustomIconResId(R.drawable.ic_notif_close)
+            .setSessionCommand(closePlayerCommand)
+            .setSlots(CommandButton.SLOT_OVERFLOW)
+            .build()
+
+        return ImmutableList.of(favButton, closeButton)
     }
 
-    private fun startSessionTicker() {
-        if (sessionTickerJob?.isActive == true) return
-        sessionTickerJob = serviceScope.launch {
-            while (isActive) {
-                if (exoPlayer.isPlaying) {
-                    syncPlaybackStateOnly()
+    private fun schedulePausedDismissibleTimer() {
+        pauseDismissTimerJob?.cancel()
+        pauseDismissTimerJob = serviceScope.launch {
+            delay(PAUSED_DISMISSIBLE_DELAY_MS)
+            if (!exoPlayer.isPlaying) {
+                isPausedDismissible = true
+                runCatching {
+                    ServiceCompat.stopForeground(this@PlaybackService, ServiceCompat.STOP_FOREGROUND_DETACH)
                 }
-                delay(1000L)
+                refreshCustomLayoutAndNotification()
             }
         }
     }
 
-    private fun stopSessionTicker() {
-        sessionTickerJob?.cancel()
-        sessionTickerJob = null
+    private fun stopAndDismissSelf() {
+        pauseDismissTimerJob?.cancel()
+        exoPlayer.pause()
+        exoPlayer.stop()
+        runCatching {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        }
+        runCatching {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm?.cancel(NOTIFICATION_ID)
+        }
+        stopSelf()
     }
 
     private fun loadArtworkAndRefresh() {
-        val currentItem = exoPlayer.currentMediaItem
-        val mediaId = currentItem?.mediaId
-        val artUriStr = currentItem?.mediaMetadata?.artworkUri?.toString()
+        val item = exoPlayer.currentMediaItem
+        val mediaId = item?.mediaId
+        val artUriStr = item?.mediaMetadata?.artworkUri?.toString()
+        val title = item?.mediaMetadata?.title?.toString()?.ifBlank { "PulseWave" } ?: "PulseWave"
+
         if (mediaId == null) {
-            cachedNotificationArt = null
+            cachedArtworkBitmap = null
+            cachedArtworkBytes = null
             lastArtKey = null
-            updateNotificationAndSession(forceForeground = exoPlayer.isPlaying)
+            refreshCustomLayoutAndNotification()
             return
         }
+
         if (mediaId != lastArtKey) {
             lastArtKey = mediaId
-            cachedNotificationArt = null
+            // Show generated gradient cover immediately while high-res cover decodes off main thread
+            val placeholder = ArtworkPaletteCache.renderGeneratedCoverBitmap(this, title, 512)
+            cachedArtworkBitmap = placeholder
+            cachedArtworkBytes = bitmapToJpegBytes(placeholder)
+            refreshCustomLayoutAndNotification()
+
             artworkLoadJob?.cancel()
-            artworkLoadJob = serviceScope.launch(Dispatchers.IO) {
-                val resolved = AlbumArtCache.resolveCoverForTrack(this@PlaybackService, mediaId, artUriStr)
-                val bitmap = resolved?.let { uriStr -> decodeScaledArtwork(Uri.parse(uriStr)) }
+            artworkLoadJob = serviceScope.launch {
+                val bmp = ArtworkPaletteCache.loadNotificationArtworkBitmap(
+                    context = this@PlaybackService,
+                    trackUri = mediaId,
+                    fallbackArtUri = artUriStr,
+                    title = title
+                )
                 if (lastArtKey == mediaId) {
-                    cachedNotificationArt = bitmap
-                    launch(Dispatchers.Main) {
-                        updateNotificationAndSession(forceForeground = exoPlayer.isPlaying || isForegroundStarted)
-                    }
+                    cachedArtworkBitmap = bmp
+                    cachedArtworkBytes = bitmapToJpegBytes(bmp)
+                    refreshCustomLayoutAndNotification()
                 }
             }
+        } else {
+            refreshCustomLayoutAndNotification()
         }
-        updateNotificationAndSession(forceForeground = exoPlayer.isPlaying || isForegroundStarted)
     }
 
-    private fun decodeScaledArtwork(uri: Uri): Bitmap? {
-        return runCatching {
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            contentResolver.openInputStream(uri)?.use { stream ->
-                BitmapFactory.decodeStream(stream, null, bounds)
-            }
-            val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
-            var sampleSize = 1
-            while (maxDim / sampleSize > 384) {
-                sampleSize *= 2
-            }
-            val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-            contentResolver.openInputStream(uri)?.use { stream ->
-                BitmapFactory.decodeStream(stream, null, opts)
-            }
-        }.getOrNull()
-    }
-
-    private fun syncPlaybackStateOnly() {
-        val pbState = when {
-            exoPlayer.isPlaying -> PlaybackState.STATE_PLAYING
-            exoPlayer.playbackState == Player.STATE_BUFFERING -> PlaybackState.STATE_BUFFERING
-            exoPlayer.playbackState == Player.STATE_IDLE -> PlaybackState.STATE_STOPPED
-            else -> PlaybackState.STATE_PAUSED
-        }
-        val speed = if (exoPlayer.isPlaying) 1.0f else 0f
-        val stateBuilder = PlaybackState.Builder()
-            .setActions(
-                PlaybackState.ACTION_PLAY or
-                    PlaybackState.ACTION_PAUSE or
-                    PlaybackState.ACTION_PLAY_PAUSE or
-                    PlaybackState.ACTION_SKIP_TO_NEXT or
-                    PlaybackState.ACTION_SKIP_TO_PREVIOUS or
-                    PlaybackState.ACTION_SEEK_TO or
-                    PlaybackState.ACTION_STOP
-            )
-            .setState(pbState, exoPlayer.currentPosition.coerceAtLeast(0L), speed)
-        platformSession.setPlaybackState(stateBuilder.build())
-    }
-
-    private fun updateNotificationAndSession(forceForeground: Boolean) {
-        val item = exoPlayer.currentMediaItem
-        if (item == null) {
-            if (isForegroundStarted) {
-                stopForegroundAndCancelNotification()
-            }
-            return
-        }
-
-        val title = item.mediaMetadata.title?.toString()?.ifBlank { "PulseWave" } ?: "PulseWave"
-        val artist = item.mediaMetadata.artist?.toString()?.ifBlank { "Unknown Artist" } ?: "Unknown Artist"
-        val album = item.mediaMetadata.albumTitle?.toString() ?: ""
-        val duration = exoPlayer.duration.takeIf { it > 0L } ?: 0L
-
-        val metaBuilder = MediaMetadata.Builder()
-            .putString(MediaMetadata.METADATA_KEY_TITLE, title)
-            .putString(MediaMetadata.METADATA_KEY_ARTIST, artist)
-            .putString(MediaMetadata.METADATA_KEY_ALBUM, album)
-            .putLong(MediaMetadata.METADATA_KEY_DURATION, duration)
-        cachedNotificationArt?.let { bmp ->
-            metaBuilder.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, bmp)
-            metaBuilder.putBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON, bmp)
-        }
-        platformSession.setMetadata(metaBuilder.build())
-        syncPlaybackStateOnly()
-
-        val notification = buildMediaNotification(title, artist)
-        if (forceForeground || exoPlayer.isPlaying) {
-            runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    ServiceCompat.startForeground(
-                        this,
-                        NOTIFICATION_ID,
-                        notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-                    )
-                } else {
-                    startForeground(NOTIFICATION_ID, notification)
-                }
-                isForegroundStarted = true
-            }
-        } else if (isForegroundStarted) {
+    private fun refreshCustomLayoutAndNotification() {
+        val session = mediaSession ?: return
+        session.setCustomLayout(buildCustomLayoutButtons())
+        if (exoPlayer.currentMediaItem != null) {
+            val notification = buildNotificationObject(session)
+            latestNotificationCallback?.onNotificationChanged(MediaNotification(NOTIFICATION_ID, notification))
             runCatching {
                 val nm = getSystemService(NotificationManager::class.java)
                 nm?.notify(NOTIFICATION_ID, notification)
@@ -416,110 +393,161 @@ class PlaybackService : Service() {
         }
     }
 
-    @Suppress("DEPRECATION")
-    private fun buildMediaNotification(title: String, artist: String): Notification {
+    private fun bitmapToJpegBytes(bitmap: Bitmap): ByteArray {
+        val out = ByteArrayOutputStream()
+        bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
+        return out.toByteArray()
+    }
+
+    private fun createOpenNowPlayingIntent(): PendingIntent {
         val launchIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_OPEN_NOW_PLAYING, true)
         }
-        val contentPending = PendingIntent.getActivity(
+        return PendingIntent.getActivity(
             this,
-            0,
+            100,
             launchIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+    }
 
-        val prevPending = serviceActionPendingIntent(1, ACTION_PREV)
-        val playPausePending = serviceActionPendingIntent(2, ACTION_PLAY_PAUSE)
-        val nextPending = serviceActionPendingIntent(3, ACTION_NEXT)
-        val stopPending = serviceActionPendingIntent(4, ACTION_STOP)
-
-        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, CHANNEL_ID)
-        } else {
-            Notification.Builder(this)
+    private fun createDismissPendingIntent(): PendingIntent {
+        val intent = Intent(this, PlaybackService::class.java).apply {
+            action = ACTION_NOTIFICATION_DISMISSED
         }
+        return PendingIntent.getService(
+            this,
+            101,
+            intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+    }
 
-        val largeIcon = cachedNotificationArt
-            ?: BitmapFactory.decodeResource(resources, R.drawable.img_default_album_art)
+    private fun buildNotificationObject(
+        session: MediaSession,
+        actionFactory: MediaNotification.ActionFactory? = null
+    ): Notification {
+        val item = exoPlayer.currentMediaItem
+        val title = item?.mediaMetadata?.title?.toString()?.ifBlank { "PulseWave" } ?: "PulseWave"
+        val artist = item?.mediaMetadata?.artist?.toString()?.ifBlank { "Unknown artist" } ?: "Unknown artist"
+        val isPlaying = exoPlayer.isPlaying
+        val isFav = isCurrentTrackFavorite()
+        val largeIcon = cachedArtworkBitmap ?: ArtworkPaletteCache.renderGeneratedCoverBitmap(this, title, 512)
 
-        val playPauseIcon = if (exoPlayer.isPlaying) {
-            android.R.drawable.ic_media_pause
-        } else {
-            android.R.drawable.ic_media_play
-        }
-        val playPauseTitle = if (exoPlayer.isPlaying) "Pause" else "Play"
-
-        return builder
-            .setSmallIcon(R.drawable.ic_music_note)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_pulse_wave_status)
             .setLargeIcon(largeIcon)
             .setContentTitle(title)
             .setContentText(artist)
-            .setContentIntent(contentPending)
-            .setCategory(Notification.CATEGORY_TRANSPORT)
+            .setContentIntent(createOpenNowPlayingIntent())
+            .setDeleteIntent(createDismissPendingIntent())
+            .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
-            .setOngoing(exoPlayer.isPlaying)
-            .setVisibility(Notification.VISIBILITY_PUBLIC)
-            .addAction(
-                Notification.Action.Builder(
-                    android.R.drawable.ic_media_previous,
-                    "Previous",
-                    prevPending
-                ).build()
-            )
-            .addAction(
-                Notification.Action.Builder(
-                    playPauseIcon,
-                    playPauseTitle,
-                    playPausePending
-                ).build()
-            )
-            .addAction(
-                Notification.Action.Builder(
-                    android.R.drawable.ic_media_next,
-                    "Next",
-                    nextPending
-                ).build()
-            )
-            .addAction(
-                Notification.Action.Builder(
-                    android.R.drawable.ic_menu_close_clear_cancel,
-                    "Close",
-                    stopPending
-                ).build()
-            )
+            .setOngoing(isPlaying || !isPausedDismissible)
             .setStyle(
-                Notification.MediaStyle()
-                    .setMediaSession(platformSession.sessionToken)
+                MediaStyleNotificationHelper.MediaStyle(session)
                     .setShowActionsInCompactView(0, 1, 2)
             )
-            .build()
-    }
 
-    private fun serviceActionPendingIntent(requestCode: Int, action: String): PendingIntent {
-        val intent = Intent(this, PlaybackService::class.java).setAction(action)
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            PendingIntent.getForegroundService(
-                this,
-                requestCode,
-                intent,
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        // Android 13+ auto-colors notification card from artwork; older versions use accent
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            builder.setColor(0xFF8B7CFF.toInt())
+        }
+
+        if (actionFactory != null) {
+            // Actions in order: Previous, Play/Pause, Next, Favorite, Close
+            builder.addAction(
+                actionFactory.createMediaAction(
+                    session,
+                    IconCompat.createWithResource(this, android.R.drawable.ic_media_previous),
+                    "Previous",
+                    Player.COMMAND_SEEK_TO_PREVIOUS
+                )
             )
-        } else {
-            PendingIntent.getService(
-                this,
-                requestCode,
-                intent,
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            builder.addAction(
+                actionFactory.createMediaAction(
+                    session,
+                    IconCompat.createWithResource(
+                        this,
+                        if (isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
+                    ),
+                    if (isPlaying) "Pause" else "Play",
+                    Player.COMMAND_PLAY_PAUSE
+                )
+            )
+            builder.addAction(
+                actionFactory.createMediaAction(
+                    session,
+                    IconCompat.createWithResource(this, android.R.drawable.ic_media_next),
+                    "Next",
+                    Player.COMMAND_SEEK_TO_NEXT
+                )
+            )
+            builder.addAction(
+                actionFactory.createCustomAction(
+                    session,
+                    IconCompat.createWithResource(
+                        this,
+                        if (isFav) R.drawable.ic_notif_heart_filled else R.drawable.ic_notif_heart_outline
+                    ),
+                    if (isFav) "Remove favorite" else "Favorite",
+                    CMD_TOGGLE_FAVORITE,
+                    Bundle.EMPTY
+                )
+            )
+            builder.addAction(
+                actionFactory.createCustomAction(
+                    session,
+                    IconCompat.createWithResource(this, R.drawable.ic_notif_close),
+                    "Close",
+                    CMD_CLOSE_PLAYER,
+                    Bundle.EMPTY
+                )
             )
         }
+
+        return builder.build()
     }
 
-    private fun stopForegroundAndCancelNotification() {
-        runCatching {
-            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+    private inner class PulseMediaNotificationProvider : MediaNotification.Provider {
+        override fun getNotificationChannelInfo(): MediaNotification.Provider.NotificationChannelInfo {
+            return MediaNotification.Provider.NotificationChannelInfo(CHANNEL_ID, "Music Playback")
         }
-        isForegroundStarted = false
+
+        override fun createNotification(
+            mediaSession: MediaSession,
+            customLayout: ImmutableList<CommandButton>,
+            actionFactory: MediaNotification.ActionFactory,
+            onNotificationChangedCallback: MediaNotification.Provider.Callback
+        ): MediaNotification {
+            latestNotificationCallback = onNotificationChangedCallback
+            val notification = buildNotificationObject(mediaSession, actionFactory)
+            return MediaNotification(NOTIFICATION_ID, notification)
+        }
+
+        override fun handleCustomCommand(
+            session: MediaSession,
+            action: String,
+            extras: Bundle
+        ): Boolean {
+            return when (action) {
+                CMD_TOGGLE_FAVORITE -> {
+                    val uri = exoPlayer.currentMediaItem?.mediaId
+                    if (!uri.isNullOrBlank()) {
+                        onFavoriteToggleRequested?.invoke(uri)
+                    }
+                    true
+                }
+                CMD_CLOSE_PLAYER -> {
+                    stopAndDismissSelf()
+                    true
+                }
+                else -> false
+            }
+        }
     }
 
     private fun createNotificationChannel() {
@@ -529,9 +557,9 @@ class PlaybackService : Service() {
             val channel = NotificationChannel(
                 CHANNEL_ID,
                 "Music Playback",
-                NotificationManager.IMPORTANCE_DEFAULT
+                NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Lock screen and notification bar playback controls"
+                description = "Lock screen and notification playback controls"
                 setSound(null, null)
                 enableVibration(false)
                 setShowBadge(false)
