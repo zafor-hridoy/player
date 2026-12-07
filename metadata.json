@@ -1,0 +1,6 @@
+{
+  "name": "PulseWave",
+  "description": "Offline MP3 player with multi-band equalizer, custom playlists, Dark/Light themes, and an integrated WebView download portal.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
