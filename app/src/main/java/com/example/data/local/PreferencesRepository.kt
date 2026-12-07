@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.ui.theme.AppThemeMode
 import kotlinx.coroutines.flow.Flow
@@ -22,11 +23,38 @@ enum class PlayerAnimationStyle(val label: String) {
     OFF("Off")
 }
 
+enum class SortField(val label: String) {
+    TITLE("Title"),
+    ARTIST("Artist"),
+    ALBUM("Album"),
+    DATE_ADDED("Date added"),
+    DURATION("Duration")
+}
+
+enum class SortDirection(val label: String) {
+    ASC("Ascending"),
+    DESC("Descending")
+}
+
+enum class SortTabKey {
+    SONGS,
+    PLAYLISTS,
+    ALBUMS,
+    FOLDERS
+}
+
+data class TabSortOrder(
+    val field: SortField = SortField.DATE_ADDED,
+    val direction: SortDirection = SortDirection.DESC
+)
+
 data class SavedPlaybackSession(
     val queueUris: List<String> = emptyList(),
     val currentIndex: Int = 0,
     val positionMs: Long = 0L,
-    val sourceLabel: String = "Songs"
+    val sourceLabel: String = "Songs",
+    val shuffleEnabled: Boolean = false,
+    val repeatMode: Int = 0
 )
 
 data class PlayerPreferences(
@@ -39,8 +67,24 @@ data class PlayerPreferences(
     val virtualizerStrength: Int = 0,
     val shuffleEnabled: Boolean = false,
     val repeatMode: Int = 0,
+    val hasPromptedPostNotifications: Boolean = false,
+    val crossfadeSeconds: Int = 0, // Off(0), 2, 4, 6, 8
+    val evenOutVolume: Boolean = false,
+    val hideShortAudio: Boolean = true,
+    val excludedFolders: Set<String> = emptySet(),
+    val songsSort: TabSortOrder = TabSortOrder(SortField.DATE_ADDED, SortDirection.DESC),
+    val playlistsSort: TabSortOrder = TabSortOrder(SortField.DATE_ADDED, SortDirection.DESC),
+    val albumsSort: TabSortOrder = TabSortOrder(SortField.ALBUM, SortDirection.ASC),
+    val foldersSort: TabSortOrder = TabSortOrder(SortField.TITLE, SortDirection.ASC),
     val savedSession: SavedPlaybackSession = SavedPlaybackSession()
-)
+) {
+    fun sortForTab(tab: SortTabKey): TabSortOrder = when (tab) {
+        SortTabKey.SONGS -> songsSort
+        SortTabKey.PLAYLISTS -> playlistsSort
+        SortTabKey.ALBUMS -> albumsSort
+        SortTabKey.FOLDERS -> foldersSort
+    }
+}
 
 class PreferencesRepository(private val context: Context) {
 
@@ -59,6 +103,23 @@ class PreferencesRepository(private val context: Context) {
         val LAST_INDEX = intPreferencesKey("last_index")
         val LAST_POSITION_MS = longPreferencesKey("last_position_ms")
         val LAST_SOURCE_LABEL = stringPreferencesKey("last_source_label")
+        val LAST_SHUFFLE = booleanPreferencesKey("last_shuffle")
+        val LAST_REPEAT_MODE = intPreferencesKey("last_repeat_mode")
+        val NOTIF_PERMISSION_PROMPTED = booleanPreferencesKey("notif_permission_prompted")
+
+        val CROSSFADE_SECONDS = intPreferencesKey("crossfade_seconds")
+        val EVEN_OUT_VOLUME = booleanPreferencesKey("even_out_volume")
+        val HIDE_SHORT_AUDIO = booleanPreferencesKey("hide_short_audio")
+        val EXCLUDED_FOLDERS = stringSetPreferencesKey("excluded_folders")
+
+        val SONGS_SORT_FIELD = stringPreferencesKey("songs_sort_field")
+        val SONGS_SORT_DIR = stringPreferencesKey("songs_sort_dir")
+        val PLAYLISTS_SORT_FIELD = stringPreferencesKey("playlists_sort_field")
+        val PLAYLISTS_SORT_DIR = stringPreferencesKey("playlists_sort_dir")
+        val ALBUMS_SORT_FIELD = stringPreferencesKey("albums_sort_field")
+        val ALBUMS_SORT_DIR = stringPreferencesKey("albums_sort_dir")
+        val FOLDERS_SORT_FIELD = stringPreferencesKey("folders_sort_field")
+        val FOLDERS_SORT_DIR = stringPreferencesKey("folders_sort_dir")
     }
 
     val preferencesFlow: Flow<PlayerPreferences> = context.dataStore.data.map { prefs ->
@@ -71,6 +132,12 @@ class PreferencesRepository(private val context: Context) {
         val rawQueue = prefs[Keys.LAST_QUEUE_URIS].orEmpty()
         val queueUris = if (rawQueue.isBlank()) emptyList() else rawQueue.split("\n").filter { it.isNotBlank() }
 
+        val shuffle = prefs[Keys.SHUFFLE] ?: false
+        val repeatMode = prefs[Keys.REPEAT_MODE] ?: 0
+        val crossfade = (prefs[Keys.CROSSFADE_SECONDS] ?: 0).let {
+            if (it in listOf(0, 2, 4, 6, 8)) it else 0
+        }
+
         PlayerPreferences(
             themeMode = theme,
             animationStyle = animStyle,
@@ -79,15 +146,37 @@ class PreferencesRepository(private val context: Context) {
             bandLevelsCsv = if (isCleanV4) (prefs[Keys.BAND_LEVELS] ?: "") else "",
             bassBoostStrength = if (isCleanV4) (prefs[Keys.BASS_BOOST] ?: 0) else 0,
             virtualizerStrength = if (isCleanV4) (prefs[Keys.VIRTUALIZER] ?: 0) else 0,
-            shuffleEnabled = prefs[Keys.SHUFFLE] ?: false,
-            repeatMode = prefs[Keys.REPEAT_MODE] ?: 0,
+            shuffleEnabled = shuffle,
+            repeatMode = repeatMode,
+            hasPromptedPostNotifications = prefs[Keys.NOTIF_PERMISSION_PROMPTED] ?: false,
+            crossfadeSeconds = crossfade,
+            evenOutVolume = prefs[Keys.EVEN_OUT_VOLUME] ?: false,
+            hideShortAudio = prefs[Keys.HIDE_SHORT_AUDIO] ?: true,
+            excludedFolders = prefs[Keys.EXCLUDED_FOLDERS] ?: emptySet(),
+            songsSort = parseSort(prefs[Keys.SONGS_SORT_FIELD], prefs[Keys.SONGS_SORT_DIR], SortField.DATE_ADDED, SortDirection.DESC),
+            playlistsSort = parseSort(prefs[Keys.PLAYLISTS_SORT_FIELD], prefs[Keys.PLAYLISTS_SORT_DIR], SortField.DATE_ADDED, SortDirection.DESC),
+            albumsSort = parseSort(prefs[Keys.ALBUMS_SORT_FIELD], prefs[Keys.ALBUMS_SORT_DIR], SortField.ALBUM, SortDirection.ASC),
+            foldersSort = parseSort(prefs[Keys.FOLDERS_SORT_FIELD], prefs[Keys.FOLDERS_SORT_DIR], SortField.TITLE, SortDirection.ASC),
             savedSession = SavedPlaybackSession(
                 queueUris = queueUris,
                 currentIndex = prefs[Keys.LAST_INDEX] ?: 0,
                 positionMs = prefs[Keys.LAST_POSITION_MS] ?: 0L,
-                sourceLabel = prefs[Keys.LAST_SOURCE_LABEL] ?: "Songs"
+                sourceLabel = prefs[Keys.LAST_SOURCE_LABEL] ?: "Songs",
+                shuffleEnabled = prefs[Keys.LAST_SHUFFLE] ?: shuffle,
+                repeatMode = prefs[Keys.LAST_REPEAT_MODE] ?: repeatMode
             )
         )
+    }
+
+    private fun parseSort(
+        rawField: String?,
+        rawDir: String?,
+        defaultField: SortField,
+        defaultDir: SortDirection
+    ): TabSortOrder {
+        val field = rawField?.let { runCatching { SortField.valueOf(it) }.getOrNull() } ?: defaultField
+        val dir = rawDir?.let { runCatching { SortDirection.valueOf(it) }.getOrNull() } ?: defaultDir
+        return TabSortOrder(field, dir)
     }
 
     suspend fun ensureCleanDspMigration() {
@@ -132,6 +221,8 @@ class PreferencesRepository(private val context: Context) {
         context.dataStore.edit {
             it[Keys.SHUFFLE] = shuffle
             it[Keys.REPEAT_MODE] = repeatMode
+            it[Keys.LAST_SHUFFLE] = shuffle
+            it[Keys.LAST_REPEAT_MODE] = repeatMode
         }
     }
 
@@ -139,7 +230,9 @@ class PreferencesRepository(private val context: Context) {
         queueUris: List<String>,
         currentIndex: Int,
         positionMs: Long,
-        sourceLabel: String
+        sourceLabel: String,
+        shuffleEnabled: Boolean,
+        repeatMode: Int
     ) {
         val trimmed = queueUris.take(250)
         val safeIdx = currentIndex.coerceIn(0, (trimmed.size - 1).coerceAtLeast(0))
@@ -148,6 +241,10 @@ class PreferencesRepository(private val context: Context) {
             it[Keys.LAST_INDEX] = safeIdx
             it[Keys.LAST_POSITION_MS] = positionMs.coerceAtLeast(0L)
             it[Keys.LAST_SOURCE_LABEL] = sourceLabel.ifBlank { "Songs" }
+            it[Keys.LAST_SHUFFLE] = shuffleEnabled
+            it[Keys.LAST_REPEAT_MODE] = repeatMode
+            it[Keys.SHUFFLE] = shuffleEnabled
+            it[Keys.REPEAT_MODE] = repeatMode
         }
     }
 
@@ -157,6 +254,55 @@ class PreferencesRepository(private val context: Context) {
             it.remove(Keys.LAST_INDEX)
             it.remove(Keys.LAST_POSITION_MS)
             it.remove(Keys.LAST_SOURCE_LABEL)
+            it.remove(Keys.LAST_SHUFFLE)
+            it.remove(Keys.LAST_REPEAT_MODE)
+        }
+    }
+
+    suspend fun markPostNotificationsPrompted() {
+        context.dataStore.edit {
+            it[Keys.NOTIF_PERMISSION_PROMPTED] = true
+        }
+    }
+
+    suspend fun setCrossfadeSeconds(seconds: Int) {
+        val safe = if (seconds in listOf(0, 2, 4, 6, 8)) seconds else 0
+        context.dataStore.edit { it[Keys.CROSSFADE_SECONDS] = safe }
+    }
+
+    suspend fun setEvenOutVolume(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.EVEN_OUT_VOLUME] = enabled }
+    }
+
+    suspend fun setHideShortAudio(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.HIDE_SHORT_AUDIO] = enabled }
+    }
+
+    suspend fun setExcludedFolders(folders: Set<String>) {
+        val cleaned = folders.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        context.dataStore.edit { it[Keys.EXCLUDED_FOLDERS] = cleaned }
+    }
+
+    suspend fun setSortForTab(tab: SortTabKey, order: TabSortOrder) {
+        context.dataStore.edit { prefs ->
+            when (tab) {
+                SortTabKey.SONGS -> {
+                    prefs[Keys.SONGS_SORT_FIELD] = order.field.name
+                    prefs[Keys.SONGS_SORT_DIR] = order.direction.name
+                }
+                SortTabKey.PLAYLISTS -> {
+                    prefs[Keys.PLAYLISTS_SORT_FIELD] = order.field.name
+                    prefs[Keys.PLAYLISTS_SORT_DIR] = order.direction.name
+                }
+                SortTabKey.ALBUMS -> {
+                    prefs[Keys.ALBUMS_SORT_FIELD] = order.field.name
+                    prefs[Keys.ALBUMS_SORT_DIR] = order.direction.name
+                }
+                SortTabKey.FOLDERS -> {
+                    prefs[Keys.FOLDERS_SORT_FIELD] = order.field.name
+                    prefs[Keys.FOLDERS_SORT_DIR] = order.direction.name
+                }
+            }
         }
     }
 }

@@ -1,6 +1,6 @@
 <resources>
     <string name="app_name">PulseWave</string>
-    <string name="app_tagline">Offline Audio Studio</string>
+    <string name="app_tagline">Offline audio studio</string>
 
     <!-- Tabs -->
     <string name="tab_songs">Songs</string>
@@ -10,12 +10,12 @@
 
     <!-- Navigation & Drawer -->
     <string name="drawer_open">Open menu</string>
-    <string name="drawer_library">Music Library</string>
-    <string name="drawer_download_songs">Download Songs</string>
+    <string name="drawer_library">Music library</string>
+    <string name="drawer_download_songs">Download songs</string>
     <string name="drawer_equalizer">Equalizer &amp; FX</string>
     <string name="drawer_favorites">Favorites</string>
-    <string name="drawer_rescan">Rescan Device Audio</string>
-    <string name="drawer_import_files">Import Audio Files</string>
+    <string name="drawer_rescan">Rescan device audio</string>
+    <string name="drawer_import_files">Import audio files</string>
     <string name="drawer_theme_title">Appearance</string>
     <string name="theme_system">System</string>
     <string name="theme_dark">Dark</string>
@@ -23,40 +23,41 @@
 
     <!-- Library & Permissions -->
     <string name="search_hint">Search songs, artists, albums…</string>
-    <string name="permission_title">Access Your Device Audio</string>
+    <string name="permission_title">Access your device audio</string>
     <string name="permission_body">PulseWave scans all MP3 and audio files across your phone storage for instant, zero-lag offline playback.</string>
-    <string name="grant_permission">Allow Audio Access</string>
-    <string name="open_settings">Open Settings</string>
-    <string name="import_audio">Import Audio Files</string>
-    <string name="empty_songs_title">No MP3s Found Yet</string>
-    <string name="empty_songs_subtitle">Rescan device folders, import audio files, or use Download Songs in the sidebar.</string>
-    <string name="play_all">Play All</string>
+    <string name="grant_permission">Allow audio access</string>
+    <string name="open_settings">Open settings</string>
+    <string name="import_audio">Import audio files</string>
+    <string name="empty_songs_title">No MP3s found yet</string>
+    <string name="empty_songs_subtitle">Rescan device folders, import audio files, or use Download songs in the sidebar.</string>
+    <string name="play_all">Play all</string>
     <string name="shuffle_all">Shuffle</string>
 
     <!-- Playlists -->
-    <string name="create_playlist">New Playlist</string>
+    <string name="create_playlist">New playlist</string>
     <string name="playlist_name_hint">Playlist name</string>
     <string name="create">Create</string>
     <string name="cancel">Cancel</string>
     <string name="delete">Delete</string>
     <string name="rename">Rename</string>
-    <string name="add_to_playlist">Add to Playlist</string>
-    <string name="empty_playlists_title">No Custom Playlists</string>
-    <string name="empty_playlists_subtitle">Tap + New Playlist to group your favorite tracks for offline listening.</string>
+    <string name="add_to_playlist">Add to playlist</string>
+    <string name="empty_playlists_title">No custom playlists</string>
+    <string name="empty_playlists_subtitle">Tap New playlist to group your favorite tracks for offline listening.</string>
 
     <!-- Player & Equalizer -->
-    <string name="now_playing">Now Playing</string>
+    <string name="now_playing">Now playing</string>
     <string name="equalizer_title">Equalizer &amp; FX</string>
-    <string name="bass_boost">Bass Boost</string>
-    <string name="virtualizer">3D Virtualizer</string>
-    <string name="save_preset">Save Preset</string>
+    <string name="bass_boost">Bass boost</string>
+    <string name="virtualizer">3D virtualizer</string>
+    <string name="save_preset">Save preset</string>
     <string name="preset_name_hint">Custom preset name</string>
-    <string name="queue_title">Up Next</string>
+    <string name="queue_title">Up next</string>
+    <string name="notification_channel_playback">Music playback</string>
 
     <!-- Portal Downloader -->
-    <string name="portal_title">Download Songs</string>
+    <string name="portal_title">Download songs</string>
     <string name="portal_url_hint">Paste song or video link…</string>
-    <string name="portal_paste_go">Paste Link</string>
-    <string name="portal_home">Reset Portal</string>
+    <string name="portal_paste_go">Paste link</string>
+    <string name="portal_home">Reset portal</string>
     <string name="portal_downloads">Captured MP3s</string>
 </resources>

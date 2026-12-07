@@ -23,7 +23,9 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
@@ -47,6 +49,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
@@ -101,13 +104,13 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.data.local.SortTabKey
 import com.example.data.model.AudioTrack
 import com.example.playback.PlaybackService
 import com.example.ui.AppDestination
 import com.example.ui.LibraryTab
 import com.example.ui.MainViewModel
 import com.example.ui.components.AddToPlaylistDialog
-import com.example.ui.components.AnimatedWaveformIndicator
 import com.example.ui.components.CreatePlaylistDialog
 import com.example.ui.components.MiniPlayerBar
 import com.example.ui.components.PulseSidebarDrawer
@@ -115,6 +118,7 @@ import com.example.ui.components.PulseSnackbarOverlay
 import com.example.ui.components.PulseSplashIntro
 import com.example.ui.components.SongInfoDialog
 import com.example.ui.components.TrackActionsBottomSheet
+import com.example.ui.nowplaying.MiniRibbonIndicator
 import com.example.ui.screens.AlbumsTabContent
 import com.example.ui.screens.EqualizerBottomSheet
 import com.example.ui.screens.FavoritesScreen
@@ -122,14 +126,18 @@ import com.example.ui.screens.FoldersTabContent
 import com.example.ui.screens.NowPlayingSheet
 import com.example.ui.screens.PlaylistsTabContent
 import com.example.ui.screens.PortalDownloaderScreen
+import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.SongsTabContent
 import com.example.ui.theme.AppThemeMode
-import com.example.ui.theme.DarkBg
-import com.example.ui.theme.LightBg
+import com.example.ui.theme.DarkTokens
+import com.example.ui.theme.LightTokens
 import com.example.ui.theme.LocalReducedMotion
 import com.example.ui.theme.MotionTokens
 import com.example.ui.theme.PulseRadius
+import com.example.ui.theme.PulseSignatureGlowBackdrop
+import com.example.ui.theme.PulseSpace
 import com.example.ui.theme.PulseThemeTokens
+import com.example.ui.theme.PulseType
 import com.example.ui.theme.PulseWaveTheme
 import com.example.ui.theme.pressScale
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -200,12 +208,15 @@ private fun PulseWaveRoot(
     val isEqSheetOpen by viewModel.isEqualizerSheetOpen.collectAsStateWithLifecycle()
     val requestedAlbumName by viewModel.requestedAlbumName.collectAsStateWithLifecycle()
     val prefs by viewModel.preferences.collectAsStateWithLifecycle()
+    val hasLoadedPrefs by viewModel.hasLoadedPreferences.collectAsStateWithLifecycle()
     val downloadTasks by viewModel.downloadTasks.collectAsStateWithLifecycle()
     val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
 
     var showSplash by remember { mutableStateOf(true) }
     var isSearchVisible by remember { mutableStateOf(false) }
+    var isSettingsOpen by remember { mutableStateOf(false) }
     var isNowPlayingExpanded by remember { mutableStateOf(false) }
+    var hasTriggeredNotifPromptThisSession by remember { mutableStateOf(false) }
     var trackMenuContext by remember { mutableStateOf<TrackMenuContext?>(null) }
     var songInfoTrack by remember { mutableStateOf<AudioTrack?>(null) }
     var trackForPlaylistDialog by remember { mutableStateOf<AudioTrack?>(null) }
@@ -232,7 +243,7 @@ private fun PulseWaveRoot(
             viewModel.setThemeMode(nextMode)
             return
         }
-        revealOldBg = if (isCurrentlyDark) DarkBg else LightBg
+        revealOldBg = if (isCurrentlyDark) DarkTokens.canvas else LightTokens.canvas
         revealOrigin = origin
         viewModel.setThemeMode(nextMode)
         scope.launch {
@@ -257,12 +268,21 @@ private fun PulseWaveRoot(
         Manifest.permission.READ_EXTERNAL_STORAGE
     }
 
-    val permissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) { results ->
-        val audioGranted = results[audioPermission] == true ||
+    val audioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val audioGranted = granted ||
             ContextCompat.checkSelfPermission(context, audioPermission) == PackageManager.PERMISSION_GRANTED
         viewModel.onPermissionUpdated(audioGranted)
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        viewModel.markPostNotificationsPrompted()
+        if (!granted) {
+            viewModel.showSnackbar("Allow notifications to control music from the lock screen")
+        }
     }
 
     val safImportLauncher = rememberLauncherForActivityResult(
@@ -271,14 +291,8 @@ private fun PulseWaveRoot(
         viewModel.importAudioFiles(uris)
     }
 
-    fun requestAudioAndNotificationPermissions() {
-        val perms = buildList {
-            add(audioPermission)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                add(Manifest.permission.POST_NOTIFICATIONS)
-            }
-        }.toTypedArray()
-        permissionLauncher.launch(perms)
+    fun requestAudioPermission() {
+        audioPermissionLauncher.launch(audioPermission)
     }
 
     val currentHasAudioPermission by rememberUpdatedState(libraryState.hasAudioPermission)
@@ -291,6 +305,8 @@ private fun PulseWaveRoot(
                 if (granted != currentHasAudioPermission) {
                     viewModel.onPermissionUpdated(granted)
                 }
+            } else if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                viewModel.persistPlaybackSnapshot()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -300,18 +316,31 @@ private fun PulseWaveRoot(
     LaunchedEffect(Unit) {
         val audioGranted = ContextCompat.checkSelfPermission(context, audioPermission) ==
             PackageManager.PERMISSION_GRANTED
-        val notifGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
-                PackageManager.PERMISSION_GRANTED
-        } else true
-
         if (audioGranted) {
             viewModel.onPermissionUpdated(true)
-            if (!notifGranted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                permissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
-            }
         } else {
-            requestAudioAndNotificationPermissions()
+            requestAudioPermission()
+        }
+    }
+
+    // Request POST_NOTIFICATIONS on Android 13+ the first time the user plays a song (not at launch)
+    LaunchedEffect(playerState.isPlaying, hasLoadedPrefs, prefs.hasPromptedPostNotifications) {
+        if (playerState.isPlaying &&
+            hasLoadedPrefs &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !prefs.hasPromptedPostNotifications &&
+            !hasTriggeredNotifPromptThisSession
+        ) {
+            hasTriggeredNotifPromptThisSession = true
+            val notifGranted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (notifGranted) {
+                viewModel.markPostNotificationsPrompted()
+            } else {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
         }
     }
 
@@ -322,7 +351,7 @@ private fun PulseWaveRoot(
         }
     }
 
-    if (isSearchVisible && !drawerState.isOpen && !isNowPlayingExpanded && destination == AppDestination.LIBRARY) {
+    if (isSearchVisible && !drawerState.isOpen && !isNowPlayingExpanded && !isSettingsOpen && destination == AppDestination.LIBRARY) {
         BackHandler {
             viewModel.setSearchQuery("")
             isSearchVisible = false
@@ -343,24 +372,30 @@ private fun PulseWaveRoot(
         Box(modifier = Modifier.fillMaxSize()) {
             ModalNavigationDrawer(
                 drawerState = drawerState,
-                scrimColor = Color.Black.copy(alpha = 0.50f),
-                gesturesEnabled = destination == AppDestination.LIBRARY && !isNowPlayingExpanded && !showSplash,
+                scrimColor = tokens.scrim,
+                gesturesEnabled = destination == AppDestination.LIBRARY && !isNowPlayingExpanded && !isSettingsOpen && !showSplash,
                 drawerContent = {
                     PulseSidebarDrawer(
                         isOpen = drawerState.isOpen,
                         currentDestination = destination,
                         isEqualizerOpen = isEqSheetOpen,
+                        isSettingsOpen = isSettingsOpen,
                         isScanning = libraryState.isScanning,
                         themeMode = prefs.themeMode,
                         totalTracksCount = libraryState.allTracks.size,
                         favoritesCount = libraryState.favoriteTracks.size,
                         onSelectDestination = { dest ->
+                            isSettingsOpen = false
                             viewModel.navigateTo(dest)
                             scope.launch { drawerState.close() }
                         },
                         onOpenEqualizer = {
                             scope.launch { drawerState.close() }
                             viewModel.openEqualizerSheet()
+                        },
+                        onOpenSettings = {
+                            scope.launch { drawerState.close() }
+                            isSettingsOpen = true
                         },
                         onRescanLibrary = {
                             viewModel.refreshLibrary(announceResult = true)
@@ -377,13 +412,16 @@ private fun PulseWaveRoot(
                 }
             ) {
                 Scaffold(
-                    containerColor = tokens.bg
+                    containerColor = tokens.canvas
                 ) { innerPadding ->
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .background(tokens.bg)
+                            .background(tokens.canvas)
                     ) {
+                        if (tokens.isDark) {
+                            PulseSignatureGlowBackdrop()
+                        }
                         AnimatedContent(
                             targetState = destination,
                             transitionSpec = {
@@ -411,9 +449,16 @@ private fun PulseWaveRoot(
                                         pageCount = { tabs.size }
                                     )
 
-                                    LaunchedEffect(selectedTab) {
+                                    LaunchedEffect(selectedTab, reducedMotion) {
                                         if (pagerState.targetPage != selectedTab.ordinal) {
-                                            pagerState.animateScrollToPage(selectedTab.ordinal)
+                                            pagerState.animateScrollToPage(
+                                                page = selectedTab.ordinal,
+                                                animationSpec = if (reducedMotion) {
+                                                    tween(MotionTokens.ReducedFade)
+                                                } else {
+                                                    MotionTokens.tabSpringSpec()
+                                                }
+                                            )
                                         }
                                     }
                                     LaunchedEffect(pagerState.settledPage) {
@@ -473,24 +518,26 @@ private fun PulseWaveRoot(
                                             when (tabs[page]) {
                                                 LibraryTab.SONGS -> SongsTabContent(
                                                     libraryState = libraryState,
+                                                    sortOrder = prefs.songsSort,
+                                                    onChangeSort = { field, dir ->
+                                                        viewModel.setSortForTab(SortTabKey.SONGS, field, dir)
+                                                    },
                                                     currentTrackUri = playerState.currentTrack?.contentUri,
                                                     isPlaying = playerState.isPlaying,
                                                     hasMiniPlayer = hasMiniPlayer,
                                                     isSearchActive = isSearchVisible,
                                                     onPlayTrack = viewModel::playTrack,
+                                                    onPlayAll = { tracks ->
+                                                        viewModel.playAllTracks(tracks, "Songs")
+                                                    },
                                                     onShuffleAll = { tracks ->
-                                                        if (tracks.isNotEmpty()) {
-                                                            if (!playerState.shuffleEnabled) {
-                                                                viewModel.toggleShuffle()
-                                                            }
-                                                            viewModel.playTrack(tracks.random(), tracks, "Songs")
-                                                        }
+                                                        viewModel.shuffleTracks(tracks, "Songs")
                                                     },
                                                     onToggleFavorite = viewModel::toggleFavorite,
                                                     onOpenTrackMenu = { track ->
                                                         trackMenuContext = TrackMenuContext(track)
                                                     },
-                                                    onGrantPermission = { requestAudioAndNotificationPermissions() },
+                                                    onGrantPermission = { requestAudioPermission() },
                                                     onOpenSettings = {
                                                         val intent = Intent(
                                                             Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
@@ -504,14 +551,22 @@ private fun PulseWaveRoot(
 
                                                 LibraryTab.PLAYLISTS -> PlaylistsTabContent(
                                                     playlists = libraryState.playlists,
+                                                    autoPlaylists = libraryState.autoPlaylists,
+                                                    sortOrder = prefs.playlistsSort,
+                                                    onChangeSort = { field, dir ->
+                                                        viewModel.setSortForTab(SortTabKey.PLAYLISTS, field, dir)
+                                                    },
                                                     currentTrackUri = playerState.currentTrack?.contentUri,
                                                     isPlaying = playerState.isPlaying,
                                                     hasMiniPlayer = hasMiniPlayer,
                                                     onCreatePlaylist = viewModel::createPlaylist,
                                                     onRenamePlaylist = viewModel::renamePlaylist,
-                                                    onDeletePlaylist = viewModel::deletePlaylist,
+                                                    onDeletePlaylist = viewModel::deletePlaylistWithUndo,
                                                     onRemoveTrackFromPlaylist = viewModel::removeTrackFromPlaylist,
+                                                    onReorderPlaylistTracks = viewModel::reorderPlaylistTracks,
                                                     onPlayTrack = viewModel::playTrack,
+                                                    onPlayAllTracks = viewModel::playAllTracks,
+                                                    onShuffleTracks = viewModel::shuffleTracks,
                                                     onToggleFavorite = viewModel::toggleFavorite,
                                                     onOpenTrackMenu = { track, extraLabel, extraAction ->
                                                         trackMenuContext = TrackMenuContext(track, extraLabel, extraAction)
@@ -520,12 +575,18 @@ private fun PulseWaveRoot(
 
                                                 LibraryTab.ALBUMS -> AlbumsTabContent(
                                                     albums = libraryState.albums,
+                                                    sortOrder = prefs.albumsSort,
+                                                    onChangeSort = { field, dir ->
+                                                        viewModel.setSortForTab(SortTabKey.ALBUMS, field, dir)
+                                                    },
                                                     requestedAlbumName = requestedAlbumName,
                                                     onClearRequestedAlbum = viewModel::clearRequestedAlbum,
                                                     currentTrackUri = playerState.currentTrack?.contentUri,
                                                     isPlaying = playerState.isPlaying,
                                                     hasMiniPlayer = hasMiniPlayer,
                                                     onPlayTrack = viewModel::playTrack,
+                                                    onPlayAllTracks = viewModel::playAllTracks,
+                                                    onShuffleTracks = viewModel::shuffleTracks,
                                                     onToggleFavorite = viewModel::toggleFavorite,
                                                     onOpenTrackMenu = { track ->
                                                         trackMenuContext = TrackMenuContext(track)
@@ -534,10 +595,16 @@ private fun PulseWaveRoot(
 
                                                 LibraryTab.FOLDERS -> FoldersTabContent(
                                                     folders = libraryState.folders,
+                                                    sortOrder = prefs.foldersSort,
+                                                    onChangeSort = { field, dir ->
+                                                        viewModel.setSortForTab(SortTabKey.FOLDERS, field, dir)
+                                                    },
                                                     currentTrackUri = playerState.currentTrack?.contentUri,
                                                     isPlaying = playerState.isPlaying,
                                                     hasMiniPlayer = hasMiniPlayer,
                                                     onPlayTrack = viewModel::playTrack,
+                                                    onPlayAllTracks = viewModel::playAllTracks,
+                                                    onShuffleTracks = viewModel::shuffleTracks,
                                                     onToggleFavorite = viewModel::toggleFavorite,
                                                     onOpenTrackMenu = { track ->
                                                         trackMenuContext = TrackMenuContext(track)
@@ -565,6 +632,8 @@ private fun PulseWaveRoot(
                                     hasMiniPlayer = hasMiniPlayer,
                                     onBack = { viewModel.navigateTo(AppDestination.LIBRARY) },
                                     onPlayTrack = viewModel::playTrack,
+                                    onPlayAllTracks = viewModel::playAllTracks,
+                                    onShuffleTracks = viewModel::shuffleTracks,
                                     onToggleFavorite = viewModel::toggleFavorite,
                                     onOpenTrackMenu = { track ->
                                         trackMenuContext = TrackMenuContext(track)
@@ -574,6 +643,42 @@ private fun PulseWaveRoot(
                         }
                     }
                 }
+            }
+
+            // Settings Screen (slides in from right 380ms emphasized; Back slides it out)
+            AnimatedVisibility(
+                visible = isSettingsOpen,
+                enter = if (reducedMotion) {
+                    fadeIn(tween(MotionTokens.ReducedFade))
+                } else {
+                    slideInHorizontally(
+                        animationSpec = MotionTokens.emphasizedTween(MotionTokens.Slow),
+                        initialOffsetX = { it }
+                    ) + fadeIn(MotionTokens.standardTween(MotionTokens.Base))
+                },
+                exit = if (reducedMotion) {
+                    fadeOut(tween(MotionTokens.ReducedFade))
+                } else {
+                    slideOutHorizontally(
+                        animationSpec = MotionTokens.emphasizedTween(MotionTokens.Slow),
+                        targetOffsetX = { it }
+                    ) + fadeOut(MotionTokens.exitTween(MotionTokens.Base))
+                }
+            ) {
+                SettingsScreen(
+                    preferences = prefs,
+                    discoveredFolders = libraryState.discoveredFolders,
+                    hasMiniPlayer = hasMiniPlayer,
+                    onBack = { isSettingsOpen = false },
+                    onCrossfadeChange = viewModel::setCrossfadeSeconds,
+                    onEvenOutVolumeChange = viewModel::setEvenOutVolume,
+                    onHideShortAudioChange = viewModel::setHideShortAudio,
+                    onAddExcludedFolder = viewModel::addExcludedFolder,
+                    onRemoveExcludedFolder = viewModel::removeExcludedFolder,
+                    onRescanLibrary = {
+                        viewModel.refreshLibrary(forceLibraryUpdatedMessage = true)
+                    }
+                )
             }
 
             // Shared-Element Mini Player <-> Now Playing
@@ -627,8 +732,7 @@ private fun PulseWaveRoot(
                     playerState = playerState,
                     playbackPositionFlow = viewModel.playbackPositionMs,
                     eqEnabled = eqState.isEnabled,
-                    sharedTransitionScope = sharedScope,
-                    animatedVisibilityScope = this,
+                    playCount = libraryState.playCountByUri[playerState.currentTrack?.contentUri] ?: 0,
                     onCollapse = { isNowPlayingExpanded = false },
                     onTogglePlayPause = { viewModel.playbackController.togglePlayPause() },
                     onNext = { viewModel.playbackController.skipNext() },
@@ -638,7 +742,10 @@ private fun PulseWaveRoot(
                     onCycleRepeat = { viewModel.cycleRepeatMode() },
                     onToggleFavorite = viewModel::toggleFavorite,
                     onAddToPlaylist = { trackForPlaylistDialog = it },
-                    onGoToAlbum = { album -> viewModel.openAlbumFromTrack(album) },
+                    onGoToAlbum = { album ->
+                        isSettingsOpen = false
+                        viewModel.openAlbumFromTrack(album)
+                    },
                     onOpenEqualizerSheet = { viewModel.openEqualizerSheet() },
                     onSelectQueueIndex = { idx -> viewModel.playbackController.playIndex(idx) },
                     onMoveQueueItem = { from, to -> viewModel.moveQueueItem(from, to) },
@@ -650,7 +757,14 @@ private fun PulseWaveRoot(
                     onSetSleepTimerEndOfTrack = {
                         viewModel.playbackController.setSleepTimerEndOfTrack()
                         viewModel.showSnackbar("Stopping after current song")
-                    }
+                    },
+                    onShuffleAll = {
+                        viewModel.shuffleTracks(
+                            libraryState.filteredTracks.ifEmpty { libraryState.allTracks },
+                            "Songs"
+                        )
+                    },
+                    readPlayerPositionMs = { viewModel.playbackController.readLivePositionMs() }
                 )
             }
 
@@ -806,10 +920,13 @@ private fun LibraryTopBar(
         }
     }
 
+    val topCircleBg = if (tokens.isDark) tokens.glass else tokens.surfaceRaised
+    val topCircleBorder = if (tokens.isDark) tokens.glassBorder else tokens.outline
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 8.dp, vertical = 6.dp),
+            .padding(horizontal = PulseSpace.Screen - 4.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         IconButton(
@@ -819,22 +936,33 @@ private fun LibraryTopBar(
                 .pressScale()
                 .testTag("open_drawer_button")
         ) {
-            AnimatedContent(
-                targetState = isSearchVisible || isDrawerOpen,
-                transitionSpec = {
-                    fadeIn(MotionTokens.standardTween(MotionTokens.Fast)) togetherWith
-                        fadeOut(MotionTokens.exitTween(MotionTokens.Fast))
-                },
-                label = "nav_icon_morph"
-            ) { showBack ->
-                Icon(
-                    imageVector = if (showBack) Icons.AutoMirrored.Rounded.ArrowBack else Icons.Rounded.Menu,
-                    contentDescription = if (showBack) "Back" else "Open menu",
-                    tint = tokens.textPrimary,
-                    modifier = Modifier.graphicsLayer {
-                        rotationZ = if (!isSearchVisible) menuRotation else 0f
-                    }
-                )
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(topCircleBg)
+                    .border(1.dp, topCircleBorder, CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                AnimatedContent(
+                    targetState = isSearchVisible || isDrawerOpen,
+                    transitionSpec = {
+                        fadeIn(MotionTokens.standardTween(MotionTokens.Fast)) togetherWith
+                            fadeOut(MotionTokens.exitTween(MotionTokens.Fast))
+                    },
+                    label = "nav_icon_morph"
+                ) { showBack ->
+                    Icon(
+                        imageVector = if (showBack) Icons.AutoMirrored.Rounded.ArrowBack else Icons.Rounded.Menu,
+                        contentDescription = if (showBack) "Back" else "Open menu",
+                        tint = tokens.textPrimary,
+                        modifier = Modifier
+                            .size(20.dp)
+                            .graphicsLayer {
+                                rotationZ = if (!isSearchVisible) menuRotation else 0f
+                            }
+                    )
+                }
             }
         }
 
@@ -856,10 +984,10 @@ private fun LibraryTopBar(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(end = 8.dp)
+                        .padding(start = 4.dp, end = 4.dp)
                         .clip(RoundedCornerShape(PulseRadius.Field))
                         .background(tokens.surfaceRaised)
-                        .border(1.dp, tokens.accent, RoundedCornerShape(PulseRadius.Field))
+                        .border(1.dp, tokens.outlineStrong, RoundedCornerShape(PulseRadius.Field))
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -874,14 +1002,14 @@ private fun LibraryTopBar(
                         if (searchQuery.isEmpty()) {
                             Text(
                                 text = "Search songs, artists, folders",
-                                style = MaterialTheme.typography.bodyMedium,
+                                style = PulseType.body,
                                 color = tokens.textSecondary
                             )
                         }
                         BasicTextField(
                             value = searchQuery,
                             onValueChange = onSearchQueryChange,
-                            textStyle = MaterialTheme.typography.bodyLarge.copy(color = tokens.textPrimary),
+                            textStyle = PulseType.body.copy(color = tokens.textPrimary),
                             cursorBrush = SolidColor(tokens.accent),
                             singleLine = true,
                             modifier = Modifier
@@ -911,13 +1039,13 @@ private fun LibraryTopBar(
                 ) {
                     Text(
                         text = "PulseWave",
-                        style = MaterialTheme.typography.titleLarge,
+                        style = PulseType.title,
                         color = tokens.textPrimary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier
                             .weight(1f)
-                            .padding(horizontal = 4.dp)
+                            .padding(horizontal = 6.dp)
                     )
 
                     IconButton(
@@ -934,20 +1062,31 @@ private fun LibraryTopBar(
                             }
                             .testTag("topbar_theme_toggle")
                     ) {
-                        AnimatedContent(
-                            targetState = isCurrentlyDark,
-                            transitionSpec = {
-                                fadeIn(MotionTokens.standardTween(MotionTokens.Slow)) togetherWith
-                                    fadeOut(MotionTokens.exitTween(MotionTokens.Slow))
-                            },
-                            label = "sun_moon_crossfade"
-                        ) { dark ->
-                            Icon(
-                                imageVector = if (dark) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
-                                contentDescription = "Switch theme",
-                                tint = tokens.textSecondary,
-                                modifier = Modifier.graphicsLayer { rotationZ = themeIconRotation }
-                            )
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(topCircleBg)
+                                .border(1.dp, topCircleBorder, CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            AnimatedContent(
+                                targetState = isCurrentlyDark,
+                                transitionSpec = {
+                                    fadeIn(MotionTokens.standardTween(MotionTokens.Slow)) togetherWith
+                                        fadeOut(MotionTokens.exitTween(MotionTokens.Slow))
+                                },
+                                label = "sun_moon_crossfade"
+                            ) { dark ->
+                                Icon(
+                                    imageVector = if (dark) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
+                                    contentDescription = "Switch theme",
+                                    tint = tokens.textPrimary,
+                                    modifier = Modifier
+                                        .size(20.dp)
+                                        .graphicsLayer { rotationZ = themeIconRotation }
+                                )
+                            }
                         }
                     }
 
@@ -958,14 +1097,23 @@ private fun LibraryTopBar(
                             .pressScale()
                             .testTag("search_toggle_button")
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Search,
-                            contentDescription = "Search library",
-                            tint = tokens.textSecondary
-                        )
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(topCircleBg)
+                                .border(1.dp, topCircleBorder, CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Search,
+                                contentDescription = "Search library",
+                                tint = tokens.textPrimary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                     }
 
-                    // Visualizer icon: bars bounce ONLY while playing (Section 5F)
                     IconButton(
                         onClick = onOpenNowPlayingOrEq,
                         modifier = Modifier
@@ -973,11 +1121,16 @@ private fun LibraryTopBar(
                             .pressScale()
                             .testTag("topbar_visualizer_btn")
                     ) {
-                        AnimatedWaveformIndicator(
-                            isPlaying = isPlaying,
-                            color = if (isPlaying) tokens.accentAlt else tokens.textSecondary,
-                            modifier = Modifier.size(18.dp)
-                        )
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(topCircleBg)
+                                .border(1.dp, topCircleBorder, CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            MiniRibbonIndicator(isPlaying = isPlaying)
+                        }
                     }
 
                     IconButton(
@@ -987,11 +1140,25 @@ private fun LibraryTopBar(
                             .pressScale()
                             .testTag("topbar_eq_button")
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Equalizer,
-                            contentDescription = "Equalizer and FX",
-                            tint = if (eqEnabled) tokens.accent else tokens.textSecondary
-                        )
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(topCircleBg)
+                                .border(
+                                    1.dp,
+                                    if (eqEnabled) tokens.accent else topCircleBorder,
+                                    CircleShape
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Equalizer,
+                                contentDescription = "Equalizer and FX",
+                                tint = if (eqEnabled) tokens.accent else tokens.textSecondary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -1000,9 +1167,8 @@ private fun LibraryTopBar(
 }
 
 /**
- * Tabs with shared sliding pill indicator (Section 5A):
- * One pill indicator (accent at 16% behind label, label turns accent) slides smoothly
- * between tabs following HorizontalPager swipe offset.
+ * Tabs with shared sliding pill indicator:
+ * One pill (radius 19dp) slides behind active label following HorizontalPager swipe offset.
  */
 @Composable
 private fun SlidingPillTabRow(
@@ -1017,14 +1183,15 @@ private fun SlidingPillTabRow(
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 4.dp)
+            .padding(horizontal = PulseSpace.Screen, vertical = 4.dp)
             .height(44.dp)
     ) {
         val tabWidthDp = maxWidth / tabs.size
         val tabWidthPx = with(density) { tabWidthDp.toPx() }
         val continuousPage = (currentPage + pageOffsetFraction).coerceIn(0f, (tabs.size - 1).toFloat())
+        val pillBg = if (tokens.isDark) tokens.glassStrong else tokens.surface
+        val pillBorder = if (tokens.isDark) tokens.glassBorder else tokens.outline
 
-        // Shared sliding pill (accent at 16%)
         Box(
             modifier = Modifier
                 .width(tabWidthDp)
@@ -1033,8 +1200,9 @@ private fun SlidingPillTabRow(
                 .graphicsLayer {
                     translationX = continuousPage * tabWidthPx
                 }
-                .clip(RoundedCornerShape(PulseRadius.Field))
-                .background(tokens.accent.copy(alpha = 0.16f))
+                .clip(RoundedCornerShape(19.dp))
+                .background(pillBg)
+                .border(1.dp, pillBorder, RoundedCornerShape(19.dp))
         )
 
         Row(
@@ -1044,7 +1212,7 @@ private fun SlidingPillTabRow(
             tabs.forEachIndexed { idx, tab ->
                 val isSelected = idx == currentPage
                 val labelColor by animateColorAsState(
-                    targetValue = if (isSelected) tokens.accent else tokens.textSecondary,
+                    targetValue = if (isSelected) tokens.textPrimary else tokens.textSecondary,
                     animationSpec = MotionTokens.standardTween(MotionTokens.Fast),
                     label = "tab_label_$idx"
                 )
@@ -1052,14 +1220,14 @@ private fun SlidingPillTabRow(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
-                        .clip(RoundedCornerShape(PulseRadius.Field))
+                        .clip(RoundedCornerShape(19.dp))
                         .clickable { onSelectTab(tab) }
                         .testTag("tab_${tab.name.lowercase()}"),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
                         text = tab.title,
-                        style = MaterialTheme.typography.labelLarge,
+                        style = PulseType.label,
                         color = labelColor,
                         maxLines = 1,
                         softWrap = false

@@ -29,6 +29,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.dp
 import com.example.ui.theme.LocalReducedMotion
 import com.example.ui.theme.MotionTokens
+import com.example.ui.theme.PulseSignatureGlowBackdrop
 import com.example.ui.theme.PulseThemeTokens
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -62,9 +63,13 @@ fun PulseSplashIntro(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(tokens.bg),
+            .background(tokens.canvas),
         contentAlignment = Alignment.Center
     ) {
+        if (tokens.isDark) {
+            PulseSignatureGlowBackdrop(modifier = Modifier.fillMaxSize())
+        }
+
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
@@ -78,7 +83,7 @@ fun PulseSplashIntro(
                         scaleY = logoScale.value
                     }
                     .clip(RoundedCornerShape(20.dp))
-                    .background(tokens.surfaceRaised),
+                    .background(if (tokens.isDark) tokens.glassStrong else tokens.surfaceRaised),
                 contentAlignment = Alignment.Center
             ) {
                 Canvas(modifier = Modifier.size(40.dp)) {

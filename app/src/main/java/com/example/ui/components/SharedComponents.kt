@@ -79,6 +79,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -101,18 +102,24 @@ import coil.compose.SubcomposeAsyncImage
 import coil.request.ImageRequest
 import com.example.data.media.AlbumArtCache
 import com.example.data.media.ArtworkPaletteCache
+import com.example.data.media.NowPlayingArtworkProcessor
 import com.example.data.model.AudioTrack
 import com.example.data.model.PlaylistWithTracks
 import com.example.ui.PulseSnackbarMessage
+import com.example.ui.nowplaying.MiniRibbonIndicator
 import com.example.ui.theme.BadgeChipStyle
+import com.example.ui.theme.InterFontFamily
 import com.example.ui.theme.LocalReducedMotion
 import com.example.ui.theme.MotionTokens
 import com.example.ui.theme.PulseRadius
+import com.example.ui.theme.PulseSignatureGlowBackdrop
 import com.example.ui.theme.PulseThemeTokens
+import com.example.ui.theme.PulseType
 import com.example.ui.theme.SmallInfoTextStyle
-import com.example.ui.theme.SoraFontFamily
 import com.example.ui.theme.TabularTimeStyle
+import com.example.ui.theme.placeholderBrush
 import com.example.ui.theme.pressScale
+import com.example.ui.theme.ribbonBrush
 import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.abs
@@ -142,31 +149,41 @@ fun rememberIsAppForeground(): Boolean {
 }
 
 /**
- * Album artwork with exact-size decoding and generated fallback
- * (135° signature gradient + large first letter in Sora 600).
+ * Album artwork with exact-size decoding and generated Inter fallback.
  */
 @Composable
 fun AlbumArtThumb(
     albumArtUri: String?,
     size: Dp,
-    cornerRadius: Dp = PulseRadius.MiniPlayerArt,
+    cornerRadius: Dp = PulseRadius.Thumb,
     trackUri: String? = null,
     title: String = "PulseWave",
     fillContainer: Boolean = false,
+    preferCropped: Boolean = false,
+    clipShape: Shape? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
     val sizePx = remember(size, density) { with(density) { size.roundToPx().coerceIn(64, 1024) } }
     val resolvedUri by produceState<String?>(
-        initialValue = trackUri?.let { AlbumArtCache.getCachedFileUri(context, it) } ?: albumArtUri,
+        initialValue = trackUri?.let {
+            NowPlayingArtworkProcessor.getCroppedCachedFileUri(context, it)
+                ?: AlbumArtCache.getCachedFileUri(context, it)
+        } ?: albumArtUri,
         key1 = trackUri,
-        key2 = albumArtUri
+        key2 = albumArtUri,
+        key3 = preferCropped
     ) {
-        value = AlbumArtCache.resolveCoverForTrack(context, trackUri, albumArtUri)
+        value = NowPlayingArtworkProcessor.resolveCroppedCoverUri(
+            context = context,
+            trackUri = trackUri,
+            fallbackArtUri = albumArtUri,
+            ensureProcessed = preferCropped
+        )
     }
 
-    val shape = RoundedCornerShape(cornerRadius)
+    val shape = clipShape ?: RoundedCornerShape(cornerRadius)
     Box(
         modifier = (if (fillContainer) modifier else modifier.size(size))
             .clip(shape)
@@ -206,15 +223,15 @@ fun GeneratedTitleCover(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(tokens.signatureGradientBrush()),
+            .background(tokens.placeholderBrush()),
         contentAlignment = Alignment.Center
     ) {
         Text(
             text = glyph,
-            fontFamily = SoraFontFamily,
+            fontFamily = InterFontFamily,
             fontWeight = FontWeight.SemiBold,
             fontSize = fontSize,
-            color = Color.White,
+            color = if (tokens.isDark) tokens.textPrimary else tokens.onInk,
             maxLines = 1
         )
     }
@@ -352,7 +369,9 @@ fun AnimatedWaveformIndicator(
         val bars = listOf(bar1, bar2, bar3)
         val barWidth = (size.width / 5f).coerceAtLeast(2.dp.toPx())
         val gap = (size.width - barWidth * 3f) / 2f
-        val brush = if (useSignatureGradient) tokens.signatureGradientBrush(size.width, size.height) else null
+        val brush = if (useSignatureGradient) {
+            tokens.ribbonBrush(startX = 0f, endX = size.width)
+        } else null
         bars.forEachIndexed { idx, frac ->
             val h = (size.height * frac).coerceAtLeast(barWidth)
             val x = idx * (barWidth + gap)
@@ -376,8 +395,7 @@ fun AnimatedWaveformIndicator(
 }
 
 /**
- * Exact badge chip for "y2mate" and "In-App Only":
- * Inter 500 11sp, accent at 14% background, accent text, radius 8, padding 6x2dp.
+ * 26dp radius-13 chip for "y2mate", "In-App Only", and "Auto".
  */
 @Composable
 fun PulseBadgeChip(
@@ -386,18 +404,23 @@ fun PulseBadgeChip(
     modifier: Modifier = Modifier
 ) {
     val tokens = PulseThemeTokens
+    val chipBg = if (tokens.isDark) tokens.glass else tokens.surface
+    val chipBorder = if (tokens.isDark) tokens.glassBorder else tokens.outline
+    val chipFg = if (tokens.isDark) tokens.accent else tokens.ink
     Row(
         modifier = modifier
-            .clip(RoundedCornerShape(PulseRadius.Badge))
-            .background(tokens.accent.copy(alpha = 0.14f))
-            .padding(horizontal = 6.dp, vertical = 2.dp),
+            .height(26.dp)
+            .clip(RoundedCornerShape(PulseRadius.Chip))
+            .background(chipBg)
+            .border(1.dp, chipBorder, RoundedCornerShape(PulseRadius.Chip))
+            .padding(horizontal = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         if (leadingIcon != null) {
             Icon(
                 imageVector = leadingIcon,
                 contentDescription = null,
-                tint = tokens.accent,
+                tint = chipFg,
                 modifier = Modifier.size(12.dp)
             )
             Spacer(modifier = Modifier.width(4.dp))
@@ -405,7 +428,7 @@ fun PulseBadgeChip(
         Text(
             text = text,
             style = BadgeChipStyle,
-            color = tokens.accent,
+            color = chipFg,
             maxLines = 1
         )
     }
@@ -553,14 +576,16 @@ fun TrackListItem(
     val rowBg by animateColorAsState(
         targetValue = when {
             tapFlash -> tokens.accent.copy(alpha = 0.10f)
-            isCurrentTrack -> tokens.surfaceRaised.copy(alpha = 0.65f)
-            else -> Color.Transparent
+            isCurrentTrack -> tokens.surface
+            else -> tokens.transparent
         },
         animationSpec = MotionTokens.standardTween(MotionTokens.Fast),
         label = "row_bg_tint"
     )
     val titleColor by animateColorAsState(
-        targetValue = if (isCurrentTrack) tokens.accentAlt else tokens.textPrimary,
+        targetValue = if (isCurrentTrack) {
+            if (tokens.isDark) tokens.textPrimary else tokens.ink
+        } else tokens.textPrimary,
         animationSpec = MotionTokens.standardTween(MotionTokens.Fast),
         label = "row_title_color"
     )
@@ -572,10 +597,15 @@ fun TrackListItem(
                 alpha = entranceProgress.value
                 translationY = (1f - entranceProgress.value) * 8.dp.toPx()
             }
-            .padding(horizontal = 16.dp, vertical = 2.dp)
+            .padding(horizontal = 20.dp, vertical = 2.dp)
             .pressScale()
-            .clip(RoundedCornerShape(PulseRadius.ListRow))
+            .clip(RoundedCornerShape(PulseRadius.Row))
             .background(rowBg)
+            .then(
+                if (isCurrentTrack && tokens.isDark) {
+                    Modifier.border(1.dp, tokens.glassBorder, RoundedCornerShape(PulseRadius.Row))
+                } else Modifier
+            )
             .combinedClickable(
                 onClick = {
                     tapFlash = true
@@ -587,7 +617,7 @@ fun TrackListItem(
                     onOpenMenu()
                 }
             )
-            .padding(horizontal = 8.dp, vertical = 8.dp),
+            .padding(horizontal = 8.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         if (trackNumber != null) {
@@ -595,75 +625,58 @@ fun TrackListItem(
                 modifier = Modifier.width(24.dp),
                 contentAlignment = Alignment.Center
             ) {
-                if (isCurrentTrack) {
-                    AnimatedWaveformIndicator(
-                        isPlaying = isPlaying,
-                        color = tokens.accentAlt,
-                        modifier = Modifier.size(14.dp)
-                    )
-                } else {
-                    Text(
-                        text = trackNumber.toString(),
-                        style = TabularTimeStyle,
-                        color = tokens.textSecondary,
-                        textAlign = TextAlign.Center
-                    )
-                }
+                Text(
+                    text = trackNumber.toString(),
+                    style = PulseType.tabularCaption,
+                    color = if (isCurrentTrack) tokens.textPrimary else tokens.textTertiary,
+                    textAlign = TextAlign.Center
+                )
             }
             Spacer(modifier = Modifier.width(8.dp))
         }
 
-        Box(contentAlignment = Alignment.Center) {
-            AlbumArtThumb(
-                albumArtUri = track.albumArtUri,
-                size = 44.dp,
-                cornerRadius = PulseRadius.MiniPlayerArt,
-                trackUri = track.contentUri,
-                title = track.title
-            )
-            if (isCurrentTrack && trackNumber == null) {
-                Box(
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(RoundedCornerShape(PulseRadius.MiniPlayerArt))
-                        .background(Color.Black.copy(alpha = 0.52f)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    AnimatedWaveformIndicator(
-                        isPlaying = isPlaying,
-                        color = tokens.accentAlt,
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
-            }
-        }
+        AlbumArtThumb(
+            albumArtUri = track.albumArtUri,
+            size = 44.dp,
+            cornerRadius = PulseRadius.Thumb,
+            trackUri = track.contentUri,
+            title = track.title
+        )
 
         Spacer(modifier = Modifier.width(12.dp))
 
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = track.title,
-                style = MaterialTheme.typography.titleMedium,
+                style = PulseType.bodyStrong,
                 color = titleColor,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
             Spacer(modifier = Modifier.height(2.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = track.artist,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = tokens.textSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false)
-                )
-                Text(
-                    text = "  •  ${formatDuration(track.durationMs)}",
-                    style = TabularTimeStyle,
-                    color = tokens.textSecondary
-                )
-            }
+            Text(
+                text = track.artist,
+                style = PulseType.caption,
+                color = tokens.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        Spacer(modifier = Modifier.width(8.dp))
+
+        if (isCurrentTrack) {
+            MiniRibbonIndicator(
+                isPlaying = isPlaying,
+                modifier = Modifier.padding(horizontal = 4.dp)
+            )
+        } else {
+            Text(
+                text = formatDuration(track.durationMs),
+                style = PulseType.tabularLabel,
+                color = tokens.textSecondary,
+                maxLines = 1
+            )
         }
 
         IconButton(
@@ -705,7 +718,7 @@ fun TrackListItem(
 }
 
 /**
- * Long-press / overflow bottom-sheet menu for a track (Section 5G):
+ * Long-press / overflow bottom-sheet menu for a track:
  * Play next, Add to queue, Add to playlist, Favorite, Song info, Delete.
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -725,15 +738,28 @@ fun TrackActionsBottomSheet(
     val tokens = PulseThemeTokens
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        containerColor = tokens.surface,
-        shape = RoundedCornerShape(topStart = PulseRadius.SheetTop, topEnd = PulseRadius.SheetTop)
+        containerColor = tokens.sheetBase,
+        shape = RoundedCornerShape(topStart = PulseRadius.SheetTop, topEnd = PulseRadius.SheetTop),
+        dragHandle = {
+            Box(
+                modifier = Modifier
+                    .padding(top = 12.dp, bottom = 8.dp)
+                    .size(width = 36.dp, height = 4.dp)
+                    .clip(CircleShape)
+                    .background(if (tokens.isDark) tokens.glassBorder else tokens.outlineStrong)
+            )
+        }
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(bottom = 16.dp)
-        ) {
+        Box(modifier = Modifier.fillMaxWidth()) {
+            if (tokens.isDark) {
+                PulseSignatureGlowBackdrop(alpha = 0.55f, modifier = Modifier.matchParentSize())
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(bottom = 16.dp)
+            ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -833,6 +859,7 @@ fun TrackActionsBottomSheet(
                 }
             )
         }
+        }
     }
 }
 
@@ -886,7 +913,7 @@ fun SongInfoDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = tokens.surface,
+        containerColor = tokens.menuSurface,
         title = {
             Text(
                 text = "Song info",
@@ -1018,9 +1045,13 @@ fun PulseSnackbarOverlay(
                                 onDragCancel = { dragY = 0f }
                             )
                         }
-                        .border(1.dp, tokens.outline, RoundedCornerShape(PulseRadius.ListRow)),
-                    shape = RoundedCornerShape(PulseRadius.ListRow),
-                    color = tokens.surfaceRaised
+                        .then(
+                            if (tokens.isDark) {
+                                Modifier.border(1.dp, tokens.glassBorder, RoundedCornerShape(PulseRadius.Card))
+                            } else Modifier
+                        ),
+                    shape = RoundedCornerShape(PulseRadius.Card),
+                    color = if (tokens.isDark) tokens.menuSurface else tokens.ink
                 ) {
                     Row(
                         modifier = Modifier
@@ -1030,8 +1061,8 @@ fun PulseSnackbarOverlay(
                     ) {
                         Text(
                             text = msg.text,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = tokens.textPrimary,
+                            style = PulseType.body,
+                            color = if (tokens.isDark) tokens.textPrimary else tokens.onInk,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
@@ -1040,10 +1071,10 @@ fun PulseSnackbarOverlay(
                             Spacer(modifier = Modifier.width(12.dp))
                             Text(
                                 text = msg.actionLabel,
-                                style = MaterialTheme.typography.labelLarge,
-                                color = tokens.accent,
+                                style = PulseType.label,
+                                color = if (tokens.isDark) tokens.accent else tokens.onInk,
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(PulseRadius.Badge))
+                                    .clip(RoundedCornerShape(PulseRadius.Chip))
                                     .clickable {
                                         msg.onAction.invoke()
                                         onDismiss()
@@ -1070,7 +1101,7 @@ fun CreatePlaylistDialog(
     var text by remember { mutableStateOf(initialName) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = tokens.surface,
+        containerColor = tokens.menuSurface,
         title = { Text(title, style = MaterialTheme.typography.titleLarge, color = tokens.textPrimary) },
         text = {
             OutlinedTextField(
@@ -1112,7 +1143,7 @@ fun AddToPlaylistDialog(
     val tokens = PulseThemeTokens
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = tokens.surface,
+        containerColor = tokens.menuSurface,
         title = {
             Column {
                 Text("Add to playlist", style = MaterialTheme.typography.titleLarge, color = tokens.textPrimary)

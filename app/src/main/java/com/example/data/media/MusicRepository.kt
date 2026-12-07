@@ -5,10 +5,15 @@ import com.example.data.local.DownloadRecordEntity
 import com.example.data.local.EqPresetEntity
 import com.example.data.local.FavoriteTrackEntity
 import com.example.data.local.MusicDao
+import com.example.data.local.PlayHistoryEntity
 import com.example.data.local.PlaylistEntity
 import com.example.data.local.PlaylistTrackEntity
-import com.example.data.model.AudioTrack
 import kotlinx.coroutines.flow.Flow
+
+data class DeletedPlaylistSnapshot(
+    val playlist: PlaylistEntity,
+    val tracks: List<PlaylistTrackEntity>
+)
 
 class MusicRepository(
     private val dao: MusicDao,
@@ -20,8 +25,10 @@ class MusicRepository(
     val eqPresetsFlow: Flow<List<EqPresetEntity>> = dao.observeEqPresets()
     val importedTracksFlow = dao.observeImportedTracks()
     val downloadRecordsFlow: Flow<List<DownloadRecordEntity>> = dao.observeDownloadRecords()
+    val playHistoryFlow: Flow<List<PlayHistoryEntity>> = dao.observePlayHistory()
 
-    suspend fun scanDeviceTracks(): List<AudioTrack> = scanner.scanDeviceAudio()
+    suspend fun scanDeviceTracks(excludedFolders: Set<String> = emptySet()): ScanResult =
+        scanner.scanDeviceAudio(excludedFolders)
 
     suspend fun importAudioFile(uri: Uri): Boolean {
         val entity = scanner.extractSafTrack(uri) ?: return false
@@ -42,8 +49,15 @@ class MusicRepository(
         }
     }
 
-    suspend fun deletePlaylist(playlistId: Long) {
+    suspend fun deletePlaylistWithSnapshot(playlistId: Long): DeletedPlaylistSnapshot? {
+        val playlist = dao.getPlaylistById(playlistId) ?: return null
+        val tracks = dao.getPlaylistTracksSync(playlistId)
         dao.deletePlaylist(playlistId)
+        return DeletedPlaylistSnapshot(playlist = playlist, tracks = tracks)
+    }
+
+    suspend fun restorePlaylist(snapshot: DeletedPlaylistSnapshot) {
+        dao.restorePlaylistWithTracks(snapshot.playlist, snapshot.tracks)
     }
 
     suspend fun addTrackToPlaylist(playlistId: Long, trackUri: String): Boolean {
@@ -62,6 +76,10 @@ class MusicRepository(
 
     suspend fun removeTrackFromPlaylist(playlistId: Long, trackUri: String) {
         dao.removeTrackFromPlaylist(playlistId, trackUri)
+    }
+
+    suspend fun reorderPlaylistTracks(playlistId: Long, orderedTrackUris: List<String>) {
+        dao.reorderPlaylistTracks(playlistId, orderedTrackUris)
     }
 
     suspend fun toggleFavorite(trackUri: String, currentlyFavorite: Boolean) {

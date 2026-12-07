@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -32,9 +33,8 @@ import androidx.compose.material.icons.rounded.SpatialAudio
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
@@ -53,7 +53,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -67,7 +66,10 @@ import com.example.playback.EqualizerUiState
 import com.example.ui.theme.LocalReducedMotion
 import com.example.ui.theme.MotionTokens
 import com.example.ui.theme.PulseRadius
+import com.example.ui.theme.PulseSignatureGlowBackdrop
+import com.example.ui.theme.PulseSpace
 import com.example.ui.theme.PulseThemeTokens
+import com.example.ui.theme.PulseType
 import com.example.ui.theme.TabularTimeStyle
 import com.example.ui.theme.pressScale
 import java.util.Locale
@@ -120,140 +122,165 @@ fun EqualizerBottomSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = tokens.surface,
-        shape = RoundedCornerShape(topStart = PulseRadius.SheetTop, topEnd = PulseRadius.SheetTop)
+        containerColor = tokens.sheetBase,
+        shape = RoundedCornerShape(topStart = PulseRadius.SheetTop, topEnd = PulseRadius.SheetTop),
+        dragHandle = {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 12.dp, bottom = 4.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(36.dp)
+                        .height(4.dp)
+                        .clip(CircleShape)
+                        .background(tokens.outlineStrong)
+                )
+            }
+        }
     ) {
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .fillMaxHeight(0.88f)
-                .verticalScroll(rememberScrollState())
-                .navigationBarsPadding()
-                .padding(bottom = 24.dp)
         ) {
-            // Header row
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Equalizer & FX",
-                        style = MaterialTheme.typography.titleLarge,
-                        color = tokens.textPrimary
-                    )
-                    Text(
-                        text = if (eqState.isEnabled) "Active" else "Bypassed • original audio",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (eqState.isEnabled) tokens.accentAlt else tokens.textSecondary
-                    )
-                }
-                TextButton(
-                    onClick = onResetClean,
-                    modifier = Modifier.testTag("eq_reset_clean_btn")
-                ) {
-                    Text("Reset", color = tokens.textSecondary)
-                }
-                Spacer(modifier = Modifier.width(4.dp))
-                Switch(
-                    checked = eqState.isEnabled,
-                    onCheckedChange = onToggleEnabled,
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color.White,
-                        checkedTrackColor = tokens.accent,
-                        uncheckedThumbColor = tokens.textSecondary,
-                        uncheckedTrackColor = tokens.surfaceRaised,
-                        uncheckedBorderColor = tokens.outline
-                    ),
-                    modifier = Modifier.testTag("eq_master_switch")
-                )
+            if (tokens.isDark) {
+                PulseSignatureGlowBackdrop(alpha = 0.55f)
             }
-
-            eqState.hardwareNote?.let { note ->
-                Text(
-                    text = note,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = tokens.textSecondary,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
-                )
-            }
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            // Presets row
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                AudioEffectManager.builtInPresets.keys.forEach { presetName ->
-                    val selected = eqState.activePresetName == presetName
-                    PresetPill(
-                        label = presetName,
-                        selected = selected,
-                        onClick = { onSelectBuiltInPreset(presetName) },
-                        modifier = Modifier.testTag("eq_preset_$presetName")
-                    )
-                }
-
-                customPresets.forEach { custom ->
-                    val selected = eqState.activePresetName == custom.name
-                    PresetPill(
-                        label = custom.name,
-                        selected = selected,
-                        onClick = { onSelectCustomPreset(custom) },
-                        onDelete = { onDeleteCustomPreset(custom.id) }
-                    )
-                }
-
-                Row(
-                    modifier = Modifier
-                        .pressScale()
-                        .clip(RoundedCornerShape(PulseRadius.Badge))
-                        .background(tokens.surfaceRaised)
-                        .border(1.dp, tokens.outline, RoundedCornerShape(PulseRadius.Badge))
-                        .clickable { showSaveDialog = true }
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
-                        .testTag("eq_save_preset_chip"),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Add,
-                        contentDescription = null,
-                        tint = tokens.accent,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text(
-                        text = "Save preset",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = tokens.textPrimary
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(16.dp))
-
-            // Frequency Bands Card
             Column(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp)
-                    .clip(RoundedCornerShape(PulseRadius.Card))
-                    .background(tokens.surfaceRaised)
-                    .padding(16.dp)
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .navigationBarsPadding()
+                    .padding(bottom = 24.dp)
             ) {
-                Text(
-                    text = "Frequency bands",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = tokens.textPrimary
-                )
+                // Header row
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = PulseSpace.Screen, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Equalizer & FX",
+                            style = PulseType.title,
+                            color = tokens.textPrimary
+                        )
+                        Text(
+                            text = if (eqState.isEnabled) "Active" else "Bypassed • original audio",
+                            style = PulseType.caption,
+                            color = if (eqState.isEnabled) tokens.accentAlt else tokens.textSecondary
+                        )
+                    }
+                    TextButton(
+                        onClick = onResetClean,
+                        modifier = Modifier.testTag("eq_reset_clean_btn")
+                    ) {
+                        Text("Reset", style = PulseType.label, color = tokens.textSecondary)
+                    }
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Switch(
+                        checked = eqState.isEnabled,
+                        onCheckedChange = onToggleEnabled,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = tokens.onAccent,
+                            checkedTrackColor = tokens.accent,
+                            uncheckedThumbColor = tokens.textSecondary,
+                            uncheckedTrackColor = tokens.surfaceRaised,
+                            uncheckedBorderColor = tokens.outline
+                        ),
+                        modifier = Modifier.testTag("eq_master_switch")
+                    )
+                }
+
+                eqState.hardwareNote?.let { note ->
+                    Text(
+                        text = note,
+                        style = PulseType.caption,
+                        color = tokens.textSecondary,
+                        modifier = Modifier.padding(horizontal = PulseSpace.Screen, vertical = 4.dp)
+                    )
+                }
+
                 Spacer(modifier = Modifier.height(12.dp))
+
+                // Presets row
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = PulseSpace.Screen),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    AudioEffectManager.builtInPresets.keys.forEach { presetName ->
+                        val selected = eqState.activePresetName == presetName
+                        PresetPill(
+                            label = presetName,
+                            selected = selected,
+                            onClick = { onSelectBuiltInPreset(presetName) },
+                            modifier = Modifier.testTag("eq_preset_$presetName")
+                        )
+                    }
+
+                    customPresets.forEach { custom ->
+                        val selected = eqState.activePresetName == custom.name
+                        PresetPill(
+                            label = custom.name,
+                            selected = selected,
+                            onClick = { onSelectCustomPreset(custom) },
+                            onDelete = { onDeleteCustomPreset(custom.id) }
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .pressScale()
+                            .height(30.dp)
+                            .clip(RoundedCornerShape(PulseRadius.Chip))
+                            .background(tokens.surface)
+                            .border(1.dp, tokens.outline, RoundedCornerShape(PulseRadius.Chip))
+                            .clickable { showSaveDialog = true }
+                            .padding(horizontal = 12.dp)
+                            .testTag("eq_save_preset_chip"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = null,
+                            tint = tokens.accent,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "Save preset",
+                            style = PulseType.label,
+                            color = tokens.textPrimary
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(16.dp))
+
+                // Frequency Bands Card
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = PulseSpace.Screen)
+                        .clip(RoundedCornerShape(PulseRadius.Card))
+                        .background(tokens.surface)
+                        .border(1.dp, tokens.outline, RoundedCornerShape(PulseRadius.Card))
+                        .padding(16.dp)
+                ) {
+                    Text(
+                        text = "Frequency bands",
+                        style = PulseType.heading,
+                        color = tokens.textPrimary
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
 
                 // Frequency Curve Preview
                 val curveColor = if (eqState.isEnabled) tokens.accent else tokens.outline
@@ -341,9 +368,9 @@ fun EqualizerBottomSheet(
                                     .testTag("eq_band_slider_$idx")
                             )
                             Spacer(modifier = Modifier.height(8.dp))
-                            Text(
+                        Text(
                                 text = freqLabel,
-                                style = MaterialTheme.typography.labelSmall,
+                                style = PulseType.caption,
                                 color = tokens.textSecondary,
                                 maxLines = 1,
                                 softWrap = false
@@ -376,6 +403,7 @@ fun EqualizerBottomSheet(
                 testTag = "virtualizer_slider",
                 onStrengthChange = onVirtualizerChange
             )
+            }
         }
     }
 
@@ -383,13 +411,13 @@ fun EqualizerBottomSheet(
         var presetName by remember { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { showSaveDialog = false },
-            containerColor = tokens.surface,
-            title = { Text("Save custom preset", style = MaterialTheme.typography.titleLarge, color = tokens.textPrimary) },
+            containerColor = tokens.menuSurface,
+            title = { Text("Save custom preset", style = PulseType.heading, color = tokens.textPrimary) },
             text = {
                 OutlinedTextField(
                     value = presetName,
                     onValueChange = { presetName = it },
-                    placeholder = { Text("Preset name") },
+                    placeholder = { Text("Preset name", color = tokens.textSecondary) },
                     singleLine = true,
                     shape = RoundedCornerShape(PulseRadius.Field),
                     modifier = Modifier.fillMaxWidth()
@@ -405,12 +433,12 @@ fun EqualizerBottomSheet(
                     },
                     enabled = presetName.isNotBlank()
                 ) {
-                    Text("Save", color = tokens.accent)
+                    Text("Save", style = PulseType.label, color = tokens.accent)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showSaveDialog = false }) {
-                    Text("Cancel", color = tokens.textSecondary)
+                    Text("Cancel", style = PulseType.label, color = tokens.textSecondary)
                 }
             }
         )
@@ -429,23 +457,25 @@ private fun PresetPill(
     Row(
         modifier = modifier
             .pressScale()
-            .clip(RoundedCornerShape(PulseRadius.Badge))
-            .background(if (selected) tokens.accent else tokens.surfaceRaised)
+            .height(30.dp)
+            .clip(RoundedCornerShape(PulseRadius.Chip))
+            .background(if (selected) tokens.accent else tokens.surface)
+            .border(1.dp, if (selected) tokens.transparent else tokens.outline, RoundedCornerShape(PulseRadius.Chip))
             .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
             text = label,
-            style = MaterialTheme.typography.labelMedium,
-            color = if (selected) Color.White else tokens.textPrimary
+            style = PulseType.label,
+            color = if (selected) tokens.onAccent else tokens.textPrimary
         )
         if (onDelete != null) {
             Spacer(modifier = Modifier.width(6.dp))
             Icon(
                 imageVector = Icons.Rounded.Close,
                 contentDescription = "Delete preset",
-                tint = if (selected) Color.White else tokens.textSecondary,
+                tint = if (selected) tokens.onAccent else tokens.textSecondary,
                 modifier = Modifier
                     .size(14.dp)
                     .clickable(onClick = onDelete)
@@ -517,7 +547,7 @@ private fun VerticalEqFader(
             )
 
             drawCircle(
-                color = if (enabled) Color.White else tokens.textSecondary,
+                color = if (enabled) tokens.onAccent else tokens.textSecondary,
                 radius = 7.dp.toPx(),
                 center = Offset(centerX, thumbY)
             )
@@ -546,9 +576,10 @@ private fun EffectControlCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp)
+            .padding(horizontal = PulseSpace.Screen)
             .clip(RoundedCornerShape(PulseRadius.Card))
-            .background(tokens.surfaceRaised)
+            .background(tokens.surface)
+            .border(1.dp, tokens.outline, RoundedCornerShape(PulseRadius.Card))
             .padding(16.dp)
     ) {
         Row(
@@ -558,7 +589,7 @@ private fun EffectControlCard(
             Box(
                 modifier = Modifier
                     .size(40.dp)
-                    .clip(RoundedCornerShape(PulseRadius.Field))
+                    .clip(RoundedCornerShape(PulseRadius.Thumb))
                     .background(tokens.accent.copy(alpha = 0.14f)),
                 contentAlignment = Alignment.Center
             ) {
@@ -566,8 +597,8 @@ private fun EffectControlCard(
             }
             Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Text(title, style = MaterialTheme.typography.titleMedium, color = tokens.textPrimary)
-                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = tokens.textSecondary)
+                Text(title, style = PulseType.bodyStrong, color = tokens.textPrimary)
+                Text(subtitle, style = PulseType.caption, color = tokens.textSecondary)
             }
             Text(
                 text = "$percent%",

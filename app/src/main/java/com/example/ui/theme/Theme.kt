@@ -2,23 +2,30 @@ package com.example.ui.theme
 
 import android.app.Activity
 import android.provider.Settings
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.SpringSpec
 import androidx.compose.animation.core.TweenSpec
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -27,47 +34,26 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.ImageShader
+import androidx.compose.ui.graphics.ShaderBrush
+import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
+import androidx.compose.foundation.Canvas
 
 enum class AppThemeMode(val label: String) {
     DARK("Dark"),
     LIGHT("Light"),
     SYSTEM("Auto")
-}
-
-@Immutable
-data class PulseTokens(
-    val isDark: Boolean,
-    val bg: Color,
-    val surface: Color,
-    val surfaceRaised: Color,
-    val outline: Color,
-    val textPrimary: Color,
-    val textSecondary: Color,
-    val accent: Color,
-    val accentAlt: Color,
-    val danger: Color
-) {
-    /** Signature gradient (linear 135°, #8B7CFF -> #3FE0C5). Use ONLY in max 3 designated places. */
-    fun signatureGradientBrush(width: Float = 600f, height: Float = 600f): Brush =
-        Brush.linearGradient(
-            colors = listOf(SignatureGradientStart, SignatureGradientEnd),
-            start = Offset.Zero,
-            end = Offset(width, height)
-        )
-
-    val signatureHorizontalBrush: Brush
-        get() = Brush.horizontalGradient(
-            colors = listOf(SignatureGradientStart, SignatureGradientEnd)
-        )
 }
 
 object MotionTokens {
@@ -84,6 +70,8 @@ object MotionTokens {
 
     fun <T> springSpec(): SpringSpec<T> = spring(dampingRatio = 0.8f, stiffness = 400f)
 
+    fun <T> tabSpringSpec(): SpringSpec<T> = spring(dampingRatio = 0.75f, stiffness = 380f)
+
     fun <T> standardTween(durationMillis: Int = Base): TweenSpec<T> =
         tween(durationMillis = durationMillis, easing = StandardEasing)
 
@@ -94,113 +82,207 @@ object MotionTokens {
         tween(durationMillis = durationMillis, easing = EmphasizedEasing)
 }
 
-object PulseRadius {
-    val NowPlayingArt = 28.dp
-    val SheetTop = 24.dp
-    val Card = 20.dp
-    val MiniPlayer = 16.dp
-    val Button = 14.dp
-    val Field = 12.dp
-    val ListRow = 12.dp
-    val MiniPlayerArt = 10.dp
-    val Badge = 8.dp
-}
-
-private val DarkPulseTokens = PulseTokens(
-    isDark = true,
-    bg = DarkBg,
-    surface = DarkSurface,
-    surfaceRaised = DarkSurfaceRaised,
-    outline = DarkOutline,
-    textPrimary = DarkTextPrimary,
-    textSecondary = DarkTextSecondary,
-    accent = DarkAccent,
-    accentAlt = DarkAccentAlt,
-    danger = DarkDanger
+/** Exact Material 3 ColorScheme mapping from designer Paper Light tokens. */
+val PulseLightColorScheme: ColorScheme = lightColorScheme(
+    primary = LightTokens.ink,
+    onPrimary = LightTokens.onInk,
+    primaryContainer = LightTokens.surface,
+    onPrimaryContainer = LightTokens.ink,
+    secondary = LightTokens.ink,
+    onSecondary = LightTokens.onInk,
+    secondaryContainer = LightTokens.surface,
+    onSecondaryContainer = LightTokens.ink,
+    tertiary = LightTokens.success,
+    onTertiary = LightTokens.onInk,
+    background = LightTokens.canvas,
+    onBackground = LightTokens.ink,
+    surface = LightTokens.canvas,
+    onSurface = LightTokens.ink,
+    surfaceVariant = LightTokens.surface,
+    onSurfaceVariant = LightTokens.inkSecondary,
+    surfaceDim = LightTokens.canvas,
+    surfaceBright = LightTokens.surfaceRaised,
+    surfaceContainerLowest = LightTokens.canvas,
+    surfaceContainerLow = LightTokens.canvas,
+    surfaceContainer = LightTokens.surface,
+    surfaceContainerHigh = LightTokens.surfaceRaised,
+    surfaceContainerHighest = LightTokens.surfaceRaised,
+    outline = LightTokens.outlineStrong,
+    outlineVariant = LightTokens.outline,
+    error = LightTokens.danger,
+    onError = LightTokens.onInk,
+    scrim = LightTokens.scrim
 )
 
-private val LightPulseTokens = PulseTokens(
-    isDark = false,
-    bg = LightBg,
-    surface = LightSurface,
-    surfaceRaised = LightSurfaceRaised,
-    outline = LightOutline,
-    textPrimary = LightTextPrimary,
-    textSecondary = LightTextSecondary,
-    accent = LightAccent,
-    accentAlt = LightAccentAlt,
-    danger = LightDanger
+/** Exact Material 3 ColorScheme mapping from designer Night Glass Dark tokens. */
+val PulseDarkColorScheme: ColorScheme = darkColorScheme(
+    primary = DarkTokens.accent,
+    onPrimary = DarkTokens.onAccent,
+    primaryContainer = DarkTokens.glassStrong,
+    onPrimaryContainer = DarkTokens.textPrimary,
+    secondary = DarkTokens.accentCool,
+    onSecondary = DarkTokens.onAccent,
+    secondaryContainer = DarkTokens.glassStrong,
+    onSecondaryContainer = DarkTokens.textPrimary,
+    tertiary = DarkTokens.success,
+    onTertiary = DarkTokens.onAccent,
+    background = DarkTokens.canvas,
+    onBackground = DarkTokens.textPrimary,
+    surface = DarkTokens.canvas,
+    onSurface = DarkTokens.textPrimary,
+    surfaceVariant = DarkTokens.glass,
+    onSurfaceVariant = DarkTokens.textSecondary,
+    surfaceDim = DarkTokens.canvas,
+    surfaceBright = DarkTokens.canvas,
+    surfaceContainerLowest = DarkTokens.canvas,
+    surfaceContainerLow = DarkTokens.canvas,
+    surfaceContainer = DarkTokens.canvas,
+    surfaceContainerHigh = DarkTokens.canvas,
+    surfaceContainerHighest = DarkTokens.canvas,
+    outline = DarkTokens.glassBorder,
+    outlineVariant = DarkTokens.glassBorder,
+    error = DarkTokens.danger,
+    onError = DarkTokens.onAccent,
+    scrim = DarkTokens.scrim
 )
 
 val LocalPulseTokens = staticCompositionLocalOf { DarkPulseTokens }
 val LocalReducedMotion = staticCompositionLocalOf { false }
 
+/** Backwards-compatible alias referencing the single source of truth [LocalPulseTokens]. */
 val PulseThemeTokens: PulseTokens
     @Composable get() = LocalPulseTokens.current
 
-private val PulseDarkColorScheme = darkColorScheme(
-    primary = DarkAccent,
-    onPrimary = Color.White,
-    primaryContainer = DarkAccent.copy(alpha = 0.16f),
-    onPrimaryContainer = DarkAccent,
-    secondary = DarkAccentAlt,
-    onSecondary = DarkBg,
-    secondaryContainer = DarkAccentAlt.copy(alpha = 0.16f),
-    onSecondaryContainer = DarkAccentAlt,
-    tertiary = DarkAccentAlt,
-    onTertiary = DarkBg,
-    background = DarkBg,
-    onBackground = DarkTextPrimary,
-    surface = DarkSurface,
-    onSurface = DarkTextPrimary,
-    surfaceVariant = DarkSurfaceRaised,
-    onSurfaceVariant = DarkTextSecondary,
-    surfaceContainerLowest = DarkBg,
-    surfaceContainerLow = DarkSurface,
-    surfaceContainer = DarkSurface,
-    surfaceContainerHigh = DarkSurfaceRaised,
-    surfaceContainerHighest = DarkSurfaceRaised,
-    outline = DarkOutline,
-    outlineVariant = DarkOutline,
-    error = DarkDanger,
-    onError = Color.White
-)
-
-private val PulseLightColorScheme = lightColorScheme(
-    primary = LightAccent,
-    onPrimary = Color.White,
-    primaryContainer = LightAccent.copy(alpha = 0.14f),
-    onPrimaryContainer = LightAccent,
-    secondary = LightAccentAlt,
-    onSecondary = Color.White,
-    secondaryContainer = LightAccentAlt.copy(alpha = 0.14f),
-    onSecondaryContainer = LightAccentAlt,
-    tertiary = LightAccentAlt,
-    onTertiary = Color.White,
-    background = LightBg,
-    onBackground = LightTextPrimary,
-    surface = LightSurface,
-    onSurface = LightTextPrimary,
-    surfaceVariant = LightSurfaceRaised,
-    onSurfaceVariant = LightTextSecondary,
-    surfaceContainerLowest = LightBg,
-    surfaceContainerLow = LightSurface,
-    surfaceContainer = LightSurface,
-    surfaceContainerHigh = LightSurfaceRaised,
-    surfaceContainerHighest = LightSurfaceRaised,
-    outline = LightOutline,
-    outlineVariant = LightOutline,
-    error = LightDanger,
-    onError = Color.White
-)
+val NowPlayingThemeTokens: PulseTokens
+    @Composable get() = LocalPulseTokens.current
 
 val PulseShapes = Shapes(
-    extraSmall = RoundedCornerShape(PulseRadius.Badge),
-    small = RoundedCornerShape(PulseRadius.Field),
-    medium = RoundedCornerShape(PulseRadius.MiniPlayer),
-    large = RoundedCornerShape(PulseRadius.Card),
-    extraLarge = RoundedCornerShape(PulseRadius.NowPlayingArt)
+    extraSmall = RoundedCornerShape(PulseRadius.Chip),
+    small = RoundedCornerShape(PulseRadius.Thumb),
+    medium = RoundedCornerShape(PulseRadius.Card),
+    large = RoundedCornerShape(PulseRadius.MiniPlayer),
+    extraLarge = RoundedCornerShape(PulseRadius.SheetTop)
 )
+
+fun PulseTokens.ribbonBrush(
+    startX: Float,
+    endX: Float,
+    songAccent: Color = accent
+): Brush = Brush.horizontalGradient(
+    colors = listOf(songAccent, accentCool),
+    startX = startX,
+    endX = endX.coerceAtLeast(startX + 1f)
+)
+
+fun PulseTokens.placeholderBrush(): Brush =
+    Brush.linearGradient(
+        colors = if (isDark) {
+            listOf(glowPrimary, glowDeep, accentCool.copy(alpha = 0.55f))
+        } else {
+            listOf(outlineStrong, surfaceRaised)
+        }
+    )
+
+/** Renders the signature Night Glass top aurora glow behind dark screens, pre-rendered once per size. */
+@Composable
+fun PulseSignatureGlowBackdrop(
+    primaryColor: Color = DarkTokens.glowPrimary,
+    secondaryColor: Color = DarkTokens.glowSecondary,
+    deepColor: Color = DarkTokens.glowDeep,
+    alpha: Float = 1f,
+    crossfadeMs: Int = 0,
+    modifier: Modifier = Modifier
+) {
+    val tokens = PulseThemeTokens
+    if (!tokens.isDark) return
+
+    val density = LocalDensity.current
+    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+        val wPx = with(density) { maxWidth.roundToPx().coerceAtLeast(1) }
+        val hPx = with(density) { maxHeight.roundToPx().coerceAtLeast(1) }
+
+        val targetBitmap = remember(wPx, hPx, primaryColor.toArgb(), secondaryColor.toArgb(), deepColor.toArgb()) {
+            PulseBackdropRenderer.getOrRenderTopGlowBitmap(
+                widthPx = wPx,
+                heightPx = hPx,
+                primaryColor = primaryColor,
+                secondaryColor = secondaryColor,
+                deepColor = deepColor
+            )
+        }
+
+        if (crossfadeMs <= 0) {
+            targetBitmap?.let { bmp ->
+                Image(
+                    bitmap = bmp,
+                    contentDescription = null,
+                    contentScale = ContentScale.FillBounds,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer { this.alpha = alpha }
+                )
+            }
+        } else {
+            var currentBmp by remember { mutableStateOf<ImageBitmap?>(targetBitmap) }
+            var previousBmp by remember { mutableStateOf<ImageBitmap?>(null) }
+            val blend = remember { Animatable(1f) }
+
+            LaunchedEffect(targetBitmap) {
+                if (targetBitmap != null && targetBitmap != currentBmp) {
+                    previousBmp = currentBmp
+                    currentBmp = targetBitmap
+                    blend.snapTo(0f)
+                    blend.animateTo(1f, tween(durationMillis = crossfadeMs))
+                    previousBmp = null
+                } else if (currentBmp == null) {
+                    currentBmp = targetBitmap
+                }
+            }
+
+            Box(modifier = Modifier.fillMaxSize()) {
+                previousBmp?.let { prev ->
+                    if (blend.value < 1f) {
+                        Image(
+                            bitmap = prev,
+                            contentDescription = null,
+                            contentScale = ContentScale.FillBounds,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer { this.alpha = alpha * (1f - blend.value) }
+                        )
+                    }
+                }
+                currentBmp?.let { cur ->
+                    Image(
+                        bitmap = cur,
+                        contentDescription = null,
+                        contentScale = ContentScale.FillBounds,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer { this.alpha = alpha * blend.value }
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** Pre-rendered tiled 3% paper grain texture for Light Now Playing. */
+@Composable
+fun LightPaperGrainBackdrop(modifier: Modifier = Modifier) {
+    val grainBrush = remember {
+        ShaderBrush(
+            ImageShader(
+                image = PulseBackdropRenderer.getOrCreatePaperGrainBitmap(),
+                tileModeX = TileMode.Repeated,
+                tileModeY = TileMode.Repeated
+            )
+        )
+    }
+    Canvas(modifier = modifier.fillMaxSize()) {
+        drawRect(brush = grainBrush)
+    }
+}
 
 @Composable
 fun rememberSystemReducedMotion(): Boolean {

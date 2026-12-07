@@ -4,11 +4,16 @@ import android.annotation.SuppressLint
 import android.content.ClipboardManager
 import android.content.Context
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.JsPromptResult
+import android.webkit.JsResult
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -46,6 +51,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
@@ -81,7 +87,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
@@ -116,7 +121,10 @@ import com.example.ui.components.PulseSmallInfoLine
 import com.example.ui.theme.LocalReducedMotion
 import com.example.ui.theme.MotionTokens
 import com.example.ui.theme.PulseRadius
+import com.example.ui.theme.PulseSignatureGlowBackdrop
+import com.example.ui.theme.PulseSpace
 import com.example.ui.theme.PulseThemeTokens
+import com.example.ui.theme.PulseType
 import com.example.ui.theme.TabularTimeStyle
 import com.example.ui.theme.pressScale
 import kotlinx.coroutines.delay
@@ -133,6 +141,8 @@ private const val PORTAL_ENDPOINT = "https://y2mate.gs/"
 private val BLOCKED_AD_HOSTS = setOf(
     "doubleclick.net",
     "googlesyndication.com",
+    "googletagmanager.com",
+    "google-analytics.com",
     "popads.net",
     "popcash.net",
     "propellerads.com",
@@ -140,11 +150,19 @@ private val BLOCKED_AD_HOSTS = setOf(
     "highperformanceformat.com",
     "monetag.com",
     "onclicka.com",
+    "onclickalgo.com",
     "exoclick.com",
     "juicyads.com",
     "trafficjunky.com",
     "adskeeper.com",
-    "mgid.com"
+    "mgid.com",
+    "acscdn.com",
+    "alwingulla.com",
+    "richpush.co",
+    "pushame.com",
+    "in-page-push.com",
+    "mc.yandex.ru",
+    "yandex.ru"
 )
 
 private val BLOB_AND_OPEN_HOOK_JS = """
@@ -182,6 +200,12 @@ private val BLOB_AND_OPEN_HOOK_JS = """
     if (href.indexOf('blob:') === 0 && window.__pulseBlobUrls[href]) {
       ev.preventDefault();
       var blob = window.__pulseBlobUrls[href];
+      if (blob.size > 25 * 1024 * 1024) {
+        if (window.PulseExtractorBridge) {
+          window.PulseExtractorBridge.onPortalError('Audio file too large for in-browser blob capture.');
+        }
+        return;
+      }
       var name = el.getAttribute('download') || 'PulseWave_Track.mp3';
       var reader = new FileReader();
       reader.onloadend = function() {
@@ -572,23 +596,22 @@ fun PortalDownloaderScreen(
         // Headless WebView (lazy-mounted only while extracting or in Portal View)
         if (isWebViewMounted) {
             Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .let { mod ->
-                        if (showVerificationView) {
-                            mod
-                                .padding(
-                                    top = 64.dp,
-                                    start = 16.dp,
-                                    end = 16.dp,
-                                    bottom = if (hasMiniPlayer) 132.dp else 56.dp
-                                )
-                                .clip(RoundedCornerShape(PulseRadius.Card))
-                                .border(1.dp, tokens.outline, RoundedCornerShape(PulseRadius.Card))
-                        } else {
-                            mod.alpha(0f)
-                        }
+                modifier = Modifier.let { mod ->
+                    if (showVerificationView) {
+                        mod
+                            .fillMaxSize()
+                            .padding(
+                                top = 64.dp,
+                                start = 16.dp,
+                                end = 16.dp,
+                                bottom = if (hasMiniPlayer) 132.dp else 56.dp
+                            )
+                            .clip(RoundedCornerShape(PulseRadius.Card))
+                            .border(1.dp, tokens.outline, RoundedCornerShape(PulseRadius.Card))
+                    } else {
+                        mod.size(1.dp)
                     }
+                }
             ) {
                 AndroidView(
                     modifier = Modifier.fillMaxSize(),
@@ -608,12 +631,16 @@ fun PortalDownloaderScreen(
                             settings.apply {
                                 javaScriptEnabled = true
                                 domStorageEnabled = true
-                                databaseEnabled = true
                                 cacheMode = WebSettings.LOAD_DEFAULT
                                 setSupportMultipleWindows(false)
                                 javaScriptCanOpenWindowsAutomatically = false
+                                mediaPlaybackRequiresUserGesture = true
+                                loadsImagesAutomatically = showVerificationView
+                                blockNetworkImage = !showVerificationView
                                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                                 allowFileAccess = false
+                                allowContentAccess = false
+                                setGeolocationEnabled(false)
                                 val cleanUa = userAgentString
                                     .orEmpty()
                                     .replace("; wv)", ")")
@@ -621,6 +648,39 @@ fun PortalDownloaderScreen(
                                 if (cleanUa.isNotBlank()) userAgentString = cleanUa
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                                     safeBrowsingEnabled = false
+                                }
+                            }
+
+                            webChromeClient = object : WebChromeClient() {
+                                override fun onJsAlert(
+                                    view: WebView?,
+                                    url: String?,
+                                    message: String?,
+                                    result: JsResult?
+                                ): Boolean {
+                                    result?.cancel()
+                                    return true
+                                }
+
+                                override fun onJsConfirm(
+                                    view: WebView?,
+                                    url: String?,
+                                    message: String?,
+                                    result: JsResult?
+                                ): Boolean {
+                                    result?.cancel()
+                                    return true
+                                }
+
+                                override fun onJsPrompt(
+                                    view: WebView?,
+                                    url: String?,
+                                    message: String?,
+                                    defaultValue: String?,
+                                    result: JsPromptResult?
+                                ): Boolean {
+                                    result?.cancel()
+                                    return true
                                 }
                             }
 
@@ -662,8 +722,6 @@ fun PortalDownloaderScreen(
                                                 stage = ExtractionStage.CONNECTING
                                                 stageDetail = "Switching mirror (${nextMirror + 1}/${PORTAL_ENDPOINTS.size})"
                                                 stageError = null
-                                                clearCache(true)
-                                                CookieManager.getInstance().flush()
                                                 stopLoading()
                                                 loadUrl(PORTAL_ENDPOINTS[nextMirror])
                                             } else {
@@ -756,7 +814,14 @@ fun PortalDownloaderScreen(
                                 ): WebResourceResponse? {
                                     val host = request?.url?.host?.lowercase().orEmpty()
                                     if (BLOCKED_AD_HOSTS.any { host == it || host.endsWith(".$it") }) {
-                                        return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                                        return WebResourceResponse(
+                                            "text/plain",
+                                            "utf-8",
+                                            204,
+                                            "No Content",
+                                            emptyMap(),
+                                            ByteArrayInputStream(ByteArray(0))
+                                        )
                                     }
                                     return super.shouldInterceptRequest(view, request)
                                 }
@@ -832,14 +897,7 @@ fun PortalDownloaderScreen(
                                     detail: RenderProcessGoneDetail?
                                 ): Boolean {
                                     view?.let { deadView ->
-                                        if (deadView.tag != "destroyed") {
-                                            deadView.tag = "destroyed"
-                                            deadView.stopLoading()
-                                            deadView.removeJavascriptInterface("PulseExtractorBridge")
-                                            (deadView.parent as? ViewGroup)?.removeView(deadView)
-                                            deadView.removeAllViews()
-                                            deadView.destroy()
-                                        }
+                                        destroyWebViewSafely(deadView, removeFromParent = true, rendererAlreadyGone = true)
                                     }
                                     if (headlessWebView === view) headlessWebView = null
                                     isWebViewMounted = false
@@ -857,71 +915,91 @@ fun PortalDownloaderScreen(
                             loadUrl(PORTAL_ENDPOINT)
                         }
                     },
-                    onRelease = { wv ->
-                        if (wv.tag != "destroyed") {
-                            wv.tag = "destroyed"
-                            wv.stopLoading()
-                            wv.removeJavascriptInterface("PulseExtractorBridge")
-                            (wv.parent as? ViewGroup)?.removeView(wv)
-                            wv.removeAllViews()
-                            wv.destroy()
+                    update = { wv ->
+                        if (wv.settings.loadsImagesAutomatically != showVerificationView) {
+                            wv.settings.loadsImagesAutomatically = showVerificationView
                         }
+                        val blockImages = !showVerificationView
+                        if (wv.settings.blockNetworkImage != blockImages) {
+                            wv.settings.blockNetworkImage = blockImages
+                        }
+                    },
+                    onRelease = { wv ->
                         if (headlessWebView === wv) headlessWebView = null
+                        destroyWebViewSafely(wv, removeFromParent = true, rendererAlreadyGone = false)
                     }
                 )
             }
         }
 
         // Foreground Calm Native UI
-        Column(
+        Box(
             modifier = if (showVerificationView) {
                 Modifier.fillMaxSize()
             } else {
                 Modifier
                     .fillMaxSize()
-                    .background(tokens.bg)
+                    .background(tokens.canvas)
                     .pointerInput(Unit) {}
             }
         ) {
-            // Header
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(
-                    onClick = onBack,
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .pressScale()
-                        .testTag("portal_back_btn")
-                ) {
-                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = tokens.textPrimary)
-                }
-                Spacer(modifier = Modifier.width(4.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Download Songs",
-                        style = MaterialTheme.typography.titleLarge,
-                        color = tokens.textPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = "One-click MP3 and cover art capture",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = tokens.textSecondary,
-                        maxLines = 1
-                    )
-                }
-                Spacer(modifier = Modifier.width(8.dp))
-                PulseBadgeChip(
-                    text = "In-App Only",
-                    leadingIcon = Icons.Rounded.Security,
-                    modifier = Modifier.padding(end = 8.dp)
-                )
+            if (!showVerificationView && tokens.isDark) {
+                PulseSignatureGlowBackdrop()
             }
+            Column(modifier = Modifier.fillMaxSize()) {
+                // Header
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(
+                        onClick = onBack,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .pressScale()
+                            .testTag("portal_back_btn")
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(if (tokens.isDark) tokens.glass else tokens.surfaceRaised)
+                                .border(1.dp, if (tokens.isDark) tokens.glassBorder else tokens.outline, CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = "Back",
+                                tint = tokens.textPrimary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Download songs",
+                            style = PulseType.title,
+                            color = tokens.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "One-click MP3 and cover art capture",
+                            style = PulseType.caption,
+                            color = tokens.textSecondary,
+                            maxLines = 1
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    PulseBadgeChip(
+                        text = "In-App Only",
+                        leadingIcon = Icons.Rounded.Security,
+                        modifier = Modifier.padding(end = 4.dp)
+                    )
+                }
 
             if (showVerificationView) {
                 Spacer(modifier = Modifier.weight(1f))
@@ -955,8 +1033,8 @@ fun PortalDownloaderScreen(
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(
-                        start = 16.dp,
-                        end = 16.dp,
+                        start = PulseSpace.Screen,
+                        end = PulseSpace.Screen,
                         top = 8.dp,
                         bottom = if (hasMiniPlayer) 88.dp else 20.dp
                     ),
@@ -994,14 +1072,14 @@ fun PortalDownloaderScreen(
                                 .padding(16.dp)
                         ) {
                             Text(
-                                text = "One-Click MP3 Studio",
-                                style = MaterialTheme.typography.titleMedium,
+                                text = "One-click MP3 studio",
+                                style = PulseType.heading,
                                 color = tokens.textPrimary
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
                                 text = "Paste a link and download directly into your offline library.",
-                                style = MaterialTheme.typography.bodySmall,
+                                style = PulseType.caption,
                                 color = tokens.textSecondary
                             )
 
@@ -1028,7 +1106,7 @@ fun PortalDownloaderScreen(
                                     if (linkInput.isEmpty()) {
                                         Text(
                                             text = "YouTube or direct audio URL",
-                                            style = MaterialTheme.typography.bodyLarge,
+                                            style = PulseType.body,
                                             color = tokens.textSecondary
                                         )
                                     }
@@ -1038,7 +1116,7 @@ fun PortalDownloaderScreen(
                                             linkInput = it
                                             stageError = null
                                         },
-                                        textStyle = MaterialTheme.typography.bodyLarge.copy(color = tokens.textPrimary),
+                                        textStyle = PulseType.body.copy(color = tokens.textPrimary),
                                         cursorBrush = SolidColor(tokens.accent),
                                         singleLine = true,
                                         modifier = Modifier
@@ -1094,10 +1172,11 @@ fun PortalDownloaderScreen(
                                 // Paste button: icon morphs to check for 1.2s after pasting
                                 Row(
                                     modifier = Modifier
-                                        .height(48.dp)
+                                        .height(52.dp)
                                         .pressScale()
                                         .clip(RoundedCornerShape(PulseRadius.Button))
                                         .background(tokens.surfaceRaised)
+                                        .border(1.dp, tokens.outline, RoundedCornerShape(PulseRadius.Button))
                                         .clickable {
                                             val clipText = readAndroidClipboard()
                                             if (clipText.isNotBlank()) {
@@ -1110,7 +1189,7 @@ fun PortalDownloaderScreen(
                                                 buttonState = DownloadButtonState.ERROR
                                             }
                                         }
-                                        .padding(horizontal = 14.dp)
+                                        .padding(horizontal = 16.dp)
                                         .testTag("portal_paste_fill_btn"),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.Center
@@ -1133,7 +1212,7 @@ fun PortalDownloaderScreen(
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text(
                                         text = if (pastedFeedback) "Pasted" else "Paste",
-                                        style = MaterialTheme.typography.titleSmall,
+                                        style = PulseType.bodyStrong,
                                         color = if (pastedFeedback) tokens.accentAlt else tokens.textPrimary
                                     )
                                 }
@@ -1153,7 +1232,7 @@ fun PortalDownloaderScreen(
                                 Box(
                                     modifier = Modifier
                                         .weight(1f)
-                                        .height(48.dp)
+                                        .height(52.dp)
                                         .graphicsLayer { translationX = errorShakeX.value.dp.toPx() }
                                         .pressScale(enabled = buttonState == DownloadButtonState.IDLE)
                                         .clip(RoundedCornerShape(PulseRadius.Button))
@@ -1190,14 +1269,14 @@ fun PortalDownloaderScreen(
                                                     Icon(
                                                         Icons.Rounded.CloudDownload,
                                                         contentDescription = null,
-                                                        tint = Color.White,
+                                                        tint = tokens.onAccent,
                                                         modifier = Modifier.size(18.dp)
                                                     )
                                                     Spacer(modifier = Modifier.width(8.dp))
                                                     Text(
                                                         text = "Download MP3",
-                                                        style = MaterialTheme.typography.titleSmall,
-                                                        color = Color.White
+                                                        style = PulseType.bodyStrong,
+                                                        color = tokens.onAccent
                                                     )
                                                 }
                                             }
@@ -1205,29 +1284,29 @@ fun PortalDownloaderScreen(
                                                 Text(
                                                     text = "${targetPercent}%",
                                                     style = TabularTimeStyle,
-                                                    color = Color.White
+                                                    color = if (smoothProgress >= 0.48f) tokens.onAccent else tokens.textPrimary
                                                 )
                                             }
                                             DownloadButtonState.SUCCESS -> {
                                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                                     AnimatedCheckmarkGlyph(
                                                         progress = checkDrawProgress.value,
-                                                        color = Color.White,
+                                                        color = tokens.onAccent,
                                                         modifier = Modifier.size(18.dp)
                                                     )
                                                     Spacer(modifier = Modifier.width(6.dp))
                                                     Text(
                                                         text = "Downloaded",
-                                                        style = MaterialTheme.typography.titleSmall,
-                                                        color = Color.White
+                                                        style = PulseType.bodyStrong,
+                                                        color = tokens.onAccent
                                                     )
                                                 }
                                             }
                                             DownloadButtonState.ERROR -> {
                                                 Text(
                                                     text = "Try again",
-                                                    style = MaterialTheme.typography.titleSmall,
-                                                    color = Color.White
+                                                    style = PulseType.bodyStrong,
+                                                    color = tokens.onAccent
                                                 )
                                             }
                                         }
@@ -1249,7 +1328,7 @@ fun PortalDownloaderScreen(
                                     }
                                     Text(
                                         text = liveText,
-                                        style = MaterialTheme.typography.bodySmall,
+                                        style = PulseType.caption,
                                         color = tokens.textSecondary,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
@@ -1262,7 +1341,7 @@ fun PortalDownloaderScreen(
                                                 showVerificationView = true
                                             }
                                         ) {
-                                            Text("Portal View", color = tokens.accent)
+                                            Text("Portal view", style = PulseType.label, color = tokens.accent)
                                         }
                                     }
                                 }
@@ -1272,7 +1351,7 @@ fun PortalDownloaderScreen(
                                 Column(modifier = Modifier.padding(top = 10.dp)) {
                                     Text(
                                         text = stageError.orEmpty(),
-                                        style = MaterialTheme.typography.bodySmall,
+                                        style = PulseType.caption,
                                         color = tokens.danger
                                     )
                                     TextButton(
@@ -1285,7 +1364,7 @@ fun PortalDownloaderScreen(
                                         },
                                         modifier = Modifier.testTag("portal_open_fallback_btn")
                                     ) {
-                                        Text("Open Portal View", color = tokens.accent)
+                                        Text("Open portal view", style = PulseType.label, color = tokens.accent)
                                     }
                                 }
                             }
@@ -1306,8 +1385,8 @@ fun PortalDownloaderScreen(
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
-                                    text = "Offline Downloads",
-                                    style = MaterialTheme.typography.titleMedium,
+                                    text = "Offline downloads",
+                                    style = PulseType.heading,
                                     color = tokens.textPrimary
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
@@ -1367,7 +1446,7 @@ fun PortalDownloaderScreen(
                                 Spacer(modifier = Modifier.width(12.dp))
                                 Text(
                                     text = "Downloaded MP3s and cover art appear here and sync straight into your library.",
-                                    style = MaterialTheme.typography.bodyMedium,
+                                    style = PulseType.body,
                                     color = tokens.textSecondary
                                 )
                             }
@@ -1390,6 +1469,7 @@ fun PortalDownloaderScreen(
                         }
                     }
                 }
+            }
             }
         }
     }
@@ -1491,17 +1571,45 @@ private fun DownloadTaskRow(
                 onClick = { onPlay(task.savedUri, task.fileName) },
                 colors = ButtonDefaults.buttonColors(
                     containerColor = tokens.accent,
-                    contentColor = Color.White
+                    contentColor = tokens.onAccent
                 ),
                 shape = RoundedCornerShape(PulseRadius.Button),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
                 modifier = Modifier
                     .height(40.dp)
                     .pressScale()
             ) {
                 Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(4.dp))
-                Text("Play", style = MaterialTheme.typography.labelLarge)
+                Text("Play", style = PulseType.label)
+            }
+        }
+    }
+}
+
+private fun destroyWebViewSafely(
+    wv: WebView,
+    removeFromParent: Boolean,
+    rendererAlreadyGone: Boolean = false
+) {
+    if (wv.tag == "destroyed") return
+    wv.tag = "destroyed"
+    runCatching {
+        wv.stopLoading()
+        wv.onPause()
+        wv.removeJavascriptInterface("PulseExtractorBridge")
+        wv.setDownloadListener(null)
+        wv.webChromeClient = null
+        wv.webViewClient = WebViewClient()
+        if (removeFromParent) {
+            (wv.parent as? ViewGroup)?.removeView(wv)
+        }
+        wv.removeAllViews()
+        if (rendererAlreadyGone) {
+            wv.destroy()
+        } else {
+            Handler(Looper.getMainLooper()).post {
+                runCatching { wv.destroy() }
             }
         }
     }

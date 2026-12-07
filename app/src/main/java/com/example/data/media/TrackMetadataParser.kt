@@ -232,3 +232,92 @@ object TrackMetadataParser {
             .trim()
     }
 }
+
+private val STANDARD_KBPS_RATES = intArrayOf(96, 128, 160, 192, 256, 320)
+
+fun roundToStandardBitrateKbps(rawKbps: Int): Int {
+    if (rawKbps <= 0) return 0
+    var best = STANDARD_KBPS_RATES[0]
+    var bestDiff = kotlin.math.abs(rawKbps - best)
+    for (i in 1 until STANDARD_KBPS_RATES.size) {
+        val candidate = STANDARD_KBPS_RATES[i]
+        val diff = kotlin.math.abs(rawKbps - candidate)
+        if (diff < bestDiff) {
+            bestDiff = diff
+            best = candidate
+        }
+    }
+    return best
+}
+
+fun detectAudioFormatLabel(mimeType: String, contentUri: String): String {
+    val mime = mimeType.lowercase()
+    val uri = contentUri.lowercase()
+    return when {
+        mime.contains("flac") || uri.endsWith(".flac") -> "FLAC"
+        mime.contains("opus") || uri.endsWith(".opus") -> "OPUS"
+        mime.contains("ogg") || uri.endsWith(".ogg") -> "OGG"
+        mime.contains("wav") || mime.contains("x-wav") || uri.endsWith(".wav") -> "WAV"
+        mime.contains("mp4") || mime.contains("aac") || uri.endsWith(".m4a") || uri.endsWith(".aac") -> "AAC"
+        else -> "MP3"
+    }
+}
+
+fun buildNowPlayingInfoChips(
+    mimeType: String,
+    contentUri: String,
+    bitrateKbps: Int?,
+    playCount: Int,
+    isFavorite: Boolean
+): List<String> {
+    val chips = ArrayList<String>(3)
+    val format = detectAudioFormatLabel(mimeType, contentUri)
+    val roundedBitrate = bitrateKbps?.takeIf { it > 0 }?.let(::roundToStandardBitrateKbps)
+    chips.add(if (roundedBitrate != null && roundedBitrate > 0) "$format · $roundedBitrate kbps" else format)
+    if (playCount > 0) {
+        chips.add("Played ${playCount}×")
+    }
+    if (isFavorite) {
+        chips.add("Favorite")
+    }
+    return chips.take(3)
+}
+
+object TrackBitrateCache {
+    private val cache = ConcurrentHashMap<String, Int?>()
+    private val NO_BITRATE = -1
+
+    fun getCached(trackUri: String): Int? {
+        val v = cache[trackUri] ?: return null
+        return if (v == NO_BITRATE) null else v
+    }
+
+    suspend fun getOrLoad(context: Context, trackUri: String): Int? {
+        cache[trackUri]?.let { cached ->
+            return if (cached == NO_BITRATE) null else cached
+        }
+        return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            cache[trackUri]?.let { cached ->
+                return@withContext if (cached == NO_BITRATE) null else cached
+            }
+            val retriever = android.media.MediaMetadataRetriever()
+            val resolved = runCatching {
+                val uri = android.net.Uri.parse(trackUri)
+                if (uri.scheme.equals("file", ignoreCase = true) && uri.path != null) {
+                    retriever.setDataSource(uri.path)
+                } else {
+                    retriever.setDataSource(context, uri)
+                }
+                val rawBps = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_BITRATE)
+                    ?.trim()
+                    ?.toLongOrNull()
+                    ?: 0L
+                val rawKbps = (rawBps / 1000L).toInt()
+                if (rawKbps > 0) roundToStandardBitrateKbps(rawKbps) else null
+            }.getOrNull()
+            runCatching { retriever.release() }
+            cache[trackUri] = resolved ?: NO_BITRATE
+            resolved
+        }
+    }
+}

@@ -12,7 +12,20 @@ data class AudioTrack(
     val sizeBytes: Long,
     val albumArtUri: String?,
     val dateAddedSec: Long,
-    val isFavorite: Boolean = false
+    val isFavorite: Boolean = false,
+    val relativePath: String = ""
+)
+
+enum class AutoPlaylistKind(val title: String, val subtitle: String) {
+    FAVORITES("Favorites", "Liked songs"),
+    RECENTLY_ADDED("Recently added", "Added in the last 30 days"),
+    RECENTLY_PLAYED("Recently played", "Played history"),
+    MOST_PLAYED("Most played", "Top tracks on device")
+}
+
+data class AutoPlaylist(
+    val kind: AutoPlaylistKind,
+    val tracks: List<AudioTrack>
 )
 
 data class AlbumGroup(

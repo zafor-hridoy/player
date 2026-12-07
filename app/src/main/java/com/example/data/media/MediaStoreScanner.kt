@@ -13,10 +13,20 @@ import com.example.data.model.AudioTrack
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
+data class ScanResult(
+    val tracks: List<AudioTrack>,
+    val allFolders: Set<String>
+)
+
 class MediaStoreScanner(private val context: Context) {
 
-    suspend fun scanDeviceAudio(): List<AudioTrack> = withContext(Dispatchers.IO) {
+    suspend fun scanDeviceAudio(excludedFolders: Set<String> = emptySet()): ScanResult = withContext(Dispatchers.IO) {
         val tracks = mutableListOf<AudioTrack>()
+        val allFolders = linkedSetOf<String>()
+        val normalizedExclusions = excludedFolders
+            .map { it.trim().trim('/').replace('\\', '/') }
+            .filter { it.isNotEmpty() }
+
         val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
         } else {
@@ -105,18 +115,29 @@ class MediaStoreScanner(private val context: Context) {
                     val albumRaw = cursor.getString(albumCol).orEmpty().trim()
                     val album = if (albumRaw.isEmpty() || albumRaw == "<unknown>") "Single / Unknown" else albumRaw
 
+                    val relPath = when {
+                        relPathCol >= 0 -> cursor.getString(relPathCol).orEmpty().trim().trim('/').replace('\\', '/')
+                        dataCol >= 0 -> cursor.getString(dataCol).orEmpty().substringBeforeLast('/', "").trim('/').replace('\\', '/')
+                        else -> ""
+                    }
+
                     val folderName = when {
                         bucketCol >= 0 -> cursor.getString(bucketCol).orEmpty().ifBlank {
-                            if (relPathCol >= 0) {
-                                cursor.getString(relPathCol).orEmpty().trim('/').substringAfterLast('/', "Device Storage")
-                            } else "Device Storage"
+                            relPath.substringAfterLast('/', "Device Storage")
                         }
-                        dataCol >= 0 -> {
-                            val fullPath = cursor.getString(dataCol).orEmpty()
-                            fullPath.substringBeforeLast('/', "").substringAfterLast('/', "Device Storage")
-                        }
+                        relPath.isNotBlank() -> relPath.substringAfterLast('/', "Device Storage")
                         else -> "Device Storage"
                     }.ifBlank { "Device Storage" }
+
+                    allFolders.add(folderName)
+
+                    val isExcluded = normalizedExclusions.any { excl ->
+                        folderName.equals(excl, ignoreCase = true) ||
+                            relPath.equals(excl, ignoreCase = true) ||
+                            relPath.startsWith("$excl/", ignoreCase = true) ||
+                            relPath.endsWith("/$excl", ignoreCase = true)
+                    }
+                    if (isExcluded) continue
 
                     val albumId = cursor.getLong(albumIdCol)
                     val contentUri = ContentUris.withAppendedId(
@@ -139,13 +160,14 @@ class MediaStoreScanner(private val context: Context) {
                             durationMs = durationMs,
                             sizeBytes = sizeBytes,
                             albumArtUri = albumArtUri,
-                            dateAddedSec = cursor.getLong(dateCol)
+                            dateAddedSec = cursor.getLong(dateCol),
+                            relativePath = relPath
                         )
                     )
                 }
             }
         }
-        tracks
+        ScanResult(tracks = tracks, allFolders = allFolders)
     }
 
     suspend fun extractSafTrack(uri: Uri): ImportedTrackEntity? = withContext(Dispatchers.IO) {

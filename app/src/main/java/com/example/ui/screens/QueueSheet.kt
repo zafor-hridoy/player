@@ -51,13 +51,17 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import androidx.compose.foundation.border
+import androidx.compose.foundation.shape.CircleShape
 import com.example.data.model.AudioTrack
 import com.example.playback.PlayerUiState
 import com.example.ui.components.AlbumArtThumb
-import com.example.ui.components.AnimatedWaveformIndicator
+import com.example.ui.nowplaying.MiniRibbonIndicator
 import com.example.ui.theme.MotionTokens
 import com.example.ui.theme.PulseRadius
+import com.example.ui.theme.PulseSignatureGlowBackdrop
 import com.example.ui.theme.PulseThemeTokens
+import com.example.ui.theme.PulseType
 import kotlin.math.abs
 
 /**
@@ -88,90 +92,100 @@ fun QueueBottomSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = tokens.surface,
-        shape = RoundedCornerShape(topStart = PulseRadius.SheetTop, topEnd = PulseRadius.SheetTop)
+        containerColor = tokens.sheetBase,
+        shape = RoundedCornerShape(topStart = PulseRadius.SheetTop, topEnd = PulseRadius.SheetTop),
+        dragHandle = {
+            Box(
+                modifier = Modifier
+                    .padding(top = 12.dp, bottom = 8.dp)
+                    .size(width = 36.dp, height = 4.dp)
+                    .clip(CircleShape)
+                    .background(if (tokens.isDark) tokens.glassBorder else tokens.outlineStrong)
+            )
+        }
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .fillMaxHeight(0.85f)
-                .navigationBarsPadding()
-        ) {
-            Row(
+        Box(modifier = Modifier.fillMaxWidth()) {
+            if (tokens.isDark) {
+                PulseSignatureGlowBackdrop(alpha = 0.55f, modifier = Modifier.matchParentSize())
+            }
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                    .fillMaxHeight(0.85f)
+                    .navigationBarsPadding()
             ) {
-                Text(
-                    text = "Queue",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = tokens.textPrimary
-                )
-                Text(
-                    text = "${playerState.queue.size} ${if (playerState.queue.size == 1) "song" else "songs"}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = tokens.textSecondary
-                )
-            }
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            val currentTrack = playerState.currentTrack
-            if (currentTrack != null) {
-                Text(
-                    text = "Now playing",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = tokens.textSecondary,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
-                )
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 4.dp)
-                        .clip(RoundedCornerShape(PulseRadius.ListRow))
-                        .background(tokens.surfaceRaised)
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                        .padding(horizontal = 20.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    AlbumArtThumb(
-                        albumArtUri = currentTrack.albumArtUri,
-                        size = 44.dp,
-                        cornerRadius = PulseRadius.MiniPlayerArt,
-                        trackUri = currentTrack.contentUri,
-                        title = currentTrack.title
+                    Text(
+                        text = "Queue",
+                        style = PulseType.title,
+                        color = tokens.textPrimary
                     )
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = currentTrack.title,
-                            style = MaterialTheme.typography.titleMedium,
-                            color = tokens.accentAlt,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = currentTrack.artist,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = tokens.textSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(12.dp))
-                    AnimatedWaveformIndicator(
-                        isPlaying = playerState.isPlaying,
-                        color = tokens.accentAlt,
-                        modifier = Modifier.size(16.dp)
+                    Text(
+                        text = "${playerState.queue.size} ${if (playerState.queue.size == 1) "song" else "songs"}",
+                        style = PulseType.body,
+                        color = tokens.textSecondary
                     )
                 }
 
-                HorizontalDivider(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                    color = tokens.outline
-                )
-            }
+                Spacer(modifier = Modifier.height(12.dp))
+
+                val currentTrack = playerState.currentTrack
+                if (currentTrack != null) {
+                    Text(
+                        text = "Now playing",
+                        style = PulseType.label,
+                        color = tokens.textSecondary,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp, vertical = 4.dp)
+                            .clip(RoundedCornerShape(PulseRadius.Row))
+                            .background(tokens.surface)
+                            .border(1.dp, tokens.outline, RoundedCornerShape(PulseRadius.Row))
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        AlbumArtThumb(
+                            albumArtUri = currentTrack.albumArtUri,
+                            size = 44.dp,
+                            cornerRadius = PulseRadius.Thumb,
+                            trackUri = currentTrack.contentUri,
+                            title = currentTrack.title
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = currentTrack.title,
+                                style = PulseType.bodyStrong,
+                                color = if (tokens.isDark) tokens.textPrimary else tokens.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = currentTrack.artist,
+                                style = PulseType.caption,
+                                color = tokens.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        MiniRibbonIndicator(isPlaying = playerState.isPlaying)
+                    }
+
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+                        color = tokens.outline
+                    )
+                }
 
             Text(
                 text = "Up next",
@@ -222,7 +236,7 @@ fun QueueBottomSheet(
                             label = "queue_lift_scale"
                         )
                         val rowBg by animateColorAsState(
-                            targetValue = if (isLifted) tokens.surfaceRaised else Color.Transparent,
+                            targetValue = if (isLifted) tokens.surfaceRaised else tokens.transparent,
                             animationSpec = MotionTokens.standardTween(MotionTokens.Fast),
                             label = "queue_row_bg"
                         )
@@ -324,6 +338,7 @@ fun QueueBottomSheet(
                     }
                 }
             }
+        }
         }
     }
 }

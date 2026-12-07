@@ -68,3 +68,10 @@ data class DownloadRecordEntity(
     val sourceUrl: String,
     val completedAt: Long = System.currentTimeMillis()
 )
+
+@Entity(tableName = "play_history")
+data class PlayHistoryEntity(
+    @PrimaryKey val trackUri: String,
+    val playCount: Int = 0,
+    val lastPlayedAt: Long = 0L
+)

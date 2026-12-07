@@ -5,14 +5,21 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.local.EqPresetEntity
+import com.example.data.local.PlayHistoryEntity
 import com.example.data.local.PlayerAnimationStyle
 import com.example.data.local.PlayerPreferences
 import com.example.data.local.PreferencesRepository
 import com.example.data.local.PulseWaveDatabase
+import com.example.data.local.SortDirection
+import com.example.data.local.SortField
+import com.example.data.local.SortTabKey
+import com.example.data.local.TabSortOrder
 import com.example.data.media.MediaStoreScanner
 import com.example.data.media.MusicRepository
 import com.example.data.model.AlbumGroup
 import com.example.data.model.AudioTrack
+import com.example.data.model.AutoPlaylist
+import com.example.data.model.AutoPlaylistKind
 import com.example.data.model.DownloadTask
 import com.example.data.model.FolderGroup
 import com.example.data.model.PlaylistWithTracks
@@ -57,8 +64,11 @@ data class LibraryUiState(
     val filteredTracks: List<AudioTrack> = emptyList(),
     val favoriteTracks: List<AudioTrack> = emptyList(),
     val playlists: List<PlaylistWithTracks> = emptyList(),
+    val autoPlaylists: List<AutoPlaylist> = emptyList(),
     val albums: List<AlbumGroup> = emptyList(),
     val folders: List<FolderGroup> = emptyList(),
+    val discoveredFolders: List<String> = emptyList(),
+    val playCountByUri: Map<String, Int> = emptyMap(),
     val searchQuery: String = "",
     val isScanning: Boolean = false,
     val hasLoadedOnce: Boolean = false,
@@ -75,12 +85,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val downloadManager = DownloadCaptureManager(application)
 
     private val scannedTracks = MutableStateFlow<List<AudioTrack>>(emptyList())
+    private val discoveredFolders = MutableStateFlow<List<String>>(emptyList())
     private val hiddenTrackUris = MutableStateFlow<Set<String>>(emptySet())
     private val searchQuery = MutableStateFlow("")
     private val isScanning = MutableStateFlow(false)
     private val hasLoadedOnce = MutableStateFlow(false)
     private val hasAudioPermission = MutableStateFlow(false)
     private var hasRestoredLastSession = false
+    private var hasPendingExcludedFolderChanges = false
 
     private val _selectedTab = MutableStateFlow(LibraryTab.SONGS)
     val selectedTab: StateFlow<LibraryTab> = _selectedTab.asStateFlow()
@@ -96,6 +108,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _snackbarMessage = MutableStateFlow<PulseSnackbarMessage?>(null)
     val snackbarMessage: StateFlow<PulseSnackbarMessage?> = _snackbarMessage.asStateFlow()
+
+    private val _hasLoadedPreferences = MutableStateFlow(false)
+    val hasLoadedPreferences: StateFlow<Boolean> = _hasLoadedPreferences.asStateFlow()
 
     val preferences: StateFlow<PlayerPreferences> = prefsRepo.preferencesFlow.stateIn(
         scope = viewModelScope,
@@ -120,11 +135,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         repository.favoriteUrisFlow,
         repository.playlistsFlow,
         repository.playlistTracksFlow,
+        repository.playHistoryFlow,
         searchQuery,
         isScanning,
         hasAudioPermission,
         hiddenTrackUris,
-        hasLoadedOnce
+        hasLoadedOnce,
+        preferences,
+        discoveredFolders
     ) { args: Array<Any?> ->
         @Suppress("UNCHECKED_CAST")
         val mediaTracks = args[0] as List<AudioTrack>
@@ -136,12 +154,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val playlistEntities = args[3] as List<com.example.data.local.PlaylistEntity>
         @Suppress("UNCHECKED_CAST")
         val playlistTrackEntities = args[4] as List<com.example.data.local.PlaylistTrackEntity>
-        val query = args[5] as String
-        val scanning = args[6] as Boolean
-        val permitted = args[7] as Boolean
         @Suppress("UNCHECKED_CAST")
-        val hidden = args[8] as Set<String>
-        val loadedOnce = args[9] as Boolean
+        val playHistory = args[5] as List<PlayHistoryEntity>
+        val query = args[6] as String
+        val scanning = args[7] as Boolean
+        val permitted = args[8] as Boolean
+        @Suppress("UNCHECKED_CAST")
+        val hidden = args[9] as Set<String>
+        val loadedOnce = args[10] as Boolean
+        val prefs = args[11] as PlayerPreferences
+        @Suppress("UNCHECKED_CAST")
+        val allDiscoveredFolders = args[12] as List<String>
 
         val importedTracks = importedEntities.mapIndexed { idx, entity ->
             AudioTrack(
@@ -162,19 +185,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         val combinedMap = linkedMapOf<String, AudioTrack>()
         mediaTracks.forEach { track ->
-            if (track.contentUri !in hidden) {
+            if (track.contentUri !in hidden &&
+                (!prefs.hideShortAudio || track.durationMs == 0L || track.durationMs >= 30_000L)
+            ) {
                 combinedMap[track.contentUri] = track.copy(isFavorite = track.contentUri in favUris)
             }
         }
         importedTracks.forEach { track ->
-            if (track.contentUri !in hidden && !combinedMap.containsKey(track.contentUri)) {
+            if (track.contentUri !in hidden &&
+                !combinedMap.containsKey(track.contentUri) &&
+                (!prefs.hideShortAudio || track.durationMs == 0L || track.durationMs >= 30_000L)
+            ) {
                 combinedMap[track.contentUri] = track
             }
         }
 
         val allTracks = combinedMap.values.toList()
         val trimmed = query.trim()
-        val filtered = if (trimmed.isEmpty()) {
+        val matchingTracks = if (trimmed.isEmpty()) {
             allTracks
         } else {
             allTracks.filter {
@@ -184,8 +212,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.folderName.contains(trimmed, ignoreCase = true)
             }
         }
+        val filtered = sortTracks(matchingTracks, prefs.songsSort)
 
-        val playlists = playlistEntities.map { pl ->
+        val unsortedPlaylists = playlistEntities.map { pl ->
             val refs = playlistTrackEntities.filter { it.playlistId == pl.id }
             val tracks = refs.mapNotNull { combinedMap[it.trackUri] }
             PlaylistWithTracks(
@@ -195,27 +224,61 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 tracks = tracks
             )
         }
+        val playlists = sortPlaylists(unsortedPlaylists, prefs.playlistsSort)
 
-        val albums = allTracks.groupBy { it.album }.map { (albumName, tracks) ->
+        // Built-in read-only local auto-playlists
+        val nowSec = System.currentTimeMillis() / 1000L
+        val thirtyDaysAgoSec = nowSec - (30L * 24L * 3600L)
+        val historyByUri = playHistory.associateBy { it.trackUri }
+
+        val favTracks = allTracks.filter { it.isFavorite }
+        val recentlyAddedTracks = allTracks
+            .filter { it.dateAddedSec >= thirtyDaysAgoSec }
+            .sortedByDescending { it.dateAddedSec }
+        val recentlyPlayedTracks = playHistory
+            .filter { it.lastPlayedAt > 0L }
+            .sortedByDescending { it.lastPlayedAt }
+            .mapNotNull { combinedMap[it.trackUri] }
+        val mostPlayedTracks = playHistory
+            .filter { it.playCount > 0 }
+            .sortedWith(
+                compareByDescending<PlayHistoryEntity> { it.playCount }
+                    .thenByDescending { it.lastPlayedAt }
+            )
+            .mapNotNull { combinedMap[it.trackUri] }
+
+        val autoPlaylists = listOf(
+            AutoPlaylist(AutoPlaylistKind.FAVORITES, favTracks),
+            AutoPlaylist(AutoPlaylistKind.RECENTLY_ADDED, recentlyAddedTracks),
+            AutoPlaylist(AutoPlaylistKind.RECENTLY_PLAYED, recentlyPlayedTracks),
+            AutoPlaylist(AutoPlaylistKind.MOST_PLAYED, mostPlayedTracks)
+        )
+
+        val rawAlbums = allTracks.groupBy { it.album }.map { (albumName, tracks) ->
             AlbumGroup(
                 name = albumName,
                 artist = tracks.firstOrNull()?.artist ?: "Unknown artist",
                 albumArtUri = tracks.firstNotNullOfOrNull { it.albumArtUri },
                 tracks = tracks
             )
-        }.sortedBy { it.name.lowercase() }
+        }
+        val albums = sortAlbums(rawAlbums, prefs.albumsSort)
 
-        val folders = allTracks.groupBy { it.folderName }.map { (folder, tracks) ->
+        val rawFolders = allTracks.groupBy { it.folderName }.map { (folder, tracks) ->
             FolderGroup(folderName = folder, tracks = tracks)
-        }.sortedBy { it.folderName.lowercase() }
+        }
+        val folders = sortFolders(rawFolders, prefs.foldersSort)
 
         LibraryUiState(
             allTracks = allTracks,
             filteredTracks = filtered,
-            favoriteTracks = allTracks.filter { it.isFavorite },
+            favoriteTracks = favTracks,
             playlists = playlists,
+            autoPlaylists = autoPlaylists,
             albums = albums,
             folders = folders,
+            discoveredFolders = allDiscoveredFolders,
+            playCountByUri = historyByUri.mapValues { it.value.playCount },
             searchQuery = query,
             isScanning = scanning,
             hasLoadedOnce = loadedOnce,
@@ -228,9 +291,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     init {
-        playbackController.onSessionPersist = { uris, index, posMs, source ->
+        playbackController.onSessionPersist = { uris, index, posMs, source, shuffle, repeat ->
             viewModelScope.launch {
-                prefsRepo.savePlaybackSession(uris, index, posMs, source)
+                prefsRepo.savePlaybackSession(uris, index, posMs, source, shuffle, repeat)
             }
         }
         playbackController.onSessionCleared = {
@@ -238,19 +301,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 prefsRepo.clearPlaybackSession()
             }
         }
-        playbackController.onFavoriteToggleFromNotification = { trackUri ->
-            viewModelScope.launch {
-                val favs = repository.favoriteUrisFlow.first().toSet()
-                repository.toggleFavorite(trackUri, trackUri in favs)
-            }
-        }
 
         viewModelScope.launch {
             prefsRepo.ensureCleanDspMigration()
             val savedPrefs = prefsRepo.preferencesFlow.first()
+            _hasLoadedPreferences.value = true
             playbackController.connect(
-                initialShuffle = savedPrefs.shuffleEnabled,
-                initialRepeatMode = savedPrefs.repeatMode
+                initialShuffle = savedPrefs.savedSession.shuffleEnabled,
+                initialRepeatMode = savedPrefs.savedSession.repeatMode
             )
             val savedBands = savedPrefs.bandLevelsCsv
                 .split(",")
@@ -270,25 +328,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        // Restore last queue, song, and position (paused) once library tracks become available
-        viewModelScope.launch {
+        // Restore last queue, song, position, shuffle, and repeat paused once at app start before playback begins
+        val restoreJob = viewModelScope.launch {
             libraryState.collect { lib ->
                 if (!hasRestoredLastSession && lib.allTracks.isNotEmpty()) {
                     hasRestoredLastSession = true
-                    val saved = prefsRepo.preferencesFlow.first().savedSession
-                    if (saved.queueUris.isNotEmpty()) {
-                        val byUri = lib.allTracks.associateBy { it.contentUri }
-                        val restoredQueue = saved.queueUris.mapNotNull { byUri[it] }
-                        if (restoredQueue.isNotEmpty()) {
-                            val idx = saved.currentIndex.coerceIn(0, restoredQueue.lastIndex)
-                            playbackController.restorePausedSession(
-                                tracks = restoredQueue,
-                                startIndex = idx,
-                                positionMs = saved.positionMs,
-                                sourceLabel = saved.sourceLabel
-                            )
+                    if (playbackController.uiState.value.currentTrack == null) {
+                        val saved = prefsRepo.preferencesFlow.first().savedSession
+                        if (saved.queueUris.isNotEmpty()) {
+                            val byUri = lib.allTracks.associateBy { it.contentUri }
+                            val restoredQueue = saved.queueUris.mapNotNull { byUri[it] }
+                            if (restoredQueue.isNotEmpty()) {
+                                val idx = saved.currentIndex.coerceIn(0, restoredQueue.lastIndex)
+                                playbackController.restorePausedSession(
+                                    tracks = restoredQueue,
+                                    startIndex = idx,
+                                    positionMs = saved.positionMs,
+                                    sourceLabel = saved.sourceLabel,
+                                    shuffleEnabled = saved.shuffleEnabled,
+                                    repeatMode = saved.repeatMode
+                                )
+                            }
                         }
                     }
+                    this@launch.coroutineContext[kotlinx.coroutines.Job]?.cancel()
                 }
             }
         }
@@ -319,6 +382,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _snackbarMessage.value = null
     }
 
+    fun persistPlaybackSnapshot() {
+        playbackController.persistSnapshotNow()
+    }
+
     fun onPermissionUpdated(granted: Boolean) {
         hasAudioPermission.value = granted
         if (granted) {
@@ -328,15 +395,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun refreshLibrary(announceResult: Boolean = false) {
+    fun markPostNotificationsPrompted() {
+        viewModelScope.launch {
+            prefsRepo.markPostNotificationsPrompted()
+        }
+    }
+
+    fun refreshLibrary(announceResult: Boolean = false, forceLibraryUpdatedMessage: Boolean = false) {
         viewModelScope.launch {
             isScanning.value = true
-            val found = repository.scanDeviceTracks()
-            scannedTracks.value = found
+            val currentPrefs = prefsRepo.preferencesFlow.first()
+            val scanResult = repository.scanDeviceTracks(currentPrefs.excludedFolders)
+            scannedTracks.value = scanResult.tracks
+            discoveredFolders.value = scanResult.allFolders.sortedBy { it.lowercase() }
             hasLoadedOnce.value = true
             isScanning.value = false
-            if (announceResult) {
-                val total = libraryState.value.allTracks.size.coerceAtLeast(found.size)
+            val filterChanged = hasPendingExcludedFolderChanges
+            hasPendingExcludedFolderChanges = false
+            if (filterChanged || forceLibraryUpdatedMessage) {
+                showSnackbar("Library updated")
+            } else if (announceResult) {
+                val total = libraryState.value.allTracks.size.coerceAtLeast(scanResult.tracks.size)
                 showSnackbar("Found $total songs")
             }
         }
@@ -397,6 +476,53 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setSortForTab(tab: SortTabKey, field: SortField, direction: SortDirection) {
+        viewModelScope.launch {
+            prefsRepo.setSortForTab(tab, TabSortOrder(field, direction))
+        }
+    }
+
+    fun setCrossfadeSeconds(seconds: Int) {
+        viewModelScope.launch {
+            prefsRepo.setCrossfadeSeconds(seconds)
+        }
+    }
+
+    fun setEvenOutVolume(enabled: Boolean) {
+        viewModelScope.launch {
+            prefsRepo.setEvenOutVolume(enabled)
+        }
+    }
+
+    fun setHideShortAudio(enabled: Boolean) {
+        viewModelScope.launch {
+            prefsRepo.setHideShortAudio(enabled)
+        }
+    }
+
+    fun addExcludedFolder(folder: String) {
+        val clean = folder.trim()
+        if (clean.isEmpty()) return
+        viewModelScope.launch {
+            val current = prefsRepo.preferencesFlow.first().excludedFolders
+            if (current.none { it.equals(clean, ignoreCase = true) }) {
+                prefsRepo.setExcludedFolders(current + clean)
+                hasPendingExcludedFolderChanges = true
+            }
+        }
+    }
+
+    fun removeExcludedFolder(folder: String) {
+        viewModelScope.launch {
+            val current = prefsRepo.preferencesFlow.first().excludedFolders
+            val updated = current.filterNot { it.equals(folder, ignoreCase = true) }.toSet()
+            if (updated.size != current.size) {
+                prefsRepo.setExcludedFolders(updated)
+                hasPendingExcludedFolderChanges = true
+            }
+        }
+    }
+
     fun playTrack(
         track: AudioTrack,
         queue: List<AudioTrack>,
@@ -404,6 +530,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         val index = queue.indexOfFirst { it.contentUri == track.contentUri }.coerceAtLeast(0)
         playbackController.playQueue(queue, index, sourceLabel)
+    }
+
+    fun playAllTracks(
+        tracks: List<AudioTrack>,
+        sourceLabel: String = "Songs"
+    ) {
+        if (tracks.isEmpty()) return
+        playbackController.playQueue(tracks, 0, sourceLabel, disableShuffle = true)
+        viewModelScope.launch {
+            prefsRepo.setShuffleAndRepeat(false, playerState.value.repeatMode)
+        }
+    }
+
+    fun shuffleTracks(
+        tracks: List<AudioTrack>,
+        sourceLabel: String = "Songs"
+    ) {
+        if (tracks.isEmpty()) return
+        playbackController.playShuffled(tracks, sourceLabel)
+        viewModelScope.launch {
+            prefsRepo.setShuffleAndRepeat(true, playerState.value.repeatMode)
+        }
     }
 
     fun playNext(track: AudioTrack) {
@@ -457,8 +605,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 "content://media/external_primary/",
                 "content://media/external/"
             )
-            val found = repository.scanDeviceTracks()
+            val currentPrefs = prefsRepo.preferencesFlow.first()
+            val scanResult = repository.scanDeviceTracks(currentPrefs.excludedFolders)
+            val found = scanResult.tracks
             scannedTracks.value = found
+            discoveredFolders.value = scanResult.allFolders.sortedBy { it.lowercase() }
             val match = found.firstOrNull {
                 it.contentUri == normalizedTarget ||
                     it.contentUri == savedUri ||
@@ -520,10 +671,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun deletePlaylist(playlistId: Long) {
+    fun deletePlaylistWithUndo(playlistId: Long) {
         viewModelScope.launch {
-            repository.deletePlaylist(playlistId)
-            showSnackbar("Playlist deleted")
+            val snapshot = repository.deletePlaylistWithSnapshot(playlistId) ?: return@launch
+            showSnackbar(
+                text = "Deleted playlist \"${snapshot.playlist.name}\"",
+                actionLabel = "Undo",
+                onAction = {
+                    viewModelScope.launch {
+                        repository.restorePlaylist(snapshot)
+                    }
+                }
+            )
         }
     }
 
@@ -537,6 +696,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun removeTrackFromPlaylist(playlistId: Long, trackUri: String) {
         viewModelScope.launch {
             repository.removeTrackFromPlaylist(playlistId, trackUri)
+        }
+    }
+
+    fun reorderPlaylistTracks(playlistId: Long, orderedTrackUris: List<String>) {
+        viewModelScope.launch {
+            repository.reorderPlaylistTracks(playlistId, orderedTrackUris)
         }
     }
 
@@ -618,5 +783,64 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         playbackController.release()
         super.onCleared()
+    }
+}
+
+fun sortTracks(tracks: List<AudioTrack>, sort: TabSortOrder): List<AudioTrack> {
+    val comparator = when (sort.field) {
+        SortField.TITLE -> compareBy<AudioTrack> { it.title.lowercase() }.thenBy { it.artist.lowercase() }
+        SortField.ARTIST -> compareBy<AudioTrack> { it.artist.lowercase() }.thenBy { it.title.lowercase() }
+        SortField.ALBUM -> compareBy<AudioTrack> { it.album.lowercase() }.thenBy { it.title.lowercase() }
+        SortField.DATE_ADDED -> compareBy<AudioTrack> { it.dateAddedSec }.thenBy { it.title.lowercase() }
+        SortField.DURATION -> compareBy<AudioTrack> { it.durationMs }.thenBy { it.title.lowercase() }
+    }
+    return if (sort.direction == SortDirection.ASC) {
+        tracks.sortedWith(comparator)
+    } else {
+        tracks.sortedWith(comparator.reversed())
+    }
+}
+
+private fun sortPlaylists(playlists: List<PlaylistWithTracks>, sort: TabSortOrder): List<PlaylistWithTracks> {
+    val comparator = when (sort.field) {
+        SortField.TITLE -> compareBy<PlaylistWithTracks> { it.name.lowercase() }
+        SortField.ARTIST -> compareBy<PlaylistWithTracks> { it.tracks.firstOrNull()?.artist?.lowercase().orEmpty() }.thenBy { it.name.lowercase() }
+        SortField.ALBUM -> compareBy<PlaylistWithTracks> { it.tracks.firstOrNull()?.album?.lowercase().orEmpty() }.thenBy { it.name.lowercase() }
+        SortField.DATE_ADDED -> compareBy<PlaylistWithTracks> { it.createdAt }
+        SortField.DURATION -> compareBy<PlaylistWithTracks> { it.tracks.sumOf { t -> t.durationMs } }.thenBy { it.name.lowercase() }
+    }
+    return if (sort.direction == SortDirection.ASC) {
+        playlists.sortedWith(comparator)
+    } else {
+        playlists.sortedWith(comparator.reversed())
+    }
+}
+
+private fun sortAlbums(albums: List<AlbumGroup>, sort: TabSortOrder): List<AlbumGroup> {
+    val comparator = when (sort.field) {
+        SortField.TITLE, SortField.ALBUM -> compareBy<AlbumGroup> { it.name.lowercase() }
+        SortField.ARTIST -> compareBy<AlbumGroup> { it.artist.lowercase() }.thenBy { it.name.lowercase() }
+        SortField.DATE_ADDED -> compareBy<AlbumGroup> { it.tracks.maxOfOrNull { t -> t.dateAddedSec } ?: 0L }.thenBy { it.name.lowercase() }
+        SortField.DURATION -> compareBy<AlbumGroup> { it.tracks.sumOf { t -> t.durationMs } }.thenBy { it.name.lowercase() }
+    }
+    return if (sort.direction == SortDirection.ASC) {
+        albums.sortedWith(comparator)
+    } else {
+        albums.sortedWith(comparator.reversed())
+    }
+}
+
+private fun sortFolders(folders: List<FolderGroup>, sort: TabSortOrder): List<FolderGroup> {
+    val comparator = when (sort.field) {
+        SortField.TITLE -> compareBy<FolderGroup> { it.folderName.lowercase() }
+        SortField.ARTIST -> compareBy<FolderGroup> { it.tracks.firstOrNull()?.artist?.lowercase().orEmpty() }.thenBy { it.folderName.lowercase() }
+        SortField.ALBUM -> compareBy<FolderGroup> { it.tracks.firstOrNull()?.album?.lowercase().orEmpty() }.thenBy { it.folderName.lowercase() }
+        SortField.DATE_ADDED -> compareBy<FolderGroup> { it.tracks.maxOfOrNull { t -> t.dateAddedSec } ?: 0L }.thenBy { it.folderName.lowercase() }
+        SortField.DURATION -> compareBy<FolderGroup> { it.tracks.sumOf { t -> t.durationMs } }.thenBy { it.folderName.lowercase() }
+    }
+    return if (sort.direction == SortDirection.ASC) {
+        folders.sortedWith(comparator)
+    } else {
+        folders.sortedWith(comparator.reversed())
     }
 }
