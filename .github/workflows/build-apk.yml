@@ -74,6 +74,22 @@ jobs:
           fi
           echo "Confirmed ./debug.keystore exists."
 
+          FONT_PATH="app/src/main/res/font/inter.ttf"
+          if [[ ! -s "$FONT_PATH" ]]; then
+            echo "Restoring missing font resource at $FONT_PATH..."
+            mkdir -p "app/src/main/res/font"
+            if ! curl -fsSL --retry 3 "https://raw.githubusercontent.com/google/fonts/main/ofl/inter/Inter%5Bopsz%2Cwght%5D.ttf" -o "$FONT_PATH"; then
+              FALLBACK_TTF="$(find /usr/share/fonts -type f -name '*.ttf' 2>/dev/null | head -n 1 || true)"
+              if [[ -n "$FALLBACK_TTF" && -f "$FALLBACK_TTF" ]]; then
+                cp -f "$FALLBACK_TTF" "$FONT_PATH"
+              fi
+            fi
+          fi
+          if [[ ! -s "$FONT_PATH" ]]; then
+            echo "::error::Required font resource $FONT_PATH is missing."
+            exit 1
+          fi
+
       - name: Build debug APK
         run: gradle :app:assembleDebug --stacktrace --no-daemon
 
