@@ -6,7 +6,8 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
+import android.content.res.Configuration
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
@@ -46,10 +47,10 @@ import com.example.R
 import com.example.data.local.FavoriteTrackEntity
 import com.example.data.local.PreferencesRepository
 import com.example.data.local.PulseWaveDatabase
-import com.example.data.media.ArtworkPaletteCache
 import com.example.data.media.NowPlayingArtworkProcessor
 import com.example.data.media.ReplayGainReader
 import com.example.data.media.TrackAnalysisCoordinator
+import com.example.ui.theme.AppThemeMode
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
@@ -59,10 +60,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.io.ByteArrayOutputStream
-import java.util.concurrent.CopyOnWriteArraySet
+import java.util.IdentityHashMap
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -79,10 +81,14 @@ class PlaybackService : MediaSessionService() {
         private const val SKIP_LOG_TAG = "PulseWaveSkip"
 
         const val EXTRA_OPEN_NOW_PLAYING = "com.example.playback.EXTRA_OPEN_NOW_PLAYING"
+        const val EXTRA_PLAY_SOURCE = "com.example.playback.EXTRA_PLAY_SOURCE"
+        const val EXTRA_FALLBACK_ART_URI = "com.example.playback.EXTRA_FALLBACK_ART_URI"
         const val CMD_TOGGLE_FAVORITE = "com.example.playback.CMD_TOGGLE_FAVORITE"
         const val CMD_STOP_SERVICE = "com.example.playback.CMD_STOP_SERVICE"
         const val CMD_RESEED_SHUFFLE = "com.example.playback.CMD_RESEED_SHUFFLE"
         const val ARG_SEEK_TO_FIRST_SHUFFLED = "seek_to_first_shuffled"
+        const val CMD_SET_SHUFFLE_ORDER = "com.example.playback.CMD_SET_SHUFFLE_ORDER"
+        const val ARG_SHUFFLE_ORDER_INDICES = "shuffle_order_indices"
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -95,25 +101,26 @@ class PlaybackService : MediaSessionService() {
     private lateinit var sessionPlayer: PulseSessionPlayer
     private var mediaSession: MediaSession? = null
 
-    private var artworkLoadJob: Job? = null
+    private val artworkCoordinator = MediaSessionArtworkCoordinator(serviceScope)
+    private val resolvedArtworkUris = ConcurrentHashMap<String, Uri>()
     private var monitorJob: Job? = null
     private var replayGainJob: Job? = null
     private var crossfadeJob: Job? = null
 
-    private var lastArtKey: String? = null
     private var lastSafetyLoggedMediaKey: String? = null
-    private var cachedArtworkBytes: ByteArray? = null
     private var favoriteUris: Set<String> = emptySet()
+    private var isDarkTheme: Boolean = true
 
     // Listening preferences state
     private var crossfadeSeconds: Int = 0
     private var evenOutVolume: Boolean = false
     private var currentReplayGainScale: Float = 1.0f
 
-    // Play history accumulator
-    private var historyTrackUri: String? = null
-    private var accumulatedPlayMs: Long = 0L
-    private var countedCurrentPlay: Boolean = false
+    // Play history accumulator (recorded inside PlaybackService even when app is closed / locked)
+    private val playHistoryTracker = PlayHistoryTracker()
+    private var activePlaySource: String = "library"
+    private var lastExternalCommandElapsedMs: Long = 0L
+    private var isRestoringPlaybackModes: Boolean = true
 
     // Crossfade temporary outgoing tail player (only non-null during brief transition window)
     private var outgoingTailPlayer: ExoPlayer? = null
@@ -132,6 +139,7 @@ class PlaybackService : MediaSessionService() {
     private val toggleFavoriteCommand = SessionCommand(CMD_TOGGLE_FAVORITE, Bundle.EMPTY)
     private val stopServiceCommand = SessionCommand(CMD_STOP_SERVICE, Bundle.EMPTY)
     private val reseedShuffleCommand = SessionCommand(CMD_RESEED_SHUFFLE, Bundle.EMPTY)
+    private val setShuffleOrderCommand = SessionCommand(CMD_SET_SHUFFLE_ORDER, Bundle.EMPTY)
 
     override fun onCreate() {
         super.onCreate()
@@ -194,10 +202,23 @@ class PlaybackService : MediaSessionService() {
                 if (controller.packageName == packageName || controller.isTrusted) {
                     commandsBuilder.add(stopServiceCommand)
                     commandsBuilder.add(reseedShuffleCommand)
+                    commandsBuilder.add(setShuffleOrderCommand)
                 }
                 return baseResult
                     .setAvailableSessionCommands(commandsBuilder.build())
                     .build()
+            }
+
+            override fun onPlayerCommandRequest(
+                session: MediaSession,
+                controller: MediaSession.ControllerInfo,
+                playerCommand: Int
+            ): Int {
+                if (controller.packageName != packageName) {
+                    lastExternalCommandElapsedMs = SystemClock.elapsedRealtime()
+                    activePlaySource = "notification"
+                }
+                return super.onPlayerCommandRequest(session, controller, playerCommand)
             }
 
             override fun onCustomCommand(
@@ -235,6 +256,14 @@ class PlaybackService : MediaSessionService() {
                         }
                         return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
                     }
+                    CMD_SET_SHUFFLE_ORDER -> {
+                        val indices = args.getIntArray(ARG_SHUFFLE_ORDER_INDICES)
+                        val count = exoPlayer.mediaItemCount
+                        if (indices != null && indices.size == count && count > 0) {
+                            exoPlayer.setShuffleOrder(ExplicitShuffleOrder(indices))
+                        }
+                        return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                    }
                 }
                 return super.onCustomCommand(session, controller, customCommand, args)
             }
@@ -254,7 +283,7 @@ class PlaybackService : MediaSessionService() {
             .setNotificationId(NOTIFICATION_ID)
             .build()
             .apply {
-                setSmallIcon(R.drawable.ic_pulse_wave_status)
+                setSmallIcon(R.drawable.ic_stat_encorde)
             }
         setMediaNotificationProvider(notificationProvider)
 
@@ -266,7 +295,35 @@ class PlaybackService : MediaSessionService() {
         }
 
         serviceScope.launch {
+            prefsRepo.ensureCleanDspMigration()
+            val initialPrefs = prefsRepo.preferencesFlow.first()
+            isRestoringPlaybackModes = true
+            exoPlayer.shuffleModeEnabled = initialPrefs.shuffleEnabled
+            exoPlayer.repeatMode = initialPrefs.repeatMode
+            isRestoringPlaybackModes = false
+
+            val savedBands = initialPrefs.bandLevelsCsv
+                .split(",")
+                .mapNotNull { it.trim().toIntOrNull() }
+            AudioEffectManager.restoreSavedSettings(
+                enabled = initialPrefs.eqEnabled,
+                presetName = initialPrefs.activePresetName,
+                bandLevels = savedBands,
+                bassBoostValue = initialPrefs.bassBoostStrength,
+                virtualizerValue = initialPrefs.virtualizerStrength,
+                loudnessGainValue = initialPrefs.loudnessGainMb
+            )
+        }
+
+        serviceScope.launch {
             prefsRepo.preferencesFlow.collect { prefs ->
+                isDarkTheme = when (prefs.themeMode) {
+                    AppThemeMode.DARK -> true
+                    AppThemeMode.LIGHT -> false
+                    AppThemeMode.SYSTEM ->
+                        (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                            Configuration.UI_MODE_NIGHT_YES
+                }
                 crossfadeSeconds = prefs.crossfadeSeconds
                 val oldEven = evenOutVolume
                 evenOutVolume = prefs.evenOutVolume
@@ -282,6 +339,24 @@ class PlaybackService : MediaSessionService() {
         exoPlayer.addListener(object : Player.Listener {
             override fun onAudioSessionIdChanged(audioSessionId: Int) {
                 AudioEffectManager.attachToSession(audioSessionId)
+            }
+
+            override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
+                if (!isRestoringPlaybackModes) {
+                    val repeat = exoPlayer.repeatMode
+                    serviceScope.launch(Dispatchers.IO) {
+                        prefsRepo.setShuffleAndRepeat(shuffleModeEnabled, repeat)
+                    }
+                }
+            }
+
+            override fun onRepeatModeChanged(repeatMode: Int) {
+                if (!isRestoringPlaybackModes) {
+                    val shuffle = exoPlayer.shuffleModeEnabled
+                    serviceScope.launch(Dispatchers.IO) {
+                        prefsRepo.setShuffleAndRepeat(shuffle, repeatMode)
+                    }
+                }
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -301,16 +376,26 @@ class PlaybackService : MediaSessionService() {
                 } else {
                     abortCrossfadeAndRestoreVolume()
                 }
-                TrackAnalysisCoordinator.onTrackStarted(mediaItem?.mediaId)
-                lastMonitoredUri = mediaItem?.mediaId
+                artworkCoordinator.onTransition()
+                val mediaId = mediaItem?.mediaId
+                TrackAnalysisCoordinator.onTrackStarted(mediaId)
+                lastMonitoredUri = mediaId
                 lastMonitoredPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
                 lastMonitoredTickElapsedMs = SystemClock.elapsedRealtime()
-                resetPlayHistoryForMedia(mediaItem?.mediaId)
+                val usedExternalRecently =
+                    (SystemClock.elapsedRealtime() - lastExternalCommandElapsedMs) <= 2_500L
+                val itemSource = mediaItem?.mediaMetadata?.extras?.getString(EXTRA_PLAY_SOURCE)
+                activePlaySource = if (usedExternalRecently) {
+                    "notification"
+                } else {
+                    itemSource?.ifBlank { null } ?: activePlaySource.ifBlank { "library" }
+                }
+                resetPlayHistoryForMedia(mediaId)
                 lastSafetyLoggedMediaKey = null
                 refreshCurrentTrackReplayGain()
                 runAudioSafetyNet(forceLogForNewTrack = true)
                 refreshFavoriteButton()
-                loadArtworkAndRefresh()
+                scheduleArtworkForItem(mediaItem)
             }
 
             override fun onPositionDiscontinuity(
@@ -335,6 +420,19 @@ class PlaybackService : MediaSessionService() {
                             Throwable("PulseWaveSkip stack")
                         )
                     }
+                }
+                if (reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION ||
+                    reason == Player.DISCONTINUITY_REASON_SEEK ||
+                    reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT
+                ) {
+                    playHistoryTracker.onPositionDiscontinuity(
+                        oldTrackUri = oldUri,
+                        newTrackUri = newUri,
+                        isAutoTransition = reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION,
+                        isSeek = reason == Player.DISCONTINUITY_REASON_SEEK ||
+                            reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT,
+                        newPositionMs = newPosition.positionMs.coerceAtLeast(0L)
+                    )
                 }
                 lastMonitoredUri = newUri
                 lastMonitoredPosMs = newPosition.positionMs.coerceAtLeast(0L)
@@ -378,7 +476,7 @@ class PlaybackService : MediaSessionService() {
                     if (exoPlayer.playWhenReady) {
                         runAudioSafetyNet(forceLogForNewTrack = false)
                     }
-                    sessionPlayer.dispatchArtworkMetadataChanged()
+                    sessionPlayer.notifySessionMetadata()
                 }
                 triggerNotificationUpdate()
             }
@@ -386,9 +484,7 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun resetPlayHistoryForMedia(uri: String?) {
-        historyTrackUri = uri
-        accumulatedPlayMs = 0L
-        countedCurrentPlay = false
+        playHistoryTracker.onTrackChanged(uri)
     }
 
     private fun startPlaybackMonitor() {
@@ -426,17 +522,18 @@ class PlaybackService : MediaSessionService() {
                 lastMonitoredTickElapsedMs = nowElapsed
 
                 if (currentUri != null) {
-                    if (currentUri != historyTrackUri) {
-                        resetPlayHistoryForMedia(currentUri)
-                    }
-                    accumulatedPlayMs += deltaMs
                     val durMs = exoPlayer.duration
-                    val thresholdMs = if (durMs > 0L) minOf(30_000L, durMs / 2L).coerceAtLeast(500L) else 30_000L
-                    if (!countedCurrentPlay && accumulatedPlayMs >= thresholdMs) {
-                        countedCurrentPlay = true
+                    if (playHistoryTracker.onPlaybackTick(currentUri, deltaMs, durMs)) {
                         val uriToRecord = currentUri
+                        val recordedListenedMs = playHistoryTracker.currentAccumulatedMs()
+                        val recordedSource = activePlaySource
                         serviceScope.launch(Dispatchers.IO) {
-                            musicDao.recordPlay(uriToRecord, System.currentTimeMillis())
+                            musicDao.recordPlay(
+                                trackUri = uriToRecord,
+                                playedAtMs = System.currentTimeMillis(),
+                                listenedMs = recordedListenedMs,
+                                source = recordedSource
+                            )
                         }
                     }
 
@@ -681,7 +778,8 @@ class PlaybackService : MediaSessionService() {
                     "song=$mediaKey speed=${verifiedParams.speed} pitch=${verifiedParams.pitch} " +
                         "volume=${exoPlayer.volume} fxEnabled=${fxState.isEnabled} " +
                         "fxPreset=${fxState.activePresetName} bands=${fxState.bandLevelsMb} " +
-                        "bass=${fxState.bassBoostStrength} virt=${fxState.virtualizerStrength}"
+                        "bass=${fxState.bassBoostStrength} virt=${fxState.virtualizerStrength} " +
+                        "loudness=${fxState.loudnessGainMb}"
                 )
             }
         }
@@ -702,7 +800,7 @@ class PlaybackService : MediaSessionService() {
         stopPlaybackMonitor()
         abortCrossfadeAndRestoreVolume()
         replayGainJob?.cancel()
-        artworkLoadJob?.cancel()
+        artworkCoordinator.onTransition()
         serviceScope.cancel()
         AudioEffectManager.release()
         mediaSession?.run {
@@ -756,55 +854,46 @@ class PlaybackService : MediaSessionService() {
         stopSelf()
     }
 
-    private fun loadArtworkAndRefresh() {
-        val item = exoPlayer.currentMediaItem
-        val mediaId = item?.mediaId
-        val artUriStr = item?.mediaMetadata?.artworkUri?.toString()
-        val title = item?.mediaMetadata?.title?.toString()?.ifBlank { "PulseWave" } ?: "PulseWave"
+    private fun scheduleArtworkForItem(item: MediaItem?) {
+        if (item == null) {
+            sessionPlayer.notifySessionMetadata()
+            triggerNotificationUpdate()
+            return
+        }
+        val mediaId = item.mediaId
+        val fallbackArtUri = item.mediaMetadata.extras?.getString(EXTRA_FALLBACK_ART_URI)
+        val title = item.mediaMetadata.title?.toString()?.ifBlank { "Encorde" } ?: "Encorde"
 
-        if (mediaId == null) {
-            cachedArtworkBytes = null
-            lastArtKey = null
-            sessionPlayer.dispatchArtworkMetadataChanged()
+        sessionPlayer.notifySessionMetadata()
+        triggerNotificationUpdate()
+
+        if (mediaId.isBlank()) return
+        val cachedNotifUri = NowPlayingArtworkProcessor.getNotificationFileProviderUri(this, mediaId)
+        if (cachedNotifUri != null) {
+            resolvedArtworkUris[mediaId] = Uri.parse(cachedNotifUri)
+            sessionPlayer.notifySessionMetadata()
             triggerNotificationUpdate()
             return
         }
 
-        if (mediaId != lastArtKey) {
-            lastArtKey = mediaId
-            val placeholder = ArtworkPaletteCache.renderGeneratedCoverBitmap(this, title, 512)
-            cachedArtworkBytes = bitmapToJpegBytes(placeholder)
-            sessionPlayer.dispatchArtworkMetadataChanged()
-            triggerNotificationUpdate()
-
-            artworkLoadJob?.cancel()
-            artworkLoadJob = serviceScope.launch {
-                // Avoid extra file I/O while ExoPlayer buffers the start of an uncached track
-                if (NowPlayingArtworkProcessor.getCroppedCachedFileUri(this@PlaybackService, mediaId) == null) {
-                    delay(3_000L)
-                }
-                val bmp = NowPlayingArtworkProcessor.loadNotificationArtworkBitmap(
+        artworkCoordinator.prepareArtwork(
+            mediaId = mediaId,
+            currentMediaIdProvider = { exoPlayer.currentMediaItem?.mediaId },
+            loader = {
+                NowPlayingArtworkProcessor.resolveNotificationCoverUri(
                     context = this@PlaybackService,
                     trackUri = mediaId,
-                    fallbackArtUri = artUriStr,
-                    title = title
+                    fallbackArtUri = fallbackArtUri,
+                    title = title,
+                    isDark = isDarkTheme
                 )
-                if (lastArtKey == mediaId) {
-                    cachedArtworkBytes = bitmapToJpegBytes(bmp)
-                    sessionPlayer.dispatchArtworkMetadataChanged()
-                    triggerNotificationUpdate()
-                }
+            },
+            onApply = { resolvedMediaId, resolvedUri ->
+                resolvedArtworkUris[resolvedMediaId] = Uri.parse(resolvedUri)
+                sessionPlayer.notifySessionMetadata()
+                triggerNotificationUpdate()
             }
-        } else {
-            sessionPlayer.dispatchArtworkMetadataChanged()
-            triggerNotificationUpdate()
-        }
-    }
-
-    private fun bitmapToJpegBytes(bitmap: Bitmap): ByteArray {
-        val out = ByteArrayOutputStream()
-        bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
-        return out.toByteArray()
+        )
     }
 
     private fun createOpenNowPlayingIntent(): PendingIntent {
@@ -840,22 +929,70 @@ class PlaybackService : MediaSessionService() {
     }
 
     /**
-     * Supplies cropped 512x512 artwork bytes and live duration to MediaSession / Lock Screen /
-     * DefaultMediaNotificationProvider without modifying the audio pipeline or re-preparing ExoPlayer.
+     * Supplies item-scoped MediaMetadata (`displayTitle`, `displayArtist`, `album`, `durationMs`,
+     * and per-song FileProvider `artworkUri`) to MediaSession / Lock Screen / notification
+     * without inheriting ExoPlayer's raw ID3/Vorbis stream tags or modifying the audio pipeline.
      */
     private inner class PulseSessionPlayer(
         private val delegate: ExoPlayer
     ) : ForwardingPlayer(delegate) {
-        private val sessionListeners = CopyOnWriteArraySet<Player.Listener>()
+        private val wrappedListeners = IdentityHashMap<Player.Listener, Player.Listener>()
 
         override fun addListener(listener: Player.Listener) {
-            sessionListeners.add(listener)
-            super.addListener(listener)
+            val wrapper = object : Player.Listener {
+                override fun onEvents(player: Player, events: Player.Events) {
+                    listener.onEvents(this@PulseSessionPlayer, events)
+                }
+
+                override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
+                    listener.onMediaMetadataChanged(this@PulseSessionPlayer.mediaMetadata)
+                }
+
+                override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                    listener.onMediaItemTransition(mediaItem, reason)
+                }
+
+                override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    listener.onIsPlayingChanged(isPlaying)
+                }
+
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    listener.onPlaybackStateChanged(playbackState)
+                }
+
+                override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                    listener.onPlayWhenReadyChanged(playWhenReady, reason)
+                }
+
+                override fun onRepeatModeChanged(repeatMode: Int) {
+                    listener.onRepeatModeChanged(repeatMode)
+                }
+
+                override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
+                    listener.onShuffleModeEnabledChanged(shuffleModeEnabled)
+                }
+
+                override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
+                    listener.onTimelineChanged(timeline, reason)
+                }
+
+                override fun onPositionDiscontinuity(
+                    oldPosition: Player.PositionInfo,
+                    newPosition: Player.PositionInfo,
+                    reason: Int
+                ) {
+                    listener.onPositionDiscontinuity(oldPosition, newPosition, reason)
+                }
+            }
+            synchronized(wrappedListeners) {
+                wrappedListeners[listener] = wrapper
+            }
+            super.addListener(wrapper)
         }
 
         override fun removeListener(listener: Player.Listener) {
-            sessionListeners.remove(listener)
-            super.removeListener(listener)
+            val wrapper = synchronized(wrappedListeners) { wrappedListeners.remove(listener) }
+            super.removeListener(wrapper ?: listener)
         }
 
         override fun seekTo(positionMs: Long) {
@@ -909,22 +1046,33 @@ class PlaybackService : MediaSessionService() {
         }
 
         override fun getMediaMetadata(): MediaMetadata {
-            val base = super.getMediaMetadata()
-            val artBytes = cachedArtworkBytes
-            val liveDuration = delegate.duration.takeIf { it > 0L } ?: base.durationMs
-            val builder = base.buildUpon()
-            if (artBytes != null) {
-                builder.setArtworkData(artBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+            val item = delegate.currentMediaItem ?: return MediaMetadata.EMPTY
+            val itemMeta = item.mediaMetadata
+            val mediaId = item.mediaId
+            val resolvedArt = resolvedArtworkUris[mediaId] ?: itemMeta.artworkUri ?: run {
+                val safeTitle = itemMeta.title?.toString()?.ifBlank { "Encorde" } ?: "Encorde"
+                Uri.parse(
+                    NowPlayingArtworkProcessor.getImmediateNotificationCoverUri(
+                        context = this@PlaybackService,
+                        trackKey = mediaId,
+                        title = safeTitle,
+                        isDark = isDarkTheme
+                    )
+                )
             }
+            val liveDuration = delegate.duration.takeIf { it > 0L } ?: itemMeta.durationMs
+            val builder = itemMeta.buildUpon()
+                .setArtworkUri(resolvedArt)
             if (liveDuration != null && liveDuration > 0L) {
                 builder.setDurationMs(liveDuration)
             }
             return builder.build()
         }
 
-        fun dispatchArtworkMetadataChanged() {
+        fun notifySessionMetadata() {
             val updated = mediaMetadata
-            sessionListeners.forEach { listener ->
+            val snapshot = synchronized(wrappedListeners) { wrappedListeners.keys.toList() }
+            snapshot.forEach { listener ->
                 listener.onMediaMetadataChanged(updated)
             }
         }

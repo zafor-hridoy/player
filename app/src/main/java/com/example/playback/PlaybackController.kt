@@ -14,10 +14,11 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionToken
-import com.example.data.media.AlbumArtCache
+import com.example.data.media.NowPlayingArtworkProcessor
 import com.example.data.media.TrackAnalysisCoordinator
 import com.example.data.model.AudioTrack
 import com.google.common.util.concurrent.ListenableFuture
@@ -73,24 +74,35 @@ class PlaybackController(private val context: Context) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var mediaController: MediaController? = null
+    private var boundPlayer: Player? = null
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var attachedListener: Player.Listener? = null
     private var tickerJob: Job? = null
     private var sleepTimerJob: Job? = null
 
-    private var pendingShuffle: Boolean = false
-    private var pendingRepeatMode: Int = Player.REPEAT_MODE_OFF
+    private val modeStateHolder = PlaybackModeStateHolder()
     private var activeQueue: List<AudioTrack> = emptyList()
     private var activeSourceLabel: String = "Songs"
+    private var isDarkTheme: Boolean = true
     private var seekHoldUntilElapsedMs: Long = 0L
     private var lastFavoriteUris: Set<String> = emptySet()
     private var stoppedSnapshot: StoppedSessionSnapshot? = null
 
+    fun setDarkTheme(isDark: Boolean) {
+        isDarkTheme = isDark
+    }
+
     var onSessionPersist: ((queueUris: List<String>, index: Int, positionMs: Long, sourceLabel: String, shuffleEnabled: Boolean, repeatMode: Int) -> Unit)? = null
     var onSessionCleared: (() -> Unit)? = null
 
+    val shuffleEnabled: StateFlow<Boolean> = modeStateHolder.shuffleEnabled
+    val repeatMode: StateFlow<Int> = modeStateHolder.repeatMode
+
     private val _uiState = MutableStateFlow(PlayerUiState())
     val uiState: StateFlow<PlayerUiState> = _uiState.asStateFlow()
+
+    private val _upNextState = MutableStateFlow(UpNextState())
+    val upNextState: StateFlow<UpNextState> = _upNextState.asStateFlow()
 
     private val _playbackPositionMs = MutableStateFlow(0L)
     val playbackPositionMs: StateFlow<Long> = _playbackPositionMs.asStateFlow()
@@ -115,9 +127,7 @@ class PlaybackController(private val context: Context) {
         }
     }
 
-    fun connect(initialShuffle: Boolean = false, initialRepeatMode: Int = Player.REPEAT_MODE_OFF) {
-        pendingShuffle = initialShuffle
-        pendingRepeatMode = initialRepeatMode
+    fun connect() {
         if (mediaController != null || controllerFuture != null) return
         val sessionToken = SessionToken(context, ComponentName(context, PlaybackService::class.java))
         val future = MediaController.Builder(context, sessionToken).buildAsync()
@@ -125,19 +135,32 @@ class PlaybackController(private val context: Context) {
         future.addListener(
             {
                 val controller = runCatching { future.get() }.getOrNull() ?: return@addListener
-                attachedListener?.let { prev -> mediaController?.removeListener(prev) }
+                attachedListener?.let { prev -> (mediaController ?: boundPlayer)?.removeListener(prev) }
                 mediaController = controller
-                if (controller.mediaItemCount == 0) {
-                    controller.shuffleModeEnabled = pendingShuffle
-                    controller.repeatMode = pendingRepeatMode
-                } else if (activeQueue.isEmpty()) {
+                boundPlayer = controller
+                if (controller.mediaItemCount > 0 && activeQueue.isEmpty()) {
                     activeQueue = rebuildQueueFromPlayer(controller)
                 }
+                modeStateHolder.attach(controller)
                 attachListener(controller)
                 syncFromPlayer(controller)
             },
             ContextCompat.getMainExecutor(context)
         )
+    }
+
+    internal fun attachPlayerForTest(
+        player: Player,
+        queue: List<AudioTrack>,
+        sourceLabel: String = "Songs"
+    ) {
+        attachedListener?.let { prev -> (mediaController ?: boundPlayer)?.removeListener(prev) }
+        boundPlayer = player
+        activeQueue = queue
+        activeSourceLabel = sourceLabel
+        modeStateHolder.attach(player)
+        attachListener(player)
+        syncFromPlayer(player)
     }
 
     private fun refreshOutputDevice() {
@@ -183,8 +206,8 @@ class PlaybackController(private val context: Context) {
         if (activeQueue.isEmpty()) return
         val idx = _uiState.value.currentIndex.coerceIn(0, activeQueue.lastIndex)
         val livePos = mediaController?.currentPosition?.takeIf { it >= 0L } ?: _playbackPositionMs.value
-        val shuffle = mediaController?.shuffleModeEnabled ?: _uiState.value.shuffleEnabled
-        val repeat = mediaController?.repeatMode ?: _uiState.value.repeatMode
+        val shuffle = mediaController?.shuffleModeEnabled ?: shuffleEnabled.value
+        val repeat = mediaController?.repeatMode ?: repeatMode.value
         onSessionPersist?.invoke(
             activeQueue.map { it.contentUri },
             idx,
@@ -219,16 +242,34 @@ class PlaybackController(private val context: Context) {
                 persistSnapshotNow()
             }
 
+            override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+                syncFromPlayer(exo)
+            }
+
             override fun onPlaybackStateChanged(playbackState: Int) {
                 syncFromPlayer(exo)
             }
 
             override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
-                _uiState.update { it.copy(shuffleEnabled = shuffleModeEnabled) }
+                val computed = recomputeUpNext(exo)
+                _uiState.update {
+                    it.copy(
+                        shuffleEnabled = shuffleModeEnabled,
+                        nextIndex = computed.nextQueueIndex
+                    )
+                }
+                persistSnapshotNow()
             }
 
             override fun onRepeatModeChanged(repeatMode: Int) {
-                _uiState.update { it.copy(repeatMode = repeatMode) }
+                val computed = recomputeUpNext(exo)
+                _uiState.update {
+                    it.copy(
+                        repeatMode = repeatMode,
+                        nextIndex = computed.nextQueueIndex
+                    )
+                }
+                persistSnapshotNow()
             }
 
             override fun onPositionDiscontinuity(
@@ -261,21 +302,33 @@ class PlaybackController(private val context: Context) {
         return (0 until count).map { idx ->
             val item = exo.getMediaItemAt(idx)
             val meta = item.mediaMetadata
+            val cleanTitle = meta.title?.toString()?.ifBlank { "Unknown track" } ?: "Unknown track"
+            val cleanArtist = meta.artist?.toString()?.ifBlank { "Unknown artist" } ?: "Unknown artist"
             AudioTrack(
                 id = -10_000L - idx,
                 contentUri = item.mediaId.ifBlank { item.localConfiguration?.uri?.toString().orEmpty() },
-                title = meta.title?.toString()?.ifBlank { "Unknown track" } ?: "Unknown track",
-                artist = meta.artist?.toString()?.ifBlank { "Unknown artist" } ?: "Unknown artist",
+                title = cleanTitle,
+                artist = cleanArtist,
                 album = meta.albumTitle?.toString()?.ifBlank { "Single" } ?: "Single",
                 folderName = "Device storage",
                 mimeType = "audio/mpeg",
-                durationMs = if (idx == exo.currentMediaItemIndex) exo.duration.coerceAtLeast(0L) else 0L,
+                durationMs = meta.durationMs?.takeIf { it > 0L }
+                    ?: if (idx == exo.currentMediaItemIndex) exo.duration.coerceAtLeast(0L) else 0L,
                 sizeBytes = 0L,
-                albumArtUri = meta.artworkUri?.toString(),
+                albumArtUri = meta.extras?.getString(PlaybackService.EXTRA_FALLBACK_ART_URI)
+                    ?: meta.artworkUri?.toString(),
                 dateAddedSec = 0L,
-                isFavorite = item.mediaId in lastFavoriteUris
+                isFavorite = item.mediaId in lastFavoriteUris,
+                displayTitle = cleanTitle,
+                displayArtist = cleanArtist
             )
         }
+    }
+
+    private fun recomputeUpNext(player: Player): UpNextState {
+        val nextState = UpNextCalculator.compute(player, activeQueue)
+        _upNextState.value = nextState
+        return nextState
     }
 
     private fun syncFromPlayer(exo: Player) {
@@ -288,6 +341,7 @@ class PlaybackController(private val context: Context) {
             ?: activeQueue.getOrNull(index)
         val pos = exo.currentPosition.coerceAtLeast(0L)
         val duration = exo.duration.takeIf { it > 0L } ?: track?.durationMs ?: 0L
+        val nextState = recomputeUpNext(exo)
         _playbackPositionMs.value = pos
         _uiState.update {
             it.copy(
@@ -300,7 +354,7 @@ class PlaybackController(private val context: Context) {
                 shuffleEnabled = exo.shuffleModeEnabled,
                 repeatMode = exo.repeatMode,
                 sourceLabel = activeSourceLabel,
-                nextIndex = exo.nextMediaItemIndex
+                nextIndex = nextState.nextQueueIndex
             )
         }
         if (exo.isPlaying) startTicker()
@@ -316,9 +370,6 @@ class PlaybackController(private val context: Context) {
         val safeIndex = startIndex.coerceIn(0, tracks.lastIndex)
         activeQueue = tracks
         activeSourceLabel = sourceLabel.ifBlank { "Songs" }
-        if (disableShuffle) {
-            pendingShuffle = false
-        }
         val mediaItems = tracks.map { it.toMediaItem() }
         TrackAnalysisCoordinator.onTrackStarted(tracks[safeIndex].contentUri)
 
@@ -332,21 +383,22 @@ class PlaybackController(private val context: Context) {
             exo.play()
             ensureServiceStarted()
             _playbackPositionMs.value = 0L
+            val nextState = recomputeUpNext(exo)
             _uiState.update {
                 it.copy(
                     currentTrack = tracks[safeIndex],
                     queue = tracks,
                     currentIndex = safeIndex,
-                    shuffleEnabled = if (disableShuffle) false else it.shuffleEnabled,
                     sourceLabel = activeSourceLabel,
                     playbackError = null,
                     durationMs = tracks[safeIndex].durationMs,
-                    lastSkipDirection = 1
+                    lastSkipDirection = 1,
+                    nextIndex = nextState.nextQueueIndex
                 )
             }
             persistSnapshotNow()
         } else {
-            connect(pendingShuffle, pendingRepeatMode)
+            connect()
             scope.launch {
                 var attempts = 0
                 while (mediaController == null && attempts < 25) {
@@ -375,7 +427,6 @@ class PlaybackController(private val context: Context) {
         if (tracks.isEmpty()) return
         activeQueue = tracks
         activeSourceLabel = sourceLabel.ifBlank { "Songs" }
-        pendingShuffle = true
         val mediaItems = tracks.map { it.toMediaItem() }
 
         val exo = mediaController
@@ -394,7 +445,7 @@ class PlaybackController(private val context: Context) {
             syncFromPlayer(exo)
             persistSnapshotNow()
         } else {
-            connect(initialShuffle = true, initialRepeatMode = pendingRepeatMode)
+            connect()
             scope.launch {
                 var attempts = 0
                 while (mediaController == null && attempts < 25) {
@@ -420,22 +471,18 @@ class PlaybackController(private val context: Context) {
         }
     }
 
-    /** Restores last queue, track, position, shuffle, and repeat paused so Mini Player is visible on relaunch. */
+    /** Restores last queue, track, and position paused so Mini Player is visible on relaunch. */
     fun restorePausedSession(
         tracks: List<AudioTrack>,
         startIndex: Int,
         positionMs: Long,
-        sourceLabel: String,
-        shuffleEnabled: Boolean = pendingShuffle,
-        repeatMode: Int = pendingRepeatMode
+        sourceLabel: String
     ) {
         if (tracks.isEmpty() || _uiState.value.currentTrack != null) return
         val safeIndex = startIndex.coerceIn(0, tracks.lastIndex)
         val safePos = positionMs.coerceAtLeast(0L)
         activeQueue = tracks
         activeSourceLabel = sourceLabel.ifBlank { "Songs" }
-        pendingShuffle = shuffleEnabled
-        pendingRepeatMode = repeatMode
         val mediaItems = tracks.map { it.toMediaItem() }
 
         _playbackPositionMs.value = safePos
@@ -447,8 +494,6 @@ class PlaybackController(private val context: Context) {
                 isPlaying = false,
                 positionMs = safePos,
                 durationMs = tracks[safeIndex].durationMs,
-                shuffleEnabled = shuffleEnabled,
-                repeatMode = repeatMode,
                 sourceLabel = activeSourceLabel
             )
         }
@@ -461,8 +506,6 @@ class PlaybackController(private val context: Context) {
             }
             mediaController?.let { exo ->
                 if (exo.mediaItemCount == 0 && activeQueue.isNotEmpty()) {
-                    exo.shuffleModeEnabled = shuffleEnabled
-                    exo.repeatMode = repeatMode
                     exo.setMediaItems(mediaItems, safeIndex, safePos)
                     exo.prepare()
                     exo.pause()
@@ -482,7 +525,8 @@ class PlaybackController(private val context: Context) {
         val updated = activeQueue.toMutableList().apply { add(insertIndex, track) }
         activeQueue = updated
         exo.addMediaItem(insertIndex, track.toMediaItem())
-        _uiState.update { it.copy(queue = activeQueue) }
+        val nextState = recomputeUpNext(exo)
+        _uiState.update { it.copy(queue = activeQueue, nextIndex = nextState.nextQueueIndex) }
         persistSnapshotNow()
     }
 
@@ -495,8 +539,56 @@ class PlaybackController(private val context: Context) {
         val updated = activeQueue.toMutableList().apply { add(track) }
         activeQueue = updated
         exo.addMediaItem(track.toMediaItem())
-        _uiState.update { it.copy(queue = activeQueue) }
+        val nextState = recomputeUpNext(exo)
+        _uiState.update { it.copy(queue = activeQueue, nextIndex = nextState.nextQueueIndex) }
         persistSnapshotNow()
+    }
+
+    fun moveUpNextItem(fromVisibleIndex: Int, toVisibleIndex: Int) {
+        if (fromVisibleIndex == toVisibleIndex) return
+        val visible = _upNextState.value.orderedUpNext
+        if (fromVisibleIndex !in visible.indices || toVisibleIndex !in visible.indices) return
+        val fromQueueIdx = visible[fromVisibleIndex].queueIndex
+        val toQueueIdx = visible[toVisibleIndex].queueIndex
+
+        val player = mediaController ?: boundPlayer
+        if (player == null || !player.shuffleModeEnabled) {
+            moveQueueItem(fromQueueIdx, toQueueIdx)
+            return
+        }
+
+        val currentOrder = UpNextCalculator.extractPlayOrder(player.currentTimeline, shuffleEnabled = true)
+        val newOrder = UpNextCalculator.computeReorderedPlayOrder(
+            playOrder = currentOrder,
+            fromQueueIndex = fromQueueIdx,
+            toQueueIndex = toQueueIdx
+        )
+        val controller = mediaController
+        if (controller != null) {
+            val args = Bundle().apply {
+                putIntArray(PlaybackService.ARG_SHUFFLE_ORDER_INDICES, newOrder)
+            }
+            controller.sendCustomCommand(
+                SessionCommand(PlaybackService.CMD_SET_SHUFFLE_ORDER, Bundle.EMPTY),
+                args
+            )
+        } else {
+            (player as? androidx.media3.exoplayer.ExoPlayer)?.setShuffleOrder(ExplicitShuffleOrder(newOrder))
+        }
+        // Optimistically update orderedUpNext immediately in case binder delivery takes a frame
+        val mutableVisible = visible.toMutableList()
+        val movedEntry = mutableVisible.removeAt(fromVisibleIndex)
+        mutableVisible.add(toVisibleIndex, movedEntry)
+        val currentIdx = player.currentMediaItemIndex
+        val repeating = player.repeatMode == Player.REPEAT_MODE_ONE
+        val nextEntry = mutableVisible.firstOrNull()
+        _upNextState.update { cur ->
+            cur.copy(
+                nextTrack = if (repeating) cur.nextTrack else nextEntry?.track ?: cur.nextTrack,
+                nextQueueIndex = if (repeating) currentIdx else nextEntry?.queueIndex ?: cur.nextQueueIndex,
+                orderedUpNext = mutableVisible
+            )
+        }
     }
 
     fun moveQueueItem(fromIndex: Int, toIndex: Int) {
@@ -506,13 +598,16 @@ class PlaybackController(private val context: Context) {
         val item = updated.removeAt(fromIndex)
         updated.add(toIndex, item)
         activeQueue = updated
-        mediaController?.moveMediaItem(fromIndex, toIndex)
-        val newCurrentIdx = mediaController?.currentMediaItemIndex ?: _uiState.value.currentIndex
+        val player = mediaController ?: boundPlayer
+        player?.moveMediaItem(fromIndex, toIndex)
+        val newCurrentIdx = player?.currentMediaItemIndex ?: _uiState.value.currentIndex
+        val nextState = player?.let { recomputeUpNext(it) } ?: _upNextState.value
         _uiState.update {
             it.copy(
                 queue = activeQueue,
                 currentIndex = newCurrentIdx,
-                currentTrack = activeQueue.getOrNull(newCurrentIdx)
+                currentTrack = activeQueue.getOrNull(newCurrentIdx),
+                nextIndex = nextState.nextQueueIndex
             )
         }
         persistSnapshotNow()
@@ -523,11 +618,53 @@ class PlaybackController(private val context: Context) {
         val removed = activeQueue[index]
         val updated = activeQueue.toMutableList().apply { removeAt(index) }
         activeQueue = updated
-        mediaController?.removeMediaItem(index)
+        val player = mediaController ?: boundPlayer
+        player?.removeMediaItem(index)
         if (activeQueue.isEmpty()) {
             stopAndHide()
         } else {
-            val newIdx = mediaController?.currentMediaItemIndex?.coerceIn(0, activeQueue.lastIndex) ?: 0
+            val newIdx = player?.currentMediaItemIndex?.coerceIn(0, activeQueue.lastIndex) ?: 0
+            val nextState = player?.let { recomputeUpNext(it) } ?: _upNextState.value
+            _uiState.update {
+                it.copy(
+                    queue = activeQueue,
+                    currentIndex = newIdx,
+                    currentTrack = activeQueue.getOrNull(newIdx),
+                    nextIndex = nextState.nextQueueIndex
+                )
+            }
+            persistSnapshotNow()
+        }
+        return removed to index
+    }
+
+    fun removeTracksByUris(urisToRemove: Set<String>) {
+        if (urisToRemove.isEmpty() || activeQueue.isEmpty()) return
+        val indicesDesc = computeDescendingRemovalIndices(
+            queueUris = activeQueue.map { it.contentUri },
+            urisToRemove = urisToRemove
+        )
+        if (indicesDesc.isEmpty()) return
+
+        val updated = activeQueue.toMutableList()
+        val exo = mediaController
+        for (idx in indicesDesc) {
+            if (idx in updated.indices) {
+                updated.removeAt(idx)
+            }
+            if (exo != null && idx in 0 until exo.mediaItemCount) {
+                exo.removeMediaItem(idx)
+            }
+        }
+        activeQueue = updated
+
+        if (activeQueue.isEmpty()) {
+            stopAndHide()
+        } else if (exo != null) {
+            syncFromPlayer(exo)
+            persistSnapshotNow()
+        } else {
+            val newIdx = _uiState.value.currentIndex.coerceIn(0, activeQueue.lastIndex)
             _uiState.update {
                 it.copy(
                     queue = activeQueue,
@@ -537,22 +674,23 @@ class PlaybackController(private val context: Context) {
             }
             persistSnapshotNow()
         }
-        return removed to index
     }
 
     fun reinsertQueueItem(track: AudioTrack, index: Int) {
         val safeIndex = index.coerceIn(0, activeQueue.size)
         val updated = activeQueue.toMutableList().apply { add(safeIndex, track) }
         activeQueue = updated
-        val exo = mediaController
+        val exo = mediaController ?: boundPlayer
         if (exo != null) {
             exo.addMediaItem(safeIndex, track.toMediaItem())
             val newIdx = exo.currentMediaItemIndex
+            val nextState = recomputeUpNext(exo)
             _uiState.update {
                 it.copy(
                     queue = activeQueue,
                     currentIndex = newIdx,
-                    currentTrack = activeQueue.getOrNull(newIdx)
+                    currentTrack = activeQueue.getOrNull(newIdx),
+                    nextIndex = nextState.nextQueueIndex
                 )
             }
         }
@@ -579,6 +717,7 @@ class PlaybackController(private val context: Context) {
         }
         activeQueue = emptyList()
         _playbackPositionMs.value = 0L
+        _upNextState.value = UpNextState()
         _uiState.update {
             it.copy(
                 currentTrack = null,
@@ -586,7 +725,8 @@ class PlaybackController(private val context: Context) {
                 currentIndex = -1,
                 isPlaying = false,
                 positionMs = 0L,
-                durationMs = 0L
+                durationMs = 0L,
+                nextIndex = androidx.media3.common.C.INDEX_UNSET
             )
         }
         onSessionCleared?.invoke()
@@ -669,10 +809,10 @@ class PlaybackController(private val context: Context) {
         persistSnapshotNow()
     }
 
-    fun toggleShuffle(): Boolean {
-        val exo = mediaController ?: return _uiState.value.shuffleEnabled
+    fun toggleShuffle() {
+        val exo = mediaController ?: return
         val next = !exo.shuffleModeEnabled
-        exo.shuffleModeEnabled = next
+        modeStateHolder.sendToggleShuffle()
         if (next && exo.mediaItemCount > 1) {
             val args = Bundle().apply {
                 putBoolean(PlaybackService.ARG_SEEK_TO_FIRST_SHUFFLED, false)
@@ -682,24 +822,11 @@ class PlaybackController(private val context: Context) {
                 args
             )
         }
-        pendingShuffle = next
-        _uiState.update { it.copy(shuffleEnabled = next) }
-        persistSnapshotNow()
-        return next
     }
 
-    fun cycleRepeatMode(): Int {
-        val exo = mediaController ?: return _uiState.value.repeatMode
-        val next = when (exo.repeatMode) {
-            Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
-            Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
-            else -> Player.REPEAT_MODE_OFF
-        }
-        exo.repeatMode = next
-        pendingRepeatMode = next
-        _uiState.update { it.copy(repeatMode = next) }
-        persistSnapshotNow()
-        return next
+    fun cycleRepeatMode() {
+        if (mediaController == null) return
+        modeStateHolder.sendCycleRepeatMode()
     }
 
     fun setSleepTimerMinutes(minutes: Int?) {
@@ -749,6 +876,36 @@ class PlaybackController(private val context: Context) {
         }
     }
 
+    fun syncTrackMetadata(tracksByUri: Map<String, AudioTrack>) {
+        if (activeQueue.isEmpty() || tracksByUri.isEmpty()) return
+        var changed = false
+        val updatedQueue = activeQueue.map { existing ->
+            val fresh = tracksByUri[existing.contentUri]
+            if (fresh != null &&
+                (fresh.displayTitle != existing.displayTitle || fresh.displayArtist != existing.displayArtist)
+            ) {
+                changed = true
+                existing.copy(
+                    title = fresh.displayTitle,
+                    artist = fresh.displayArtist,
+                    displayTitle = fresh.displayTitle,
+                    displayArtist = fresh.displayArtist
+                )
+            } else {
+                existing
+            }
+        }
+        if (changed) {
+            activeQueue = updatedQueue
+            _uiState.update { state ->
+                val curUri = state.currentTrack?.contentUri
+                val freshCur = curUri?.let { uri -> updatedQueue.firstOrNull { it.contentUri == uri } }
+                    ?: state.currentTrack
+                state.copy(queue = updatedQueue, currentTrack = freshCur)
+            }
+        }
+    }
+
     private fun startTicker() {
         if (tickerJob?.isActive == true) return
         tickerJob = scope.launch {
@@ -780,24 +937,36 @@ class PlaybackController(private val context: Context) {
         stopTicker()
         cancelSleepTimer()
         runCatching { audioManager?.unregisterAudioDeviceCallback(audioDeviceCallback) }
-        attachedListener?.let { listener -> mediaController?.removeListener(listener) }
+        modeStateHolder.detach()
+        attachedListener?.let { listener -> (mediaController ?: boundPlayer)?.removeListener(listener) }
         attachedListener = null
         controllerFuture?.let { MediaController.releaseFuture(it) }
         controllerFuture = null
         mediaController = null
+        boundPlayer = null
     }
 
     private fun AudioTrack.toMediaItem(): MediaItem {
-        val resolvedArt = com.example.data.media.NowPlayingArtworkProcessor.getCroppedCachedFileUri(context, contentUri)
-            ?: AlbumArtCache.getCachedFileUri(context, contentUri)
-            ?: albumArtUri
+        val immediateCoverUri = NowPlayingArtworkProcessor.getImmediateNotificationCoverUri(
+            context = context,
+            trackKey = contentUri,
+            title = displayTitle,
+            isDark = isDarkTheme
+        )
+        val extrasBundle = Bundle().apply {
+            putString(PlaybackService.EXTRA_PLAY_SOURCE, activeSourceLabel)
+            if (!albumArtUri.isNullOrBlank()) {
+                putString(PlaybackService.EXTRA_FALLBACK_ART_URI, albumArtUri)
+            }
+        }
         val metadata = MediaMetadata.Builder()
-            .setTitle(title)
-            .setArtist(artist)
+            .setTitle(displayTitle)
+            .setArtist(displayArtist)
             .setAlbumTitle(album)
+            .setArtworkUri(Uri.parse(immediateCoverUri))
+            .setExtras(extrasBundle)
             .apply {
                 if (durationMs > 0L) setDurationMs(durationMs)
-                resolvedArt?.let { setArtworkUri(Uri.parse(it)) }
             }
             .build()
         return MediaItem.Builder()

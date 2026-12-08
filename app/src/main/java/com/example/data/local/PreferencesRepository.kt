@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.data.media.MessagingAudioFilter
 import com.example.ui.theme.AppThemeMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -21,6 +22,12 @@ enum class PlayerAnimationStyle(val label: String) {
     NEON_HALO("Neon Halo"),
     SPECTRUM_PULSE("Spectrum Bars"),
     OFF("Off")
+}
+
+enum class BeatVisualsMode(val label: String) {
+    OFF("Off"),
+    SUBTLE("Subtle"),
+    FULL("Full")
 }
 
 enum class SortField(val label: String) {
@@ -60,22 +67,27 @@ data class SavedPlaybackSession(
 data class PlayerPreferences(
     val themeMode: AppThemeMode = AppThemeMode.DARK,
     val animationStyle: PlayerAnimationStyle = PlayerAnimationStyle.LIQUID_WAVE,
+    val beatVisualsMode: BeatVisualsMode = BeatVisualsMode.FULL,
     val eqEnabled: Boolean = false,
     val activePresetName: String = "Flat",
     val bandLevelsCsv: String = "",
     val bassBoostStrength: Int = 0,
     val virtualizerStrength: Int = 0,
+    val loudnessGainMb: Int = 0,
     val shuffleEnabled: Boolean = false,
     val repeatMode: Int = 0,
     val hasPromptedPostNotifications: Boolean = false,
     val crossfadeSeconds: Int = 0, // Off(0), 2, 4, 6, 8
     val evenOutVolume: Boolean = false,
     val hideShortAudio: Boolean = true,
-    val excludedFolders: Set<String> = emptySet(),
+    val hideMessagingAudio: Boolean = true,
+    val showDuplicatesOnce: Boolean = true,
+    val excludedFolders: Set<String> = MessagingAudioFilter.DEFAULT_EXCLUDED_FOLDERS_SET,
     val songsSort: TabSortOrder = TabSortOrder(SortField.DATE_ADDED, SortDirection.DESC),
     val playlistsSort: TabSortOrder = TabSortOrder(SortField.DATE_ADDED, SortDirection.DESC),
     val albumsSort: TabSortOrder = TabSortOrder(SortField.ALBUM, SortDirection.ASC),
     val foldersSort: TabSortOrder = TabSortOrder(SortField.TITLE, SortDirection.ASC),
+    val recentSearches: List<String> = emptyList(),
     val savedSession: SavedPlaybackSession = SavedPlaybackSession()
 ) {
     fun sortForTab(tab: SortTabKey): TabSortOrder = when (tab) {
@@ -91,11 +103,13 @@ class PreferencesRepository(private val context: Context) {
     private object Keys {
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val ANIMATION_STYLE = stringPreferencesKey("animation_style")
+        val BEAT_VISUALS_MODE = stringPreferencesKey("beat_visuals_mode")
         val EQ_ENABLED = booleanPreferencesKey("eq_enabled")
         val ACTIVE_PRESET = stringPreferencesKey("active_preset")
         val BAND_LEVELS = stringPreferencesKey("band_levels")
         val BASS_BOOST = intPreferencesKey("bass_boost")
         val VIRTUALIZER = intPreferencesKey("virtualizer")
+        val LOUDNESS_GAIN = intPreferencesKey("loudness_gain")
         val SHUFFLE = booleanPreferencesKey("shuffle")
         val REPEAT_MODE = intPreferencesKey("repeat_mode")
         val DSP_CLEAN_V4 = booleanPreferencesKey("dsp_clean_v4")
@@ -110,6 +124,8 @@ class PreferencesRepository(private val context: Context) {
         val CROSSFADE_SECONDS = intPreferencesKey("crossfade_seconds")
         val EVEN_OUT_VOLUME = booleanPreferencesKey("even_out_volume")
         val HIDE_SHORT_AUDIO = booleanPreferencesKey("hide_short_audio")
+        val HIDE_MESSAGING_AUDIO = booleanPreferencesKey("hide_messaging_audio")
+        val SHOW_DUPLICATES_ONCE = booleanPreferencesKey("show_duplicates_once")
         val EXCLUDED_FOLDERS = stringSetPreferencesKey("excluded_folders")
 
         val SONGS_SORT_FIELD = stringPreferencesKey("songs_sort_field")
@@ -120,6 +136,7 @@ class PreferencesRepository(private val context: Context) {
         val ALBUMS_SORT_DIR = stringPreferencesKey("albums_sort_dir")
         val FOLDERS_SORT_FIELD = stringPreferencesKey("folders_sort_field")
         val FOLDERS_SORT_DIR = stringPreferencesKey("folders_sort_dir")
+        val RECENT_SEARCHES = stringPreferencesKey("recent_searches")
     }
 
     val preferencesFlow: Flow<PlayerPreferences> = context.dataStore.data.map { prefs ->
@@ -128,6 +145,9 @@ class PreferencesRepository(private val context: Context) {
         val animName = prefs[Keys.ANIMATION_STYLE] ?: PlayerAnimationStyle.LIQUID_WAVE.name
         val animStyle = runCatching { PlayerAnimationStyle.valueOf(animName) }
             .getOrDefault(PlayerAnimationStyle.LIQUID_WAVE)
+        val beatVisualsName = prefs[Keys.BEAT_VISUALS_MODE] ?: BeatVisualsMode.FULL.name
+        val beatVisualsMode = runCatching { BeatVisualsMode.valueOf(beatVisualsName) }
+            .getOrDefault(BeatVisualsMode.FULL)
         val isCleanV4 = prefs[Keys.DSP_CLEAN_V4] == true
         val rawQueue = prefs[Keys.LAST_QUEUE_URIS].orEmpty()
         val queueUris = if (rawQueue.isBlank()) emptyList() else rawQueue.split("\n").filter { it.isNotBlank() }
@@ -141,22 +161,32 @@ class PreferencesRepository(private val context: Context) {
         PlayerPreferences(
             themeMode = theme,
             animationStyle = animStyle,
+            beatVisualsMode = beatVisualsMode,
             eqEnabled = if (isCleanV4) (prefs[Keys.EQ_ENABLED] ?: false) else false,
             activePresetName = if (isCleanV4) (prefs[Keys.ACTIVE_PRESET] ?: "Flat") else "Flat",
             bandLevelsCsv = if (isCleanV4) (prefs[Keys.BAND_LEVELS] ?: "") else "",
             bassBoostStrength = if (isCleanV4) (prefs[Keys.BASS_BOOST] ?: 0) else 0,
             virtualizerStrength = if (isCleanV4) (prefs[Keys.VIRTUALIZER] ?: 0) else 0,
+            loudnessGainMb = if (isCleanV4) (prefs[Keys.LOUDNESS_GAIN] ?: 0).coerceIn(0, 600) else 0,
             shuffleEnabled = shuffle,
             repeatMode = repeatMode,
             hasPromptedPostNotifications = prefs[Keys.NOTIF_PERMISSION_PROMPTED] ?: false,
             crossfadeSeconds = crossfade,
             evenOutVolume = prefs[Keys.EVEN_OUT_VOLUME] ?: false,
             hideShortAudio = prefs[Keys.HIDE_SHORT_AUDIO] ?: true,
-            excludedFolders = prefs[Keys.EXCLUDED_FOLDERS] ?: emptySet(),
+            hideMessagingAudio = prefs[Keys.HIDE_MESSAGING_AUDIO] ?: true,
+            showDuplicatesOnce = prefs[Keys.SHOW_DUPLICATES_ONCE] ?: true,
+            excludedFolders = prefs[Keys.EXCLUDED_FOLDERS] ?: MessagingAudioFilter.DEFAULT_EXCLUDED_FOLDERS_SET,
             songsSort = parseSort(prefs[Keys.SONGS_SORT_FIELD], prefs[Keys.SONGS_SORT_DIR], SortField.DATE_ADDED, SortDirection.DESC),
             playlistsSort = parseSort(prefs[Keys.PLAYLISTS_SORT_FIELD], prefs[Keys.PLAYLISTS_SORT_DIR], SortField.DATE_ADDED, SortDirection.DESC),
             albumsSort = parseSort(prefs[Keys.ALBUMS_SORT_FIELD], prefs[Keys.ALBUMS_SORT_DIR], SortField.ALBUM, SortDirection.ASC),
             foldersSort = parseSort(prefs[Keys.FOLDERS_SORT_FIELD], prefs[Keys.FOLDERS_SORT_DIR], SortField.TITLE, SortDirection.ASC),
+            recentSearches = prefs[Keys.RECENT_SEARCHES]
+                .orEmpty()
+                .split("\u001F")
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .take(8),
             savedSession = SavedPlaybackSession(
                 queueUris = queueUris,
                 currentIndex = prefs[Keys.LAST_INDEX] ?: 0,
@@ -188,6 +218,7 @@ class PreferencesRepository(private val context: Context) {
                 prefs[Keys.BAND_LEVELS] = ""
                 prefs[Keys.BASS_BOOST] = 0
                 prefs[Keys.VIRTUALIZER] = 0
+                prefs[Keys.LOUDNESS_GAIN] = 0
             }
         }
     }
@@ -200,20 +231,26 @@ class PreferencesRepository(private val context: Context) {
         context.dataStore.edit { it[Keys.ANIMATION_STYLE] = style.name }
     }
 
+    suspend fun setBeatVisualsMode(mode: BeatVisualsMode) {
+        context.dataStore.edit { it[Keys.BEAT_VISUALS_MODE] = mode.name }
+    }
+
     suspend fun saveEqState(
         enabled: Boolean,
         presetName: String,
         bandLevels: List<Int>,
         bassBoost: Int,
-        virtualizer: Int
+        virtualizer: Int,
+        loudnessGainMb: Int = 0
     ) {
         context.dataStore.edit {
             it[Keys.DSP_CLEAN_V4] = true
             it[Keys.EQ_ENABLED] = enabled
             it[Keys.ACTIVE_PRESET] = presetName
             it[Keys.BAND_LEVELS] = bandLevels.joinToString(",")
-            it[Keys.BASS_BOOST] = bassBoost
-            it[Keys.VIRTUALIZER] = virtualizer
+            it[Keys.BASS_BOOST] = bassBoost.coerceIn(0, 1000)
+            it[Keys.VIRTUALIZER] = virtualizer.coerceIn(0, 1000)
+            it[Keys.LOUDNESS_GAIN] = loudnessGainMb.coerceIn(0, 600)
         }
     }
 
@@ -259,6 +296,59 @@ class PreferencesRepository(private val context: Context) {
         }
     }
 
+    suspend fun removeUrisFromSavedSession(removedUris: Set<String>) {
+        if (removedUris.isEmpty()) return
+        context.dataStore.edit { prefs ->
+            val raw = prefs[Keys.LAST_QUEUE_URIS].orEmpty()
+            if (raw.isBlank()) return@edit
+            val current = raw.split("\n").filter { it.isNotBlank() }
+            val remaining = current.filterNot { it in removedUris }
+            if (remaining.isEmpty()) {
+                prefs.remove(Keys.LAST_QUEUE_URIS)
+                prefs.remove(Keys.LAST_INDEX)
+                prefs.remove(Keys.LAST_POSITION_MS)
+                prefs.remove(Keys.LAST_SOURCE_LABEL)
+            } else {
+                prefs[Keys.LAST_QUEUE_URIS] = remaining.joinToString("\n")
+                val oldIdx = prefs[Keys.LAST_INDEX] ?: 0
+                prefs[Keys.LAST_INDEX] = oldIdx.coerceIn(0, remaining.lastIndex)
+            }
+        }
+    }
+
+    suspend fun addRecentSearch(query: String) {
+        val clean = query.trim()
+        if (clean.isEmpty()) return
+        context.dataStore.edit { prefs ->
+            val existing = prefs[Keys.RECENT_SEARCHES]
+                .orEmpty()
+                .split("\u001F")
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && !it.equals(clean, ignoreCase = true) }
+            val updated = (listOf(clean) + existing).take(8)
+            prefs[Keys.RECENT_SEARCHES] = updated.joinToString("\u001F")
+        }
+    }
+
+    suspend fun removeRecentSearch(query: String) {
+        context.dataStore.edit { prefs ->
+            val existing = prefs[Keys.RECENT_SEARCHES]
+                .orEmpty()
+                .split("\u001F")
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && !it.equals(query.trim(), ignoreCase = true) }
+            if (existing.isEmpty()) {
+                prefs.remove(Keys.RECENT_SEARCHES)
+            } else {
+                prefs[Keys.RECENT_SEARCHES] = existing.joinToString("\u001F")
+            }
+        }
+    }
+
+    suspend fun clearRecentSearches() {
+        context.dataStore.edit { it.remove(Keys.RECENT_SEARCHES) }
+    }
+
     suspend fun markPostNotificationsPrompted() {
         context.dataStore.edit {
             it[Keys.NOTIF_PERMISSION_PROMPTED] = true
@@ -278,9 +368,25 @@ class PreferencesRepository(private val context: Context) {
         context.dataStore.edit { it[Keys.HIDE_SHORT_AUDIO] = enabled }
     }
 
+    suspend fun setHideMessagingAudio(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.HIDE_MESSAGING_AUDIO] = enabled }
+    }
+
+    suspend fun setShowDuplicatesOnce(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.SHOW_DUPLICATES_ONCE] = enabled }
+    }
+
     suspend fun setExcludedFolders(folders: Set<String>) {
         val cleaned = folders.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
         context.dataStore.edit { it[Keys.EXCLUDED_FOLDERS] = cleaned }
+    }
+
+    suspend fun restoreDefaultExcludedFolders() {
+        context.dataStore.edit { prefs ->
+            val current = prefs[Keys.EXCLUDED_FOLDERS] ?: emptySet()
+            val merged = (current + MessagingAudioFilter.DEFAULT_EXCLUDED_FOLDERS_SET)
+            prefs[Keys.EXCLUDED_FOLDERS] = merged
+        }
     }
 
     suspend fun setSortForTab(tab: SortTabKey, order: TabSortOrder) {

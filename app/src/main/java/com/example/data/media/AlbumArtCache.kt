@@ -3,6 +3,7 @@ package com.example.data.media
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.util.Size
@@ -11,6 +12,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.security.MessageDigest
@@ -18,6 +20,10 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 object AlbumArtCache {
+
+    private const val CACHE_VERSION = "v4"
+    internal const val COVERS_FOLDER = "covers_$CACHE_VERSION"
+    private const val MAX_ID3_TAG_BYTES = 24 * 1024 * 1024
 
     private val memoryCache = ConcurrentHashMap<String, String>()
     private val negativeCache = ConcurrentHashMap.newKeySet<String>()
@@ -28,6 +34,16 @@ object AlbumArtCache {
             .readTimeout(20, TimeUnit.SECONDS)
             .build()
     }
+
+    fun losslessCompressFormat(): Bitmap.CompressFormat =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Bitmap.CompressFormat.WEBP_LOSSLESS
+        } else {
+            Bitmap.CompressFormat.PNG
+        }
+
+    fun losslessFileExtension(): String =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) "webp" else "png"
 
     fun extractYoutubeVideoId(rawUrl: String): String? {
         val trimmed = rawUrl.trim()
@@ -52,6 +68,18 @@ object AlbumArtCache {
         return null
     }
 
+    fun deleteForTrack(context: Context, trackUri: String) {
+        if (trackUri.isBlank()) return
+        val norm = normalizeKey(trackUri)
+        memoryCache.remove(norm)
+        negativeCache.remove(norm)
+        runCatching {
+            existingCoverFiles(context, norm).forEach { file ->
+                if (file.exists()) file.delete()
+            }
+        }
+    }
+
     private fun normalizeKey(key: String): String {
         return key.replace("content://media/external_primary/", "content://media/external/")
     }
@@ -59,10 +87,16 @@ object AlbumArtCache {
     fun getCachedFileUri(context: Context, key: String): String? {
         if (key.isBlank()) return null
         val norm = normalizeKey(key)
-        memoryCache[norm]?.let { return it }
-        val file = coverFileForKey(context, norm)
-        if (file.exists() && file.length() > 0L) {
-            val uri = Uri.fromFile(file).toString()
+        memoryCache[norm]?.let { cached ->
+            val parsed = Uri.parse(cached)
+            if (parsed.scheme != "file" || parsed.path?.let { File(it).exists() } == true) {
+                return cached
+            }
+            memoryCache.remove(norm)
+        }
+        val existing = existingCoverFiles(context, norm).firstOrNull { it.exists() && it.length() > 0L }
+        if (existing != null) {
+            val uri = Uri.fromFile(existing).toString()
             memoryCache[norm] = uri
             return uri
         }
@@ -80,51 +114,30 @@ object AlbumArtCache {
         if (negativeCache.contains(norm)) return fallbackArtUri
 
         return withContext(Dispatchers.IO) {
-            val file = coverFileForKey(context, norm)
-            if (file.exists() && file.length() > 0L) {
+            existingCoverFiles(context, norm).firstOrNull { it.exists() && it.length() > 0L }?.let { file ->
                 val uriStr = Uri.fromFile(file).toString()
                 memoryCache[norm] = uriStr
                 return@withContext uriStr
             }
 
-            // 1. Pure-Kotlin ID3v2 APIC/PIC parser (avoids native MediaMetadataRetrieverJNI error logs)
-            val id3Bytes = extractId3EmbeddedArtwork(context, Uri.parse(trackUri))
-            if (id3Bytes != null && id3Bytes.isNotEmpty()) {
+            val parsedTrackUri = Uri.parse(trackUri)
+
+            // 1. Original full-resolution embedded picture (ID3v2 APIC/PIC first, then MediaMetadataRetriever)
+            val embeddedBytes = extractOriginalEmbeddedArtwork(context, parsedTrackUri)
+            if (embeddedBytes != null && embeddedBytes.isNotEmpty()) {
                 runCatching {
-                    file.parentFile?.mkdirs()
-                    FileOutputStream(file).use { it.write(id3Bytes) }
-                    val uriStr = Uri.fromFile(file).toString()
+                    val outFile = rawCoverFileForKey(context, norm)
+                    saveBytesAtomic(embeddedBytes, outFile)
+                    val uriStr = Uri.fromFile(outFile).toString()
                     memoryCache[norm] = uriStr
                     return@withContext uriStr
                 }
             }
 
-            // 2. Android 10+ MediaStore thumbnail loader
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val bitmap = runCatching {
-                    context.contentResolver.loadThumbnail(
-                        Uri.parse(trackUri),
-                        Size(512, 512),
-                        null
-                    )
-                }.getOrNull()
-                if (bitmap != null) {
-                    runCatching {
-                        file.parentFile?.mkdirs()
-                        FileOutputStream(file).use { out ->
-                            bitmap.compress(Bitmap.CompressFormat.JPEG, 90, out)
-                        }
-                        val uriStr = Uri.fromFile(file).toString()
-                        memoryCache[norm] = uriStr
-                        return@withContext uriStr
-                    }
-                }
-            }
-
-            // 3. Fallback to legacy URI only if readable
+            // 2. Only when NO embedded art exists: explicit fallbackArtUri or Android 10+ MediaStore thumbnail
             if (!fallbackArtUri.isNullOrBlank()) {
                 val canOpen = runCatching {
-                    context.contentResolver.openInputStream(Uri.parse(fallbackArtUri))?.use { true } ?: false
+                    openUriStream(context, Uri.parse(fallbackArtUri))?.use { true } ?: false
                 }.getOrDefault(false)
                 if (canOpen) {
                     memoryCache[norm] = fallbackArtUri
@@ -132,8 +145,60 @@ object AlbumArtCache {
                 }
             }
 
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && parsedTrackUri.scheme == "content") {
+                val bitmap = runCatching {
+                    context.contentResolver.loadThumbnail(
+                        parsedTrackUri,
+                        Size(1440, 1440),
+                        null
+                    )
+                }.getOrNull()
+                if (bitmap != null) {
+                    runCatching {
+                        val outFile = losslessCoverFileForKey(context, norm)
+                        saveLosslessAtomic(bitmap, outFile)
+                        val uriStr = Uri.fromFile(outFile).toString()
+                        memoryCache[norm] = uriStr
+                        return@withContext uriStr
+                    }
+                }
+            }
+
             negativeCache.add(norm)
             null
+        }
+    }
+
+    /**
+     * Reads the original embedded picture at full resolution via pure-Kotlin ID3v2 APIC/PIC
+     * or [MediaMetadataRetriever.getEmbeddedPicture]. Never downscales embedded art.
+     */
+    fun extractOriginalEmbeddedArtwork(context: Context, uri: Uri): ByteArray? {
+        extractId3EmbeddedArtwork(context, uri)?.let { if (it.isNotEmpty()) return it }
+        return extractMediaMetadataRetrieverArtwork(context, uri)
+    }
+
+    private fun extractMediaMetadataRetrieverArtwork(context: Context, uri: Uri): ByteArray? {
+        val mmr = MediaMetadataRetriever()
+        return try {
+            val setOk = when (uri.scheme) {
+                null, "file" -> {
+                    val path = uri.path ?: return null
+                    if (!File(path).exists()) return null
+                    mmr.setDataSource(path)
+                    true
+                }
+                "content" -> {
+                    mmr.setDataSource(context, uri)
+                    true
+                }
+                else -> false
+            }
+            if (!setOk) null else mmr.embeddedPicture?.takeIf { isValidImageBytes(it) }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { mmr.release() }
         }
     }
 
@@ -143,6 +208,7 @@ object AlbumArtCache {
         videoId: String
     ): String? = withContext(Dispatchers.IO) {
         val candidates = listOf(
+            "https://i.ytimg.com/vi/$videoId/maxresdefault.jpg",
             "https://i.ytimg.com/vi/$videoId/hqdefault.jpg",
             "https://i.ytimg.com/vi/$videoId/mqdefault.jpg"
         )
@@ -164,10 +230,11 @@ object AlbumArtCache {
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@runCatching null
                 val bytes = resp.body?.bytes() ?: return@runCatching null
-                if (bytes.isEmpty()) return@runCatching null
-                val file = coverFileForKey(context, norm)
-                file.parentFile?.mkdirs()
-                FileOutputStream(file).use { it.write(bytes) }
+                if (bytes.isEmpty() || !isValidImageBytes(bytes)) return@runCatching null
+                val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@runCatching null
+                val file = losslessCoverFileForKey(context, norm)
+                saveLosslessAtomic(bmp, file)
+                bmp.recycle()
                 negativeCache.remove(norm)
                 val uriStr = Uri.fromFile(file).toString()
                 memoryCache[norm] = uriStr
@@ -176,9 +243,9 @@ object AlbumArtCache {
         }.getOrNull()
     }
 
-    private fun extractId3EmbeddedArtwork(context: Context, uri: Uri): ByteArray? {
+    internal fun extractId3EmbeddedArtwork(context: Context, uri: Uri): ByteArray? {
         return runCatching {
-            context.contentResolver.openInputStream(uri)?.use { stream ->
+            openUriStream(context, uri)?.use { stream ->
                 val header = readExactBytes(stream, 10) ?: return@use null
                 if (header[0] != 'I'.code.toByte() || header[1] != 'D'.code.toByte() || header[2] != '3'.code.toByte()) {
                     return@use null
@@ -186,14 +253,13 @@ object AlbumArtCache {
                 val majorVersion = header[3].toInt() and 0xFF
                 val flags = header[5].toInt() and 0xFF
                 val tagSize = synchsafeToInt(header, 6)
-                if (tagSize <= 0 || tagSize > 4 * 1024 * 1024) {
+                if (tagSize <= 0 || tagSize > MAX_ID3_TAG_BYTES) {
                     return@use null
                 }
 
                 val tagData = readExactBytes(stream, tagSize) ?: return@use null
                 var offset = 0
 
-                // Skip extended header in ID3v2.3 / v2.4 if present
                 if ((flags and 0x40) != 0 && majorVersion >= 3 && offset + 4 <= tagData.size) {
                     val extSize = if (majorVersion == 4) {
                         synchsafeToInt(tagData, offset)
@@ -243,6 +309,17 @@ object AlbumArtCache {
         }.getOrNull()
     }
 
+    private fun openUriStream(context: Context, uri: Uri): InputStream? {
+        return when (uri.scheme) {
+            null, "file" -> {
+                val path = uri.path ?: return null
+                val file = File(path)
+                if (file.exists() && file.isFile) FileInputStream(file) else null
+            }
+            else -> context.contentResolver.openInputStream(uri)
+        }
+    }
+
     private fun parsePicFrame(
         data: ByteArray,
         start: Int,
@@ -256,20 +333,16 @@ object AlbumArtCache {
         pos++
 
         if (isV22) {
-            // 3-byte image format ("JPG" / "PNG")
             if (pos + 3 >= end) return null
             pos += 3
         } else {
-            // Null-terminated MIME type string
             while (pos < end && data[pos] != 0.toByte()) pos++
-            pos++ // skip null
+            pos++
         }
 
-        // Picture type byte
         if (pos >= end) return null
         pos++
 
-        // Null-terminated description
         if (encoding == 1 || encoding == 2) {
             while (pos + 1 < end && !(data[pos] == 0.toByte() && data[pos + 1] == 0.toByte())) {
                 pos += 2
@@ -317,10 +390,50 @@ object AlbumArtCache {
             (buf[offset + 3].toInt() and 0xFF)
     }
 
-    private fun coverFileForKey(context: Context, key: String): File {
+    private fun saveLosslessAtomic(bitmap: Bitmap, target: File) {
+        target.parentFile?.mkdirs()
+        val tmp = File(target.parentFile, "${target.name}.tmp")
+        FileOutputStream(tmp).use { out ->
+            bitmap.compress(losslessCompressFormat(), 100, out)
+        }
+        if (target.exists()) target.delete()
+        tmp.renameTo(target)
+    }
+
+    private fun saveBytesAtomic(bytes: ByteArray, target: File) {
+        target.parentFile?.mkdirs()
+        val tmp = File(target.parentFile, "${target.name}.tmp")
+        FileOutputStream(tmp).use { out ->
+            out.write(bytes)
+        }
+        if (target.exists()) target.delete()
+        tmp.renameTo(target)
+    }
+
+    private fun hashKey(key: String): String {
         val norm = normalizeKey(key)
         val md = MessageDigest.getInstance("SHA-256").digest(norm.toByteArray())
-        val hex = md.take(16).joinToString("") { "%02x".format(it) }
-        return File(File(context.filesDir, "covers"), "$hex.jpg")
+        return md.take(16).joinToString("") { "%02x".format(it) }
+    }
+
+    private fun losslessCoverFileForKey(context: Context, key: String): File {
+        val hex = hashKey(key)
+        return File(File(context.filesDir, COVERS_FOLDER), "$hex.${losslessFileExtension()}")
+    }
+
+    private fun rawCoverFileForKey(context: Context, key: String): File {
+        val hex = hashKey(key)
+        return File(File(context.filesDir, COVERS_FOLDER), "$hex.img")
+    }
+
+    private fun existingCoverFiles(context: Context, key: String): List<File> {
+        val hex = hashKey(key)
+        val dir = File(context.filesDir, COVERS_FOLDER)
+        return listOf(
+            File(dir, "$hex.img"),
+            File(dir, "$hex.${losslessFileExtension()}"),
+            File(dir, "$hex.webp"),
+            File(dir, "$hex.png")
+        ).distinctBy { it.name }
     }
 }

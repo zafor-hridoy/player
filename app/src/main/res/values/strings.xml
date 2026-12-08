@@ -1,6 +1,6 @@
 <resources>
-    <string name="app_name">PulseWave</string>
-    <string name="app_tagline">Offline audio studio</string>
+    <string name="app_name">Encorde</string>
+    <string name="app_tagline">Every chord played well earns an encore.</string>
 
     <!-- Tabs -->
     <string name="tab_songs">Songs</string>
@@ -14,6 +14,7 @@
     <string name="drawer_download_songs">Download songs</string>
     <string name="drawer_equalizer">Equalizer &amp; FX</string>
     <string name="drawer_favorites">Favorites</string>
+    <string name="drawer_history">History</string>
     <string name="drawer_rescan">Rescan device audio</string>
     <string name="drawer_import_files">Import audio files</string>
     <string name="drawer_theme_title">Appearance</string>
@@ -24,7 +25,7 @@
     <!-- Library & Permissions -->
     <string name="search_hint">Search songs, artists, albums…</string>
     <string name="permission_title">Access your device audio</string>
-    <string name="permission_body">PulseWave scans all MP3 and audio files across your phone storage for instant, zero-lag offline playback.</string>
+    <string name="permission_body">Encorde scans all MP3 and audio files across your phone storage for instant, zero-lag offline playback.</string>
     <string name="grant_permission">Allow audio access</string>
     <string name="open_settings">Open settings</string>
     <string name="import_audio">Import audio files</string>
@@ -52,7 +53,7 @@
     <string name="save_preset">Save preset</string>
     <string name="preset_name_hint">Custom preset name</string>
     <string name="queue_title">Up next</string>
-    <string name="notification_channel_playback">Music playback</string>
+    <string name="notification_channel_playback">Encorde playback</string>
 
     <!-- Portal Downloader -->
     <string name="portal_title">Download songs</string>

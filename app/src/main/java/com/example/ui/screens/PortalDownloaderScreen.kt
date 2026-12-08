@@ -123,7 +123,7 @@ import com.example.ui.theme.MotionTokens
 import com.example.ui.theme.PulseRadius
 import com.example.ui.theme.PulseSignatureGlowBackdrop
 import com.example.ui.theme.PulseSpace
-import com.example.ui.theme.PulseThemeTokens
+import com.example.ui.theme.EncordeThemeTokens
 import com.example.ui.theme.PulseType
 import com.example.ui.theme.TabularTimeStyle
 import com.example.ui.theme.pressScale
@@ -206,7 +206,7 @@ private val BLOB_AND_OPEN_HOOK_JS = """
         }
         return;
       }
-      var name = el.getAttribute('download') || 'PulseWave_Track.mp3';
+      var name = el.getAttribute('download') || 'Encorde_Track.mp3';
       var reader = new FileReader();
       reader.onloadend = function() {
         if (window.PulseExtractorBridge && reader.result) {
@@ -260,7 +260,7 @@ fun PortalDownloaderScreen(
     onPlayDownloadedUri: (savedUri: String, fileName: String) -> Unit
 ) {
     val context = LocalContext.current
-    val tokens = PulseThemeTokens
+    val tokens = EncordeThemeTokens
     val reducedMotion = LocalReducedMotion.current
     val haptic = LocalHapticFeedback.current
     val composeClipboard = LocalClipboardManager.current
@@ -1408,7 +1408,7 @@ fun PortalDownloaderScreen(
                                 }
                             }
                             PulseSmallInfoLine(
-                                text = "Saved to Music/PulseWave",
+                                text = "Saved to Music/Encorde",
                                 icon = Icons.Rounded.Folder
                             )
                         }
@@ -1507,7 +1507,7 @@ private fun DownloadTaskRow(
     task: DownloadTask,
     onPlay: (savedUri: String, fileName: String) -> Unit
 ) {
-    val tokens = PulseThemeTokens
+    val tokens = EncordeThemeTokens
     Row(
         modifier = Modifier
             .fillMaxWidth()

@@ -41,11 +41,13 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
@@ -73,8 +75,11 @@ import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
@@ -107,28 +112,41 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.media3.common.C
 import androidx.media3.common.Player
+import com.example.data.local.BeatVisualsMode
+import com.example.data.media.AudioFftSpectrumBeatAnalyzer
+import com.example.data.media.BeatEvent
 import com.example.data.media.LoudnessEnvelope
 import com.example.data.media.NowPlayingArtworkBundle
 import com.example.data.media.NowPlayingArtworkProcessor
+import com.example.data.media.NowPlayingAudioSync
+import com.example.data.media.OfflineAudioAnalysis
 import com.example.data.media.TrackBitrateCache
-import com.example.data.media.TrackMetadataParser
 import com.example.data.media.WaveformAnalyzer
 import com.example.data.media.buildNowPlayingInfoChips
 import com.example.data.model.AudioTrack
 import com.example.playback.OutputDeviceType
 import com.example.playback.PlayerUiState
+import com.example.playback.UpNextState
 import com.example.ui.components.AlbumArtThumb
 import com.example.ui.components.formatDuration
 import com.example.ui.components.rememberIsAppForeground
 import com.example.ui.nowplaying.CookieArtworkCenterpiece
 import com.example.ui.nowplaying.CookieShape
+import com.example.ui.nowplaying.NowPlayingBeatVisualsCanvas
 import com.example.ui.nowplaying.NowPlayingSpring
 import com.example.ui.nowplaying.RibbonTimeline
+import com.example.ui.nowplaying.rememberOrbitProgressVisualState
 import com.example.ui.theme.DarkTokens
 import com.example.ui.theme.LightPaperGrainBackdrop
 import com.example.ui.theme.LocalReducedMotion
@@ -137,9 +155,10 @@ import com.example.ui.theme.NowPlayingColorMath
 import com.example.ui.theme.PulseRadius
 import com.example.ui.theme.PulseSignatureGlowBackdrop
 import com.example.ui.theme.PulseSpace
-import com.example.ui.theme.PulseThemeTokens
+import com.example.ui.theme.EncordeThemeTokens
 import com.example.ui.theme.PulseType
 import com.example.ui.theme.pressScale
+import com.example.ui.theme.rememberAnimatedBeatVisualThemeStyle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
@@ -147,6 +166,7 @@ import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 @Composable
@@ -155,6 +175,13 @@ fun NowPlayingSheet(
     playbackPositionFlow: StateFlow<Long>,
     eqEnabled: Boolean,
     playCount: Int = 0,
+    lastPlayedAtMs: Long = 0L,
+    fileLocation: String? = null,
+    upNextStateFlow: StateFlow<UpNextState>? = null,
+    shuffleEnabledFlow: StateFlow<Boolean>? = null,
+    repeatModeFlow: StateFlow<Int>? = null,
+    beatVisualsMode: BeatVisualsMode = BeatVisualsMode.FULL,
+    onBeatVisualsModeChange: (BeatVisualsMode) -> Unit = {},
     onCollapse: () -> Unit,
     onTogglePlayPause: () -> Unit,
     onNext: () -> Unit,
@@ -177,8 +204,18 @@ fun NowPlayingSheet(
     BackHandler(onBack = onCollapse)
     val track = playerState.currentTrack ?: return
     val isPlaying = playerState.isPlaying
+    val liveShuffleEnabled = if (shuffleEnabledFlow != null) {
+        shuffleEnabledFlow.collectAsStateWithLifecycle().value
+    } else {
+        playerState.shuffleEnabled
+    }
+    val liveRepeatMode = if (repeatModeFlow != null) {
+        repeatModeFlow.collectAsStateWithLifecycle().value
+    } else {
+        playerState.repeatMode
+    }
     val context = LocalContext.current
-    val tokens = PulseThemeTokens
+    val tokens = EncordeThemeTokens
     val reducedMotion = LocalReducedMotion.current
     val isForeground = rememberIsAppForeground()
     val haptic = LocalHapticFeedback.current
@@ -205,11 +242,22 @@ fun NowPlayingSheet(
     var showSleepTimerSheet by remember { mutableStateOf(false) }
     var showSongInfoDialog by remember { mutableStateOf(false) }
     var isScrubbingTimeline by remember { mutableStateOf(false) }
+    var timelineScrubProgress by remember { mutableFloatStateOf(0f) }
+    var timelineScrubReleaseSeq by remember { mutableIntStateOf(0) }
+    var timelineScrubReleaseTarget by remember { mutableFloatStateOf(0f) }
 
     // Frame-updated playback position + spin angle + fallback detector (zero per-frame allocations)
     val framePositionMs = remember(track.contentUri) { mutableLongStateOf(latestReadPos()) }
     val isFallbackPulseState = remember(track.contentUri) { mutableStateOf(true) }
     val spinAngleDegState = remember(track.contentUri) { mutableFloatStateOf(0f) }
+
+    LaunchedEffect(playbackPositionFlow, isPlaying) {
+        if (!isPlaying) {
+            playbackPositionFlow.collect { pos ->
+                framePositionMs.longValue = pos
+            }
+        }
+    }
 
     val loudnessEnvelope by produceState(
         initialValue = WaveformAnalyzer.getCachedEnvelope(track.contentUri) ?: LoudnessEnvelope.Empty,
@@ -222,10 +270,65 @@ fun NowPlayingSheet(
         )
     }
 
-    LaunchedEffect(track.contentUri, isPlaying, isForeground, loudnessEnvelope, reducedMotion) {
-        framePositionMs.longValue = latestReadPos()
+    val offlineAudioAnalysis by produceState<OfflineAudioAnalysis?>(
+        initialValue = AudioFftSpectrumBeatAnalyzer.getCached(track.contentUri),
+        key1 = track.contentUri
+    ) {
+        val cacheId = if (track.id > 0L) {
+            track.id.toString()
+        } else {
+            AudioFftSpectrumBeatAnalyzer.resolveSongCacheFileKey(track.contentUri)
+        }
+        value = AudioFftSpectrumBeatAnalyzer.getOrAnalyze(
+            context = context,
+            trackUri = track.contentUri,
+            songId = cacheId,
+            durationHintMs = playerState.durationMs
+        )
+    }
+
+    val audioSync = remember(track.contentUri) {
+        NowPlayingAudioSync(initialTrackKey = track.contentUri).apply {
+            onTrackChanged(
+                trackKey = track.contentUri,
+                initialPositionMs = latestReadPos(),
+                analysis = AudioFftSpectrumBeatAnalyzer.getCached(track.contentUri)
+            )
+        }
+    }
+    var latestBeatEvent by remember(track.contentUri) { mutableStateOf<BeatEvent?>(null) }
+
+    LaunchedEffect(track.contentUri, offlineAudioAnalysis) {
+        audioSync.setOfflineAnalysis(
+            analysis = offlineAudioAnalysis,
+            currentPositionMs = latestReadPos()
+        )
+    }
+
+    LaunchedEffect(
+        track.contentUri,
+        isPlaying,
+        isForeground,
+        isScrubbingTimeline,
+        loudnessEnvelope,
+        offlineAudioAnalysis,
+        reducedMotion
+    ) {
+        val initialPos = latestReadPos()
+        framePositionMs.longValue = initialPos
         if (loudnessEnvelope.samples.isEmpty()) {
             isFallbackPulseState.value = true
+        }
+        if (!isPlaying || !isForeground || isScrubbingTimeline) {
+            val envSample = if (loudnessEnvelope.samples.isEmpty()) 0f else loudnessEnvelope.sampleAt(initialPos)
+            audioSync.updateFrame(
+                positionMs = initialPos,
+                dtMs = 16f,
+                isPlaying = isPlaying,
+                isScrubbing = isScrubbingTimeline,
+                isScreenVisible = isForeground,
+                envelopeEnergy = envSample
+            )
         }
         if (isPlaying && isForeground) {
             var lowStartNs = 0L
@@ -234,15 +337,16 @@ fun NowPlayingSheet(
                 withFrameNanos { nowNs ->
                     val pos = latestReadPos()
                     framePositionMs.longValue = pos
+                    val dtSec = if (prevFrameNs == 0L) 0f else ((nowNs - prevFrameNs) / 1_000_000_000f).coerceIn(0f, 0.05f)
                     if (!reducedMotion) {
-                        val dtSec = if (prevFrameNs == 0L) 0f else ((nowNs - prevFrameNs) / 1_000_000_000f).coerceIn(0f, 0.05f)
                         spinAngleDegState.floatValue = (spinAngleDegState.floatValue + 12f * dtSec) % 360f
                     }
                     prevFrameNs = nowNs
 
-                    if (loudnessEnvelope.samples.isEmpty()) {
+                    val envSample = if (loudnessEnvelope.samples.isEmpty()) {
                         lowStartNs = 0L
                         if (!isFallbackPulseState.value) isFallbackPulseState.value = true
+                        0f
                     } else {
                         val sample = loudnessEnvelope.sampleAt(pos)
                         if (sample < 0.05f) {
@@ -255,34 +359,49 @@ fun NowPlayingSheet(
                             lowStartNs = 0L
                             if (isFallbackPulseState.value) isFallbackPulseState.value = false
                         }
+                        sample
                     }
+
+                    audioSync.updateFrame(
+                        positionMs = pos,
+                        dtMs = if (dtSec <= 0f) 16f else dtSec * 1000f,
+                        isPlaying = isPlaying,
+                        isScrubbing = isScrubbingTimeline,
+                        isScreenVisible = isForeground,
+                        envelopeEnergy = envSample,
+                        onBeatFired = { beat -> latestBeatEvent = beat }
+                    )
                 }
             }
         }
     }
 
-    // Background-processed & cached uniform-border-cropped artwork (v3 single source cache)
-    val artworkBundle by produceState(
-        initialValue = NowPlayingArtworkProcessor.getCached(track.contentUri)
-            ?: NowPlayingArtworkBundle(
-                trackKey = track.contentUri,
-                croppedBitmap = null,
-                blurredBackground = null,
-                dominant = DarkTokens.accent,
-                vibrant = DarkTokens.accent,
-                darkMuted = tokens.canvas,
-                muted = DarkTokens.accent,
-                hasCoverArt = false,
-                hasVibrantSwatch = false
-            ),
-        key1 = track.contentUri,
-        key2 = tokens.accent
-    ) {
-        value = NowPlayingArtworkProcessor.loadOrProcess(
+    val maxCenterpiecePx = remember(density) {
+        with(density) { 300.dp.toPx().roundToInt().coerceAtLeast(1) }
+    }
+    var artworkBundle by remember(track.contentUri, tokens.accent) {
+        mutableStateOf(
+            NowPlayingArtworkProcessor.getCached(track.contentUri)
+                ?: NowPlayingArtworkBundle(
+                    trackKey = track.contentUri,
+                    croppedBitmap = null,
+                    blurredBackground = null,
+                    dominant = DarkTokens.noArtFallbackAccent,
+                    vibrant = DarkTokens.noArtFallbackAccent,
+                    darkMuted = tokens.canvas,
+                    muted = DarkTokens.noArtFallbackAccent,
+                    hasCoverArt = false,
+                    hasVibrantSwatch = false
+                )
+        )
+    }
+    LaunchedEffect(track.contentUri, tokens.accent, maxCenterpiecePx) {
+        artworkBundle = NowPlayingArtworkProcessor.loadOrProcess(
             context = context,
             trackUri = track.contentUri,
             fallbackArtUri = track.albumArtUri,
-            fallbackAccent = DarkTokens.accent
+            fallbackAccent = DarkTokens.noArtFallbackAccent,
+            targetDisplayPx = maxCenterpiecePx
         )
     }
 
@@ -292,7 +411,7 @@ fun NowPlayingSheet(
         value = NowPlayingArtworkProcessor.getOrCreateGlowBitmap(context)
     }
 
-    // Accent & top aurora glow safety for DARK ONLY (#B98CFF default); LIGHT is Paper monochrome.
+    // Accent & top aurora glow safety for DARK ONLY (#8FB4FF no-art fallback); LIGHT is Paper monochrome.
     val safeDarkAccent = remember(
         artworkBundle.dominant,
         artworkBundle.vibrant,
@@ -301,7 +420,7 @@ fun NowPlayingSheet(
         tokens.isDark
     ) {
         if (!tokens.isDark || !artworkBundle.hasCoverArt) {
-            DarkTokens.accent
+            DarkTokens.noArtFallbackAccent
         } else {
             NowPlayingColorMath.adjustDarkSongAccent(
                 extracted = artworkBundle.dominant,
@@ -318,7 +437,7 @@ fun NowPlayingSheet(
         tokens.isDark
     ) {
         if (!tokens.isDark || !artworkBundle.hasCoverArt) {
-            DarkTokens.glowSecondary
+            NowPlayingColorMath.adjustDarkSecondaryGlow(DarkTokens.noArtFallbackAccent)
         } else {
             NowPlayingColorMath.adjustDarkSecondaryGlow(
                 primaryAccent = safeDarkAccent,
@@ -336,6 +455,42 @@ fun NowPlayingSheet(
         targetValue = if (tokens.isDark) safeDarkSecondary else tokens.surface,
         animationSpec = tween(durationMillis = if (reducedMotion) MotionTokens.ReducedFade else 700),
         label = "np_dark_secondary_crossfade"
+    )
+
+    val rawSongAccentForVisuals = remember(
+        artworkBundle.dominant,
+        artworkBundle.vibrant,
+        artworkBundle.hasCoverArt,
+        artworkBundle.hasVibrantSwatch
+    ) {
+        when {
+            !artworkBundle.hasCoverArt -> DarkTokens.accent
+            artworkBundle.hasVibrantSwatch -> artworkBundle.vibrant
+            else -> artworkBundle.dominant
+        }
+    }
+    val beatVisualThemeStyleState = rememberAnimatedBeatVisualThemeStyle(
+        isDark = tokens.isDark,
+        rawSongAccent = rawSongAccentForVisuals,
+        reducedMotion = reducedMotion
+    )
+
+    val safeOrbitDurationMs = playerState.durationMs.coerceAtLeast(track.durationMs).coerceAtLeast(1L)
+    val latestOrbitDurationMs by rememberUpdatedState(safeOrbitDurationMs)
+    val orbitVisualState = rememberOrbitProgressVisualState(
+        trackUri = track.contentUri,
+        playbackProgressProvider = {
+            val posMs = if (isPlaying) framePositionMs.longValue else playbackPositionFlow.value
+            (posMs.toFloat() / latestOrbitDurationMs.toFloat()).coerceIn(0f, 1f)
+        },
+        isPlaying = isPlaying,
+        isForeground = isForeground,
+        isScrubbingProvider = { isScrubbingTimeline },
+        scrubProgressProvider = { timelineScrubProgress },
+        scrubReleaseSequence = timelineScrubReleaseSeq,
+        scrubReleaseTargetProvider = { timelineScrubReleaseTarget },
+        latestBeatEvent = latestBeatEvent,
+        reducedMotion = reducedMotion
     )
 
     val staticOneState = remember { mutableFloatStateOf(1.0f) }
@@ -472,22 +627,32 @@ fun NowPlayingSheet(
         }
     }
 
-    val upNextTrack = remember(
-        playerState.queue,
-        playerState.currentIndex,
-        playerState.nextIndex,
-        playerState.repeatMode,
-        track
-    ) {
+    val upNextState = if (upNextStateFlow != null) {
+        upNextStateFlow.collectAsStateWithLifecycle().value
+    } else {
         val queue = playerState.queue
         when {
-            playerState.repeatMode == Player.REPEAT_MODE_ONE -> track
-            playerState.nextIndex in queue.indices -> queue[playerState.nextIndex]
-            queue.isNotEmpty() && playerState.currentIndex + 1 in queue.indices -> queue[playerState.currentIndex + 1]
-            playerState.repeatMode == Player.REPEAT_MODE_ALL && queue.size > 1 -> queue.first()
-            else -> null
+            liveRepeatMode == Player.REPEAT_MODE_ONE -> UpNextState(
+                nextTrack = track,
+                nextQueueIndex = playerState.currentIndex,
+                isRepeatingCurrent = true,
+                isEndOfQueue = false
+            )
+            playerState.nextIndex != C.INDEX_UNSET && playerState.nextIndex in queue.indices -> UpNextState(
+                nextTrack = queue[playerState.nextIndex],
+                nextQueueIndex = playerState.nextIndex,
+                isRepeatingCurrent = false,
+                isEndOfQueue = false
+            )
+            else -> UpNextState(
+                nextTrack = null,
+                nextQueueIndex = C.INDEX_UNSET,
+                isRepeatingCurrent = false,
+                isEndOfQueue = true
+            )
         }
     }
+    val upNextTrack = upNextState.nextTrack
 
     val bitrateKbps by produceState<Int?>(
         initialValue = TrackBitrateCache.getCached(track.contentUri),
@@ -571,7 +736,7 @@ fun NowPlayingSheet(
         ) {
             val availableHeight = maxHeight
             val screenWidth = maxWidth + PulseSpace.Screen * 2
-            val desiredCenterpiece = minOf(300.dp, screenWidth - 80.dp, availableHeight * 0.36f)
+            val desiredCenterpiece = minOf(300.dp, screenWidth - 80.dp, availableHeight * 0.38f)
                 .coerceAtLeast(110.dp)
 
             val artGap = if (availableHeight < 660.dp) 12.dp else 18.dp
@@ -745,6 +910,51 @@ fun NowPlayingSheet(
                                     showSongInfoDialog = true
                                 }
                             )
+                            HorizontalDivider(
+                                color = tokens.outline,
+                                modifier = Modifier.padding(vertical = 4.dp)
+                            )
+                            Text(
+                                text = "Beat visuals",
+                                style = PulseType.caption,
+                                color = tokens.textSecondary,
+                                modifier = Modifier
+                                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                                    .testTag("now_playing_overflow_beat_visuals_header")
+                            )
+                            BeatVisualsMode.entries.forEach { mode ->
+                                val isSelected = mode == beatVisualsMode
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = mode.label,
+                                            style = PulseType.label,
+                                            color = if (isSelected) tokens.accent else tokens.textPrimary
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        RadioButton(
+                                            selected = isSelected,
+                                            onClick = null,
+                                            colors = RadioButtonDefaults.colors(
+                                                selectedColor = tokens.accent,
+                                                unselectedColor = tokens.textSecondary
+                                            )
+                                        )
+                                    },
+                                    onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onBeatVisualsModeChange(mode)
+                                        showOverflowMenu = false
+                                    },
+                                    modifier = Modifier
+                                        .semantics {
+                                            role = Role.RadioButton
+                                            selected = isSelected
+                                        }
+                                        .testTag("now_playing_beat_visuals_${mode.name.lowercase()}")
+                                )
+                            }
                         }
                     }
                 }
@@ -763,6 +973,55 @@ fun NowPlayingSheet(
                     contentAlignment = Alignment.Center
                 ) {
                     val slotSize = minOf(desiredCenterpiece, maxHeight, maxWidth)
+                    val slotSizePx = with(density) { slotSize.toPx().roundToInt().coerceAtLeast(1) }
+
+                    val centerTotalScaleProvider: () -> Float = {
+                        val activeBlend = playActiveBlendState.value
+                        val useFallback = isFallbackPulseState.value || loudnessEnvelope.samples.isEmpty()
+                        val beatScale = if (!isScrubbingTimeline && !reducedMotion) {
+                            if (useFallback) {
+                                1f + (breathScaleState.value - 1f) * activeBlend
+                            } else {
+                                1f + (0.04f * loudnessEnvelope.sampleAt(framePositionMs.longValue)) * activeBlend
+                            }
+                        } else {
+                            1f
+                        }
+                        artOpenScale.value * artPauseScaleState.value * beatScale
+                    }
+                    val centerArtAlphaProvider: () -> Float = {
+                        val maxDrag = (artworkWidthPx * 0.72f).coerceAtLeast(1f)
+                        val dragProgress = (abs(swipeOffsetX.value) / maxDrag).coerceIn(0f, 1f)
+                        artOpenAlpha.value * artScrubAlphaState.value * (1f - 0.40f * dragProgress).coerceIn(0.6f, 1f)
+                    }
+                    val centerMorphFractionProvider: () -> Float = {
+                        if (reducedMotion) 1f else playActiveBlendState.value
+                    }
+
+                    NowPlayingBeatVisualsCanvas(
+                        artworkDiameter = slotSize,
+                        screenWidth = screenWidth,
+                        audioSync = audioSync,
+                        energyProvider = energyProvider,
+                        latestBeatProvider = { latestBeatEvent },
+                        themeStyleProvider = { beatVisualThemeStyleState.value },
+                        reducedMotion = reducedMotion,
+                        beatVisualsMode = beatVisualsMode,
+                        isPlaying = isPlaying,
+                        isScrubbingProvider = { isScrubbingTimeline },
+                        isScreenVisible = isForeground,
+                        artworkSpinAngleDegProvider = { if (reducedMotion) 0f else spinAngleDegState.floatValue },
+                        traceProgressProvider = orbitVisualState.traceProgressProvider,
+                        dotProgressProvider = orbitVisualState.dotProgressProvider,
+                        dotScaleProvider = orbitVisualState.dotScaleProvider,
+                        morphFractionProvider = centerMorphFractionProvider,
+                        ringScaleProvider = centerTotalScaleProvider,
+                        ringTranslationXProvider = { swipeOffsetX.value },
+                        ringAlphaProvider = centerArtAlphaProvider,
+                        modifier = Modifier
+                            .requiredWidth(screenWidth)
+                            .fillMaxHeight()
+                    )
 
                     AnimatedContent(
                         targetState = track,
@@ -824,40 +1083,39 @@ fun NowPlayingSheet(
                             },
                         label = "np_artwork_skip"
                     ) { activeTrack ->
-                        val activeBundle by produceState(
-                            initialValue = if (activeTrack.contentUri == track.contentUri) {
-                                artworkBundle
-                            } else {
-                                NowPlayingArtworkProcessor.getCached(activeTrack.contentUri)
-                                    ?: NowPlayingArtworkBundle(
-                                        trackKey = activeTrack.contentUri,
-                                        croppedBitmap = null,
-                                        blurredBackground = null,
-                                        dominant = DarkTokens.accent,
-                                        vibrant = DarkTokens.accent,
-                                        darkMuted = tokens.canvas,
-                                        muted = DarkTokens.accent,
-                                        hasCoverArt = false,
-                                        hasVibrantSwatch = false
-                                    )
-                            },
-                            key1 = activeTrack.contentUri
-                        ) {
-                            value = NowPlayingArtworkProcessor.loadOrProcess(
+                        var activeBundle by remember(activeTrack.contentUri, slotSizePx) {
+                            mutableStateOf(
+                                if (activeTrack.contentUri == track.contentUri) {
+                                    artworkBundle
+                                } else {
+                                    NowPlayingArtworkProcessor.getCached(activeTrack.contentUri)
+                                        ?: NowPlayingArtworkBundle(
+                                            trackKey = activeTrack.contentUri,
+                                            croppedBitmap = null,
+                                            blurredBackground = null,
+                                            dominant = DarkTokens.noArtFallbackAccent,
+                                            vibrant = DarkTokens.noArtFallbackAccent,
+                                            darkMuted = tokens.canvas,
+                                            muted = DarkTokens.noArtFallbackAccent,
+                                            hasCoverArt = false,
+                                            hasVibrantSwatch = false
+                                        )
+                                }
+                            )
+                        }
+                        LaunchedEffect(activeTrack.contentUri, slotSizePx) {
+                            activeBundle = NowPlayingArtworkProcessor.loadOrProcess(
                                 context = context,
                                 trackUri = activeTrack.contentUri,
                                 fallbackArtUri = activeTrack.albumArtUri,
-                                fallbackAccent = DarkTokens.accent
+                                fallbackAccent = DarkTokens.noArtFallbackAccent,
+                                targetDisplayPx = slotSizePx
                             )
-                        }
-
-                        val activeParsed = remember(activeTrack.contentUri, activeTrack.title, activeTrack.artist) {
-                            TrackMetadataParser.parseOrGetCached(context, activeTrack, playerState.queue)
                         }
 
                         CookieArtworkCenterpiece(
                             artworkBitmap = activeBundle.croppedBitmap,
-                            fallbackTitle = activeParsed.title,
+                            fallbackTitle = activeTrack.displayTitle,
                             fallbackSizeHint = slotSize,
                             glowBitmap = glowBitmap,
                             isDark = tokens.isDark,
@@ -894,6 +1152,9 @@ fun NowPlayingSheet(
                                 (baseGlow * activeBlend * artScrubAlphaState.value).coerceIn(0f, 0.85f)
                             },
                             reducedMotion = reducedMotion,
+                            morphFractionProvider = {
+                                if (reducedMotion) 1f else playActiveBlendState.value
+                            },
                             modifier = Modifier.fillMaxSize()
                         )
                     }
@@ -933,11 +1194,8 @@ fun NowPlayingSheet(
                                 contentKey = { it.contentUri },
                                 label = "np_title_transition"
                             ) { activeTrack ->
-                                val parsedMeta = remember(activeTrack.contentUri, activeTrack.title, activeTrack.artist) {
-                                    TrackMetadataParser.parseOrGetCached(context, activeTrack, playerState.queue)
-                                }
                                 OnceMarqueeTitleText(
-                                    text = parsedMeta.title,
+                                    text = activeTrack.displayTitle,
                                     color = tokens.textPrimary,
                                     textStyle = if (tokens.isDark) PulseType.displayTitle else PulseType.title,
                                     reducedMotion = reducedMotion,
@@ -972,11 +1230,8 @@ fun NowPlayingSheet(
                                 contentKey = { it.contentUri },
                                 label = "np_artist_transition"
                             ) { activeTrack ->
-                                val parsedMeta = remember(activeTrack.contentUri, activeTrack.title, activeTrack.artist) {
-                                    TrackMetadataParser.parseOrGetCached(context, activeTrack, playerState.queue)
-                                }
                                 Text(
-                                    text = parsedMeta.artist,
+                                    text = activeTrack.displayArtist,
                                     style = PulseType.body,
                                     color = tokens.textSecondary,
                                     maxLines = 1,
@@ -1115,8 +1370,16 @@ fun NowPlayingSheet(
                         isPlaying = isPlaying,
                         isForeground = isForeground,
                         songAccent = animatedDarkAccent,
-                        onSeekTo = onSeekTo,
+                        onSeekTo = { targetMs ->
+                            audioSync.onSeek(targetMs)
+                            onSeekTo(targetMs)
+                        },
                         onScrubStateChanged = { scrubbing -> isScrubbingTimeline = scrubbing },
+                        onScrubProgressChanged = { prog -> timelineScrubProgress = prog },
+                        onScrubReleased = { finalProg ->
+                            timelineScrubReleaseTarget = finalProg
+                            timelineScrubReleaseSeq++
+                        },
                         framePositionState = framePositionMs,
                         reactiveEnergyProvider = energyProvider
                     )
@@ -1136,9 +1399,10 @@ fun NowPlayingSheet(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    val activeModeColor = if (tokens.isDark) tokens.accent else tokens.ink
                     ShuffleControlButton(
-                        active = playerState.shuffleEnabled,
-                        activeColor = tokens.textPrimary,
+                        active = liveShuffleEnabled,
+                        activeColor = activeModeColor,
                         secondaryColor = tokens.textSecondary,
                         onClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -1249,10 +1513,10 @@ fun NowPlayingSheet(
                     }
 
                     RepeatControlButton(
-                        repeatMode = playerState.repeatMode,
-                        activeColor = tokens.textPrimary,
-                        badgeBgColor = tokens.playButtonBg,
-                        badgeTextColor = tokens.playButtonIcon,
+                        repeatMode = liveRepeatMode,
+                        activeColor = activeModeColor,
+                        badgeBgColor = activeModeColor,
+                        badgeTextColor = if (tokens.isDark) tokens.onAccent else tokens.onInk,
                         secondaryColor = tokens.textSecondary,
                         onClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -1281,7 +1545,7 @@ fun NowPlayingSheet(
                         .clickable {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             if (upNextTrack != null) {
-                                if (upNextTrack.contentUri != track.contentUri) {
+                                if (!upNextState.isRepeatingCurrent && upNextTrack.contentUri != track.contentUri) {
                                     onNext()
                                 } else {
                                     showQueueSheet = true
@@ -1294,62 +1558,78 @@ fun NowPlayingSheet(
                         .testTag("now_playing_up_next"),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (upNextTrack != null) {
-                        val parsedNext = remember(upNextTrack.contentUri, upNextTrack.title, upNextTrack.artist) {
-                            TrackMetadataParser.parseOrGetCached(context, upNextTrack, playerState.queue)
-                        }
-                        AlbumArtThumb(
-                            albumArtUri = upNextTrack.albumArtUri,
-                            size = upNextThumbSize,
-                            clipShape = upNextCookieShape,
-                            trackUri = upNextTrack.contentUri,
-                            title = parsedNext.title,
-                            preferCropped = true
-                        )
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Up next",
-                                style = PulseType.caption,
-                                color = tokens.textSecondary,
-                                maxLines = 1
-                            )
-                            Text(
-                                text = "${parsedNext.title} · ${parsedNext.artist}",
-                                style = PulseType.bodyStrong,
-                                color = tokens.textPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        Icon(
-                            imageVector = Icons.Rounded.SkipNext,
-                            contentDescription = "Play next song",
-                            tint = tokens.textSecondary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Rounded.Shuffle,
-                            contentDescription = null,
-                            tint = tokens.textPrimary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "End of queue",
-                                style = PulseType.caption,
-                                color = tokens.textSecondary,
-                                maxLines = 1
-                            )
-                            Text(
-                                text = "Shuffle all songs",
-                                style = PulseType.bodyStrong,
-                                color = tokens.textPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                    AnimatedContent(
+                        targetState = Triple(
+                            upNextTrack?.contentUri,
+                            upNextState.isRepeatingCurrent,
+                            liveShuffleEnabled
+                        ),
+                        transitionSpec = {
+                            val dur = if (reducedMotion) MotionTokens.ReducedFade else 150
+                            fadeIn(tween(dur)) togetherWith fadeOut(tween(dur))
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = "np_up_next_crossfade"
+                    ) { _ ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (upNextTrack != null) {
+                                AlbumArtThumb(
+                                    albumArtUri = upNextTrack.albumArtUri,
+                                    size = upNextThumbSize,
+                                    clipShape = upNextCookieShape,
+                                    trackUri = upNextTrack.contentUri,
+                                    title = upNextTrack.displayTitle,
+                                    preferCropped = true
+                                )
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (upNextState.isRepeatingCurrent) "Repeating" else "Up next",
+                                        style = PulseType.caption,
+                                        color = tokens.textSecondary,
+                                        maxLines = 1
+                                    )
+                                    Text(
+                                        text = "${upNextTrack.displayTitle} · ${upNextTrack.displayArtist}",
+                                        style = PulseType.bodyStrong,
+                                        color = tokens.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Icon(
+                                    imageVector = Icons.Rounded.SkipNext,
+                                    contentDescription = "Play next song",
+                                    tint = tokens.textSecondary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.Shuffle,
+                                    contentDescription = null,
+                                    tint = tokens.textPrimary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "End of queue",
+                                        style = PulseType.caption,
+                                        color = tokens.textSecondary,
+                                        maxLines = 1
+                                    )
+                                    Text(
+                                        text = "Shuffle all songs",
+                                        style = PulseType.bodyStrong,
+                                        color = tokens.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -1464,6 +1744,12 @@ fun NowPlayingSheet(
     NowPlayingDialogs(
         track = track,
         playerState = playerState,
+        upNextState = upNextState,
+        playCount = playCount,
+        lastPlayedAtMs = lastPlayedAtMs,
+        fileLocation = fileLocation,
+        shuffleEnabled = liveShuffleEnabled,
+        repeatMode = liveRepeatMode,
         showQueueSheet = showQueueSheet,
         showSleepTimerSheet = showSleepTimerSheet,
         showSongInfoDialog = showSongInfoDialog,
@@ -1473,6 +1759,8 @@ fun NowPlayingSheet(
         onSelectQueueIndex = onSelectQueueIndex,
         onMoveQueueItem = onMoveQueueItem,
         onRemoveQueueIndex = onRemoveQueueIndex,
+        onToggleShuffle = onToggleShuffle,
+        onCycleRepeat = onCycleRepeat,
         onSetSleepTimerMinutes = onSetSleepTimerMinutes,
         onSetSleepTimerEndOfTrack = onSetSleepTimerEndOfTrack
     )

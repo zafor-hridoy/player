@@ -47,14 +47,14 @@ class ColorTokensTest {
     @Test
     fun `all text and icon tokens meet WCAG contrast across light and dark surfaces`() {
         val darkSurfaces = listOf(
-            DarkPulseTokens.canvas,
-            DarkPulseTokens.compositeOverCanvas(DarkPulseTokens.glass),
-            DarkPulseTokens.compositeOverCanvas(DarkPulseTokens.glassStrong),
-            DarkPulseTokens.menuSurface
+            DarkEncordeTokens.canvas,
+            DarkEncordeTokens.compositeOverCanvas(DarkEncordeTokens.glass),
+            DarkEncordeTokens.compositeOverCanvas(DarkEncordeTokens.glassStrong),
+            DarkEncordeTokens.menuSurface
         )
         darkSurfaces.forEach { surface ->
-            val primaryRatio = NowPlayingColorMath.contrastRatio(DarkPulseTokens.textPrimary, surface)
-            val secondaryRatio = NowPlayingColorMath.contrastRatio(DarkPulseTokens.textSecondary, surface)
+            val primaryRatio = NowPlayingColorMath.contrastRatio(DarkEncordeTokens.textPrimary, surface)
+            val secondaryRatio = NowPlayingColorMath.contrastRatio(DarkEncordeTokens.textSecondary, surface)
             assertTrue("Dark textPrimary contrast=$primaryRatio on $surface", primaryRatio >= 4.5f)
             assertTrue("Dark textSecondary contrast=$secondaryRatio on $surface", secondaryRatio >= 4.5f)
         }
@@ -65,9 +65,9 @@ class ColorTokensTest {
         assertTrue("Dark onAccent contrast=$darkOnAccent", darkOnAccent >= 4.5f)
 
         val lightSurfaces = listOf(
-            LightPulseTokens.canvas,
-            LightPulseTokens.surface,
-            LightPulseTokens.surfaceRaised
+            LightEncordeTokens.canvas,
+            LightEncordeTokens.surface,
+            LightEncordeTokens.surfaceRaised
         )
         lightSurfaces.forEach { surface ->
             val primaryRatio = NowPlayingColorMath.contrastRatio(LightTokens.ink, surface)
@@ -76,8 +76,8 @@ class ColorTokensTest {
             assertTrue("Light inkSecondary contrast=$secondaryRatio on $surface", secondaryRatio >= 4.0f)
         }
         assertTrue(NowPlayingColorMath.contrastRatio(LightTokens.inkSecondary, LightTokens.surfaceRaised) >= 4.5f)
-        assertTrue(NowPlayingColorMath.contrastRatio(LightPulseTokens.playButtonIcon, LightPulseTokens.playButtonBg) >= 4.5f)
-        assertTrue(NowPlayingColorMath.contrastRatio(DarkPulseTokens.playButtonIcon, DarkPulseTokens.playButtonBg) >= 4.5f)
+        assertTrue(NowPlayingColorMath.contrastRatio(LightEncordeTokens.playButtonIcon, LightEncordeTokens.playButtonBg) >= 4.5f)
+        assertTrue(NowPlayingColorMath.contrastRatio(DarkEncordeTokens.playButtonIcon, DarkEncordeTokens.playButtonBg) >= 4.5f)
     }
 
     @Test

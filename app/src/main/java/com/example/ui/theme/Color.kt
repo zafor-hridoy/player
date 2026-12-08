@@ -6,10 +6,10 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 
-// Token aliases sourced directly from PulseTokens.kt so ui/theme remains single-source-of-truth.
+// Token aliases sourced directly from EncordeTokens.kt so ui/theme remains single-source-of-truth.
 val DarkBg: Color get() = DarkTokens.canvas
-val DarkSurface: Color get() = DarkPulseTokens.compositeOverCanvas(DarkTokens.glass)
-val DarkSurfaceRaised: Color get() = DarkPulseTokens.compositeOverCanvas(DarkTokens.glassStrong)
+val DarkSurface: Color get() = DarkEncordeTokens.compositeOverCanvas(DarkTokens.glass)
+val DarkSurfaceRaised: Color get() = DarkEncordeTokens.compositeOverCanvas(DarkTokens.glassStrong)
 val DarkOutline: Color get() = DarkTokens.glassBorder
 val DarkTextPrimary: Color get() = DarkTokens.textPrimary
 val DarkTextSecondary: Color get() = DarkTokens.textSecondary

@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "PulseWave"
+rootProject.name = "Encorde"
 
 include(":app")

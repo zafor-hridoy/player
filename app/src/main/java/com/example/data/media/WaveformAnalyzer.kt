@@ -73,6 +73,24 @@ object WaveformAnalyzer {
     fun getCachedEnvelope(trackUri: String): LoudnessEnvelope? =
         envelopeMemoryCache[normalizeKey(trackUri)]
 
+    fun deleteForTrack(context: Context, trackUri: String) {
+        if (trackUri.isBlank()) return
+        val norm = normalizeKey(trackUri)
+        memoryCache.remove(norm)
+        envelopeMemoryCache.remove(norm)
+        inFlight.remove(norm)?.cancel()
+        envelopeInFlight.remove(norm)?.cancel()
+        runCatching {
+            val wf = cacheFile(context, "waveforms", norm, ".bin")
+            if (wf.exists()) wf.delete()
+        }
+        runCatching {
+            val env = cacheFile(context, "envelopes", norm, "_20hz.bin")
+            if (env.exists()) env.delete()
+        }
+        AudioFftSpectrumBeatAnalyzer.deleteForTrack(context, trackUri)
+    }
+
     suspend fun getOrAnalyze(context: Context, trackUri: String): FloatArray {
         val normKey = normalizeKey(trackUri)
         memoryCache[normKey]?.let { return it }

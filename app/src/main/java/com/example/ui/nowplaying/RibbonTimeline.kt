@@ -77,7 +77,7 @@ import com.example.ui.components.formatRemainingDuration
 import com.example.ui.components.rememberIsAppForeground
 import com.example.ui.theme.LocalReducedMotion
 import com.example.ui.theme.MotionTokens
-import com.example.ui.theme.PulseThemeTokens
+import com.example.ui.theme.EncordeThemeTokens
 import com.example.ui.theme.PulseType
 import com.example.ui.theme.ribbonBrush
 import kotlinx.coroutines.flow.StateFlow
@@ -297,10 +297,12 @@ fun RibbonTimeline(
     onScrubStateChanged: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
     framePositionState: State<Long>? = null,
-    reactiveEnergyProvider: () -> Float = { 0f }
+    reactiveEnergyProvider: () -> Float = { 0f },
+    onScrubProgressChanged: (Float) -> Unit = {},
+    onScrubReleased: (Float) -> Unit = {}
 ) {
     val context = LocalContext.current
-    val tokens = PulseThemeTokens
+    val tokens = EncordeThemeTokens
     val reducedMotion = LocalReducedMotion.current
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
@@ -310,6 +312,8 @@ fun RibbonTimeline(
     val latestDuration by rememberUpdatedState(safeDuration)
     val latestOnSeekTo by rememberUpdatedState(onSeekTo)
     val latestOnScrubChanged by rememberUpdatedState(onScrubStateChanged)
+    val latestOnScrubProgressChanged by rememberUpdatedState(onScrubProgressChanged)
+    val latestOnScrubReleased by rememberUpdatedState(onScrubReleased)
     val latestEnergyProvider by rememberUpdatedState(reactiveEnergyProvider)
     val latestIsPlaying by rememberUpdatedState(isPlaying)
     val latestAccentState = rememberUpdatedState(songAccent)
@@ -381,7 +385,8 @@ fun RibbonTimeline(
                 motionState.value = next
             }
             val cur = motionState.value
-            if (!isForeground || (!latestIsPlaying && !isScrubbing && cur.activeGate <= 0f && cur.amplitudeDp <= 0f)) {
+            val settledFlat = (!latestIsPlaying || isScrubbing) && cur.activeGate <= 0f && cur.amplitudeDp <= 0f
+            if (!isForeground || settledFlat) {
                 break
             }
         }
@@ -502,7 +507,9 @@ fun RibbonTimeline(
                                     val targetMs = (finalProg * latestDuration).toLong().coerceIn(0L, latestDuration)
                                     holdSeekProgress = finalProg
                                     isScrubbing = false
+                                    latestOnScrubProgressChanged(finalProg)
                                     latestOnScrubChanged(false)
+                                    latestOnScrubReleased(finalProg)
                                     latestOnSeekTo(targetMs)
                                 } else {
                                     // Tap without dragging: glide playhead smoothly (200ms) and seek once
@@ -510,6 +517,8 @@ fun RibbonTimeline(
                                     val targetMs = (tapProg * latestDuration).toLong().coerceIn(0L, latestDuration)
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     holdSeekProgress = tapProg
+                                    latestOnScrubProgressChanged(tapProg)
+                                    latestOnScrubReleased(tapProg)
                                     latestOnSeekTo(targetMs)
                                     scope.launch {
                                         isTapAnimating = true
@@ -528,9 +537,10 @@ fun RibbonTimeline(
                             if (!dragged && moveDist > slop) {
                                 dragged = true
                                 isScrubbing = true
-                                latestOnScrubChanged(true)
                                 val initProg = computeScrubProgress(change.position.x, trackInsetPx, usableW)
                                 scrubProgress = initProg
+                                latestOnScrubChanged(true)
+                                latestOnScrubProgressChanged(initProg)
                                 lastHapticBucket = (initProg * latestDuration).toLong() / 10_000L
                             }
 
@@ -539,6 +549,7 @@ fun RibbonTimeline(
                                 latestX = change.position.x
                                 val nextProg = computeScrubProgress(latestX, trackInsetPx, usableW)
                                 scrubProgress = nextProg
+                                latestOnScrubProgressChanged(nextProg)
                                 val bucket = (nextProg * latestDuration).toLong() / 10_000L
                                 if (bucket != lastHapticBucket) {
                                     lastHapticBucket = bucket
@@ -783,7 +794,7 @@ fun MiniRibbonIndicator(
     isPlaying: Boolean,
     modifier: Modifier = Modifier
 ) {
-    val tokens = PulseThemeTokens
+    val tokens = EncordeThemeTokens
     val reducedMotion = LocalReducedMotion.current
     val isForeground = rememberIsAppForeground()
     val active = isPlaying && isForeground && !reducedMotion

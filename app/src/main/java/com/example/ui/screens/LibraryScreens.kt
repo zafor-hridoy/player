@@ -31,10 +31,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -71,6 +75,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -110,9 +115,19 @@ import com.example.ui.LibraryUiState
 import com.example.ui.components.AlbumArtThumb
 import com.example.ui.components.CreatePlaylistDialog
 import com.example.ui.components.GeneratedTitleCover
+import com.example.ui.components.LazyGridFastScrollerOverlay
+import com.example.ui.components.LazyListFastScrollerOverlay
 import com.example.ui.components.PulseBadgeChip
 import com.example.ui.components.SkeletonTrackRow
+import com.example.ui.components.TopBarScrollBorder
 import com.example.ui.components.TrackListItem
+import com.example.ui.components.encordeAnimateItem
+import com.example.ui.components.encordeGridAnimateItem
+import com.example.ui.components.fastScrollAlbumKey
+import com.example.ui.components.fastScrollFolderKey
+import com.example.ui.components.fastScrollInitial
+import com.example.ui.components.fastScrollPlaylistKey
+import com.example.ui.components.fastScrollTrackKey
 import com.example.ui.components.formatDuration
 import com.example.ui.components.rememberIsAppForeground
 import com.example.ui.nowplaying.MiniRibbonIndicator
@@ -121,7 +136,7 @@ import com.example.ui.theme.LocalReducedMotion
 import com.example.ui.theme.MotionTokens
 import com.example.ui.theme.PulseRadius
 import com.example.ui.theme.PulseSpace
-import com.example.ui.theme.PulseThemeTokens
+import com.example.ui.theme.EncordeThemeTokens
 import com.example.ui.theme.PulseType
 import com.example.ui.theme.TabularTimeStyle
 import com.example.ui.theme.pressScale
@@ -129,78 +144,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.sin
-
-@Composable
-fun PermissionPromptCard(
-    onGrantPermission: () -> Unit,
-    onOpenSettings: () -> Unit,
-    onImportFiles: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val tokens = PulseThemeTokens
-    val haptic = LocalHapticFeedback.current
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(PulseSpace.Screen)
-            .clip(RoundedCornerShape(PulseRadius.Card))
-            .background(tokens.surface)
-            .border(1.dp, tokens.outline, RoundedCornerShape(PulseRadius.Card))
-            .padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        CalmVinylDiscArtwork(size = 84.dp)
-        Spacer(modifier = Modifier.height(16.dp))
-        Text(
-            text = "Allow audio access",
-            style = PulseType.title,
-            color = tokens.textPrimary,
-            textAlign = TextAlign.Center
-        )
-        Spacer(modifier = Modifier.height(8.dp))
-        Text(
-            text = "Scan MP3 and audio files on your device for offline playback.",
-            style = PulseType.body,
-            color = tokens.textSecondary,
-            textAlign = TextAlign.Center
-        )
-        Spacer(modifier = Modifier.height(24.dp))
-        Button(
-            onClick = {
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                onGrantPermission()
-            },
-            colors = ButtonDefaults.buttonColors(
-                containerColor = tokens.accent,
-                contentColor = tokens.onAccent
-            ),
-            shape = RoundedCornerShape(PulseRadius.Button),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(52.dp)
-                .pressScale()
-                .testTag("grant_audio_permission_button")
-        ) {
-            Text("Allow audio access", style = PulseType.bodyStrong)
-        }
-        Spacer(modifier = Modifier.height(8.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            SecondaryPulseButton(
-                label = "Settings",
-                onClick = onOpenSettings,
-                modifier = Modifier.weight(1f)
-            )
-            SecondaryPulseButton(
-                label = "Import MP3s",
-                onClick = onImportFiles,
-                modifier = Modifier.weight(1f)
-            )
-        }
-    }
-}
 
 @Composable
 fun SongsTabContent(
@@ -211,6 +154,10 @@ fun SongsTabContent(
     isPlaying: Boolean,
     hasMiniPlayer: Boolean,
     isSearchActive: Boolean,
+    selectionMode: Boolean = false,
+    selectedTrackUris: Set<String> = emptySet(),
+    onLongPressTrack: (AudioTrack) -> Unit = {},
+    onToggleSelectTrack: (AudioTrack) -> Unit = {},
     onPlayTrack: (AudioTrack, List<AudioTrack>, String) -> Unit,
     onPlayAll: (List<AudioTrack>) -> Unit,
     onShuffleAll: (List<AudioTrack>) -> Unit,
@@ -219,30 +166,46 @@ fun SongsTabContent(
     onGrantPermission: () -> Unit,
     onOpenSettings: () -> Unit,
     onImportFiles: () -> Unit,
-    onOpenDownloader: () -> Unit
+    onOpenDownloader: () -> Unit,
+    listState: LazyListState = rememberLazyListState()
 ) {
-    val tokens = PulseThemeTokens
+    val tokens = EncordeThemeTokens
     val haptic = LocalHapticFeedback.current
     val bottomPad = if (hasMiniPlayer) 88.dp else 16.dp
 
-    if (!libraryState.hasAudioPermission && libraryState.allTracks.isEmpty() && libraryState.hasLoadedOnce) {
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            PermissionPromptCard(
-                onGrantPermission = onGrantPermission,
-                onOpenSettings = onOpenSettings,
-                onImportFiles = onImportFiles
-            )
+    // Section 12: Skeleton rows shown for max 300ms
+    var showSkeletonWindow by remember { mutableStateOf(true) }
+    LaunchedEffect(libraryState.isScanning) {
+        if (libraryState.isScanning && libraryState.allTracks.isEmpty()) {
+            showSkeletonWindow = true
+            delay(300L)
+            showSkeletonWindow = false
+        } else {
+            showSkeletonWindow = false
         }
+    }
+
+    if (!libraryState.hasAudioPermission) {
+        PermissionScreen(
+            phase = PermissionScreenPhase.PROMPT,
+            discoveredSongCount = libraryState.scanProgressCount,
+            onAllowOrRetryClick = onGrantPermission,
+            onOpenSettingsClick = onOpenSettings
+        )
         return
     }
 
-    // Skeleton loading state (Section 7: skeleton rows in surfaceRaised with 1.2s shimmer, no spinner)
-    if (libraryState.isScanning && libraryState.allTracks.isEmpty()) {
+    // Skeleton loading state (max 300ms per Section 12)
+    if (libraryState.isScanning && libraryState.allTracks.isEmpty() && showSkeletonWindow) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(top = 12.dp, bottom = bottomPad)
         ) {
-            items(8) {
+            items(
+                count = 8,
+                key = { idx -> "skeleton_$idx" },
+                contentType = { "skeleton_row" }
+            ) {
                 SkeletonTrackRow()
             }
         }
@@ -263,106 +226,128 @@ fun SongsTabContent(
         return
     }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(top = 12.dp, bottom = bottomPad)
-    ) {
-        if (!isSearchActive) {
-            item(key = "songs_header_actions") {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = PulseSpace.Screen, vertical = 4.dp)
-                        .clip(RoundedCornerShape(PulseRadius.Card))
-                        .background(tokens.surface)
-                        .border(1.dp, tokens.outline, RoundedCornerShape(PulseRadius.Card))
-                        .padding(16.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+    val hasHeaderActionCard = !isSearchActive && !selectionMode
+    val headerOffset = if (hasHeaderActionCard) 1 else 0
+    Box(modifier = Modifier.fillMaxSize()) {
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(top = 12.dp, bottom = bottomPad)
+        ) {
+            if (hasHeaderActionCard) {
+                item(key = "songs_header_actions", contentType = "songs_header_card") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = PulseSpace.Screen, vertical = 4.dp)
+                            .clip(RoundedCornerShape(PulseRadius.Card))
+                            .background(tokens.surface)
+                            .border(1.dp, tokens.outline, RoundedCornerShape(PulseRadius.Card))
+                            .padding(16.dp)
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "${libraryState.filteredTracks.size} offline songs",
-                                style = PulseType.heading,
-                                color = tokens.textPrimary
-                            )
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(
-                                text = "${libraryState.albums.size} albums  •  ${libraryState.folders.size} folders",
-                                style = PulseType.caption,
-                                color = tokens.textSecondary
-                            )
-                        }
-                        SortMenuButton(
-                            currentSort = sortOrder,
-                            onSelectSort = onChangeSort,
-                            testTag = "songs_sort_button"
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        IconButton(
-                            onClick = onOpenDownloader,
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .pressScale()
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(40.dp)
-                                    .clip(CircleShape)
-                                    .background(if (tokens.isDark) tokens.glass else tokens.surfaceRaised)
-                                    .border(1.dp, if (tokens.isDark) tokens.glassBorder else tokens.outline, CircleShape),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.CloudDownload,
-                                    contentDescription = "Download songs",
-                                    tint = tokens.accent,
-                                    modifier = Modifier.size(19.dp)
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "${libraryState.filteredTracks.size} offline songs",
+                                    style = PulseType.heading,
+                                    color = tokens.textPrimary
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = "${libraryState.albums.size} albums  •  ${libraryState.folders.size} folders",
+                                    style = PulseType.caption,
+                                    color = tokens.textSecondary
                                 )
                             }
+                            SortMenuButton(
+                                currentSort = sortOrder,
+                                onSelectSort = onChangeSort,
+                                testTag = "songs_sort_button"
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            IconButton(
+                                onClick = onOpenDownloader,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .pressScale()
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .clip(CircleShape)
+                                        .background(if (tokens.isDark) tokens.glass else tokens.surfaceRaised)
+                                        .border(1.dp, if (tokens.isDark) tokens.glassBorder else tokens.outline, CircleShape),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.CloudDownload,
+                                        contentDescription = "Download songs",
+                                        tint = tokens.accent,
+                                        modifier = Modifier.size(19.dp)
+                                    )
+                                }
+                            }
                         }
+
+                        Spacer(modifier = Modifier.height(12.dp))
+
+                        PlayAndShuffleRow(
+                            onPlayAll = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onPlayAll(libraryState.filteredTracks)
+                            },
+                            onShuffle = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onShuffleAll(libraryState.filteredTracks)
+                            },
+                            playTestTag = "play_all_button",
+                            shuffleTestTag = "shuffle_all_button"
+                        )
                     }
-
-                    Spacer(modifier = Modifier.height(12.dp))
-
-                    PlayAndShuffleRow(
-                        onPlayAll = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onPlayAll(libraryState.filteredTracks)
-                        },
-                        onShuffle = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onShuffleAll(libraryState.filteredTracks)
-                        },
-                        playTestTag = "play_all_button",
-                        shuffleTestTag = "shuffle_all_button"
-                    )
+                    Spacer(modifier = Modifier.height(8.dp))
                 }
-                Spacer(modifier = Modifier.height(8.dp))
+            }
+
+            itemsIndexed(
+                items = libraryState.filteredTracks,
+                key = { _, track -> track.contentUri },
+                contentType = { _, _ -> "track_row" }
+            ) { idx, track ->
+                val isSelected = track.contentUri in selectedTrackUris
+                TrackListItem(
+                    track = track,
+                    trackNumber = idx + 1,
+                    isCurrentTrack = track.contentUri == currentTrackUri,
+                    isPlaying = isPlaying,
+                    selectionMode = selectionMode,
+                    isSelected = isSelected,
+                    onClick = {
+                        if (selectionMode) {
+                            onToggleSelectTrack(track)
+                        } else {
+                            onPlayTrack(track, libraryState.filteredTracks, "Songs")
+                        }
+                    },
+                    onToggleFavorite = { onToggleFavorite(track) },
+                    onOpenMenu = { onOpenTrackMenu(track) },
+                    onLongClick = { onLongPressTrack(track) },
+                    modifier = Modifier.then(encordeAnimateItem())
+                )
             }
         }
 
-        itemsIndexed(
-            items = libraryState.filteredTracks,
-            key = { _, track -> track.contentUri }
-        ) { idx, track ->
-            TrackListItem(
-                track = track,
-                trackNumber = idx + 1,
-                staggerIndex = idx,
-                staggerStepMs = if (isSearchActive) 20 else 25,
-                maxStaggerItems = 8,
-                isCurrentTrack = track.contentUri == currentTrackUri,
-                isPlaying = isPlaying,
-                onClick = { onPlayTrack(track, libraryState.filteredTracks, "Songs") },
-                onToggleFavorite = { onToggleFavorite(track) },
-                onOpenMenu = { onOpenTrackMenu(track) },
-                modifier = Modifier.animateItem(
-                    placementSpec = MotionTokens.standardTween(MotionTokens.Base)
-                )
+        if (libraryState.filteredTracks.size > 50) {
+            LazyListFastScrollerOverlay(
+                listState = listState,
+                itemCount = libraryState.filteredTracks.size + headerOffset,
+                labelForIndex = { rawIdx ->
+                    val trackIdx = (rawIdx - headerOffset).coerceIn(0, (libraryState.filteredTracks.size - 1).coerceAtLeast(0))
+                    libraryState.filteredTracks.getOrNull(trackIdx)?.let { fastScrollTrackKey(it, sortOrder) } ?: "#"
+                }
             )
         }
     }
@@ -372,8 +357,13 @@ fun SongsTabContent(
 fun PlaylistsTabContent(
     playlists: List<PlaylistWithTracks>,
     autoPlaylists: List<AutoPlaylist>,
+    playCountByUri: Map<String, Int> = emptyMap(),
     sortOrder: TabSortOrder,
     onChangeSort: (SortField, SortDirection) -> Unit,
+    requestedPlaylistId: Long? = null,
+    onClearRequestedPlaylist: () -> Unit = {},
+    requestedAutoPlaylistKind: AutoPlaylistKind? = null,
+    onClearRequestedAutoPlaylist: () -> Unit = {},
     currentTrackUri: String?,
     isPlaying: Boolean,
     hasMiniPlayer: Boolean,
@@ -386,15 +376,33 @@ fun PlaylistsTabContent(
     onPlayAllTracks: (List<AudioTrack>, String) -> Unit,
     onShuffleTracks: (List<AudioTrack>, String) -> Unit,
     onToggleFavorite: (AudioTrack) -> Unit,
-    onOpenTrackMenu: (AudioTrack, String?, (() -> Unit)?) -> Unit
+    onOpenTrackMenu: (AudioTrack, String?, (() -> Unit)?) -> Unit,
+    listState: LazyListState = rememberLazyListState(),
+    scrollToTopTrigger: Int = 0
 ) {
-    val tokens = PulseThemeTokens
+    val tokens = EncordeThemeTokens
     val haptic = LocalHapticFeedback.current
-    var selectedPlaylistId by remember { mutableStateOf<Long?>(null) }
-    var selectedAutoKind by remember { mutableStateOf<AutoPlaylistKind?>(null) }
+    var selectedPlaylistId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var selectedAutoKind by rememberSaveable { mutableStateOf<AutoPlaylistKind?>(null) }
     var showCreateDialog by remember { mutableStateOf(false) }
     var renamingPlaylist by remember { mutableStateOf<PlaylistWithTracks?>(null) }
     val bottomPad = if (hasMiniPlayer) 88.dp else 16.dp
+
+    LaunchedEffect(requestedPlaylistId) {
+        if (requestedPlaylistId != null) {
+            selectedAutoKind = null
+            selectedPlaylistId = requestedPlaylistId
+            onClearRequestedPlaylist()
+        }
+    }
+
+    LaunchedEffect(requestedAutoPlaylistKind) {
+        if (requestedAutoPlaylistKind != null) {
+            selectedPlaylistId = null
+            selectedAutoKind = requestedAutoPlaylistKind
+            onClearRequestedAutoPlaylist()
+        }
+    }
 
     val activePlaylist = playlists.firstOrNull { it.id == selectedPlaylistId }
     if (activePlaylist != null) {
@@ -408,6 +416,7 @@ fun PlaylistsTabContent(
             currentTrackUri = currentTrackUri,
             isPlaying = isPlaying,
             bottomPad = bottomPad,
+            scrollToTopTrigger = scrollToTopTrigger,
             onBack = { selectedPlaylistId = null },
             onPlayTrack = onPlayTrack,
             onPlayAllTracks = onPlayAllTracks,
@@ -431,6 +440,8 @@ fun PlaylistsTabContent(
     if (activeAuto != null) {
         BackHandler { selectedAutoKind = null }
         val totalMs = remember(activeAuto.tracks) { activeAuto.tracks.sumOf { it.durationMs } }
+        val showCounts = activeAuto.kind == AutoPlaylistKind.RECENTLY_PLAYED ||
+            activeAuto.kind == AutoPlaylistKind.MOST_PLAYED
         DetailTrackListView(
             title = activeAuto.kind.title,
             subtitle = "${activeAuto.tracks.size} ${if (activeAuto.tracks.size == 1) "song" else "songs"}  •  ${formatDuration(totalMs)}",
@@ -441,6 +452,8 @@ fun PlaylistsTabContent(
             currentTrackUri = currentTrackUri,
             isPlaying = isPlaying,
             bottomPad = bottomPad,
+            scrollToTopTrigger = scrollToTopTrigger,
+            playCountByUri = if (showCounts) playCountByUri else emptyMap(),
             onBack = { selectedAutoKind = null },
             onPlayTrack = onPlayTrack,
             onPlayAllTracks = onPlayAllTracks,
@@ -451,12 +464,20 @@ fun PlaylistsTabContent(
         return
     }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = PulseSpace.Screen, end = PulseSpace.Screen, top = 12.dp, bottom = bottomPad),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        item(key = "playlists_header") {
+    LaunchedEffect(scrollToTopTrigger) {
+        if (scrollToTopTrigger > 0) {
+            listState.animateScrollToItem(0)
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = PulseSpace.Screen, end = PulseSpace.Screen, top = 12.dp, bottom = bottomPad),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+        item(key = "playlists_header", contentType = "playlists_header") {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -482,7 +503,7 @@ fun PlaylistsTabContent(
             }
         }
 
-        item(key = "create_playlist_cta") {
+        item(key = "create_playlist_cta", contentType = "playlists_cta") {
             Button(
                 onClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -506,7 +527,7 @@ fun PlaylistsTabContent(
         }
 
         // Built-in local read-only auto-playlists
-        item(key = "auto_playlists_heading") {
+        item(key = "auto_playlists_heading", contentType = "section_heading") {
             Text(
                 text = "Auto-playlists",
                 style = MaterialTheme.typography.labelLarge,
@@ -515,7 +536,11 @@ fun PlaylistsTabContent(
             )
         }
 
-        itemsIndexed(autoPlaylists, key = { _, ap -> "auto_${ap.kind.name}" }) { _, autoPl ->
+        itemsIndexed(
+            items = autoPlaylists,
+            key = { _, ap -> "auto_${ap.kind.name}" },
+            contentType = { _, _ -> "auto_playlist_card" }
+        ) { _, autoPl ->
             val totalMs = remember(autoPl.tracks) { autoPl.tracks.sumOf { it.durationMs } }
             val kindIcon = when (autoPl.kind) {
                 AutoPlaylistKind.FAVORITES -> Icons.Rounded.Favorite
@@ -576,7 +601,7 @@ fun PlaylistsTabContent(
             }
         }
 
-        item(key = "your_playlists_heading") {
+        item(key = "your_playlists_heading", contentType = "section_heading") {
             Text(
                 text = "Your playlists",
                 style = MaterialTheme.typography.labelLarge,
@@ -586,7 +611,7 @@ fun PlaylistsTabContent(
         }
 
         if (playlists.isEmpty()) {
-            item(key = "empty_playlists") {
+            item(key = "empty_playlists", contentType = "empty_playlists") {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -613,12 +638,16 @@ fun PlaylistsTabContent(
                 }
             }
         } else {
-            itemsIndexed(playlists, key = { _, pl -> pl.id }) { _, playlist ->
+            itemsIndexed(
+                items = playlists,
+                key = { _, pl -> pl.id },
+                contentType = { _, _ -> "user_playlist_card" }
+            ) { _, playlist ->
                 val totalMs = remember(playlist.tracks) { playlist.tracks.sumOf { it.durationMs } }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .animateItem(placementSpec = MotionTokens.standardTween(MotionTokens.Base))
+                        .then(encordeAnimateItem())
                         .pressScale()
                         .clip(RoundedCornerShape(PulseRadius.Card))
                         .background(tokens.surface)
@@ -666,6 +695,19 @@ fun PlaylistsTabContent(
         }
     }
 
+        if (playlists.size > 50) {
+            val prefixItems = 3 + autoPlaylists.size + 1
+            LazyListFastScrollerOverlay(
+                listState = listState,
+                itemCount = playlists.size + prefixItems,
+                labelForIndex = { rawIdx ->
+                    val plIdx = (rawIdx - prefixItems).coerceIn(0, (playlists.size - 1).coerceAtLeast(0))
+                    playlists.getOrNull(plIdx)?.let { fastScrollPlaylistKey(it, sortOrder) } ?: "#"
+                }
+            )
+        }
+    }
+
     if (showCreateDialog) {
         CreatePlaylistDialog(
             onDismiss = { showCreateDialog = false },
@@ -697,6 +739,7 @@ private fun UserPlaylistDetailView(
     currentTrackUri: String?,
     isPlaying: Boolean,
     bottomPad: Dp,
+    scrollToTopTrigger: Int = 0,
     onBack: () -> Unit,
     onPlayTrack: (AudioTrack, List<AudioTrack>, String) -> Unit,
     onPlayAllTracks: (List<AudioTrack>, String) -> Unit,
@@ -705,10 +748,22 @@ private fun UserPlaylistDetailView(
     onToggleFavorite: (AudioTrack) -> Unit,
     onOpenTrackMenu: (AudioTrack) -> Unit
 ) {
-    val tokens = PulseThemeTokens
+    val tokens = EncordeThemeTokens
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
     val rowHeightPx = remember(density) { with(density) { 68.dp.toPx() } }
+    val detailListState = rememberLazyListState()
+    val detailScrolled by remember(detailListState) {
+        derivedStateOf {
+            detailListState.firstVisibleItemIndex > 0 || detailListState.firstVisibleItemScrollOffset > 0
+        }
+    }
+
+    LaunchedEffect(scrollToTopTrigger) {
+        if (scrollToTopTrigger > 0) {
+            detailListState.animateScrollToItem(0)
+        }
+    }
 
     val workingTracks = remember { mutableStateListOf<AudioTrack>() }
     var draggingIndex by remember { mutableIntStateOf(-1) }
@@ -725,7 +780,8 @@ private fun UserPlaylistDetailView(
         DetailHeader(
             title = playlist.name,
             subtitle = "${workingTracks.size} ${if (workingTracks.size == 1) "song" else "songs"}  •  ${formatDuration(totalDurationMs)}",
-            onBack = onBack
+            onBack = onBack,
+            isScrolled = detailScrolled
         )
 
         if (workingTracks.isEmpty()) {
@@ -751,37 +807,43 @@ private fun UserPlaylistDetailView(
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
             )
 
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(top = 4.dp, bottom = bottomPad)
-            ) {
-                itemsIndexed(workingTracks, key = { _, track -> track.contentUri }) { idx, track ->
-                    val isLifted = draggingIndex == idx
-                    val liftedScale by animateFloatAsState(
-                        targetValue = if (isLifted) 1.02f else 1f,
-                        animationSpec = MotionTokens.springSpec(),
-                        label = "pl_reorder_scale"
-                    )
-                    val rowBg by animateColorAsState(
-                        targetValue = when {
-                            isLifted -> tokens.surfaceRaised
-                            track.contentUri == currentTrackUri -> tokens.surface
-                            else -> tokens.transparent
-                        },
-                        animationSpec = MotionTokens.standardTween(MotionTokens.Fast),
-                        label = "pl_reorder_bg"
-                    )
-                    val titleColor by animateColorAsState(
-                        targetValue = if (track.contentUri == currentTrackUri) tokens.textPrimary else tokens.textPrimary,
-                        animationSpec = MotionTokens.standardTween(MotionTokens.Fast),
-                        label = "pl_title_color"
-                    )
+            Box(modifier = Modifier.fillMaxSize()) {
+                LazyColumn(
+                    state = detailListState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(top = 4.dp, bottom = bottomPad)
+                ) {
+                    itemsIndexed(
+                        items = workingTracks,
+                        key = { _, track -> track.contentUri },
+                        contentType = { _, _ -> "playlist_reorder_row" }
+                    ) { idx, track ->
+                        val isLifted = draggingIndex == idx
+                        val liftedScale by animateFloatAsState(
+                            targetValue = if (isLifted) 1.02f else 1f,
+                            animationSpec = MotionTokens.springSpec(),
+                            label = "pl_reorder_scale"
+                        )
+                        val rowBg by animateColorAsState(
+                            targetValue = when {
+                                isLifted -> tokens.surfaceRaised
+                                track.contentUri == currentTrackUri -> tokens.surface
+                                else -> tokens.transparent
+                            },
+                            animationSpec = MotionTokens.standardTween(MotionTokens.Fast),
+                            label = "pl_reorder_bg"
+                        )
+                        val titleColor by animateColorAsState(
+                            targetValue = if (track.contentUri == currentTrackUri) tokens.textPrimary else tokens.textPrimary,
+                            animationSpec = MotionTokens.standardTween(MotionTokens.Fast),
+                            label = "pl_title_color"
+                        )
 
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .animateItem(placementSpec = MotionTokens.springSpec())
-                            .zIndex(if (isLifted) 2f else 0f)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .then(encordeAnimateItem())
+                                .zIndex(if (isLifted) 2f else 0f)
                             .graphicsLayer {
                                 scaleX = liftedScale
                                 scaleY = liftedScale
@@ -923,6 +985,16 @@ private fun UserPlaylistDetailView(
                         }
                     }
                 }
+                }
+                if (workingTracks.size > 50) {
+                    LazyListFastScrollerOverlay(
+                        listState = detailListState,
+                        itemCount = workingTracks.size,
+                        labelForIndex = { idx ->
+                            workingTracks.getOrNull(idx)?.let { fastScrollInitial(it.title) } ?: "#"
+                        }
+                    )
+                }
             }
         }
     }
@@ -942,10 +1014,12 @@ fun AlbumsTabContent(
     onPlayAllTracks: (List<AudioTrack>, String) -> Unit,
     onShuffleTracks: (List<AudioTrack>, String) -> Unit,
     onToggleFavorite: (AudioTrack) -> Unit,
-    onOpenTrackMenu: (AudioTrack) -> Unit
+    onOpenTrackMenu: (AudioTrack) -> Unit,
+    gridState: LazyGridState = rememberLazyGridState(),
+    scrollToTopTrigger: Int = 0
 ) {
-    val tokens = PulseThemeTokens
-    var selectedAlbumName by remember { mutableStateOf<String?>(null) }
+    val tokens = EncordeThemeTokens
+    var selectedAlbumName by rememberSaveable { mutableStateOf<String?>(null) }
     val bottomPad = if (hasMiniPlayer) 88.dp else 16.dp
 
     LaunchedEffect(requestedAlbumName) {
@@ -971,6 +1045,7 @@ fun AlbumsTabContent(
             currentTrackUri = currentTrackUri,
             isPlaying = isPlaying,
             bottomPad = bottomPad,
+            scrollToTopTrigger = scrollToTopTrigger,
             onBack = { selectedAlbumName = null },
             onPlayTrack = onPlayTrack,
             onPlayAllTracks = onPlayAllTracks,
@@ -979,6 +1054,12 @@ fun AlbumsTabContent(
             onOpenTrackMenu = onOpenTrackMenu
         )
         return
+    }
+
+    LaunchedEffect(scrollToTopTrigger) {
+        if (scrollToTopTrigger > 0) {
+            gridState.animateScrollToItem(0)
+        }
     }
 
     if (albums.isEmpty()) {
@@ -1012,51 +1093,68 @@ fun AlbumsTabContent(
             )
         }
 
-        LazyVerticalGrid(
-            columns = GridCells.Adaptive(minSize = 156.dp),
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = PulseSpace.Screen, end = PulseSpace.Screen, top = 4.dp, bottom = bottomPad),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            items(albums, key = { it.name }) { album ->
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .animateItem(placementSpec = MotionTokens.standardTween(MotionTokens.Base))
-                        .pressScale()
-                        .clip(RoundedCornerShape(PulseRadius.Card))
-                        .background(tokens.surface)
-                        .border(1.dp, tokens.outline, RoundedCornerShape(PulseRadius.Card))
-                        .clickable { selectedAlbumName = album.name }
-                        .padding(12.dp)
-                ) {
-                    AlbumArtThumb(
-                        albumArtUri = album.albumArtUri,
-                        size = 140.dp,
-                        cornerRadius = PulseRadius.ListRow,
-                        trackUri = album.tracks.firstOrNull()?.contentUri,
-                        title = album.name,
-                        fillContainer = true,
+        Box(modifier = Modifier.fillMaxSize()) {
+            LazyVerticalGrid(
+                state = gridState,
+                columns = GridCells.Adaptive(minSize = 156.dp),
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = PulseSpace.Screen, end = PulseSpace.Screen, top = 4.dp, bottom = bottomPad),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                items(
+                    items = albums,
+                    key = { it.name },
+                    contentType = { "album_grid_card" }
+                ) { album ->
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .aspectRatio(1f)
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = album.name,
-                        style = MaterialTheme.typography.titleSmall,
-                        color = tokens.textPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = "${album.tracks.size} ${if (album.tracks.size == 1) "song" else "songs"}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = tokens.textSecondary,
-                        maxLines = 1
-                    )
+                            .then(encordeGridAnimateItem())
+                            .pressScale()
+                            .clip(RoundedCornerShape(PulseRadius.Card))
+                            .background(tokens.surface)
+                            .border(1.dp, tokens.outline, RoundedCornerShape(PulseRadius.Card))
+                            .clickable { selectedAlbumName = album.name }
+                            .padding(12.dp)
+                    ) {
+                        AlbumArtThumb(
+                            albumArtUri = album.albumArtUri,
+                            size = 140.dp,
+                            cornerRadius = PulseRadius.ListRow,
+                            trackUri = album.tracks.firstOrNull()?.contentUri,
+                            title = album.name,
+                            fillContainer = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(1f)
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = album.name,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = tokens.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "${album.tracks.size} ${if (album.tracks.size == 1) "song" else "songs"}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = tokens.textSecondary,
+                            maxLines = 1
+                        )
+                    }
                 }
+            }
+
+            if (albums.size > 50) {
+                LazyGridFastScrollerOverlay(
+                    gridState = gridState,
+                    itemCount = albums.size,
+                    labelForIndex = { idx ->
+                        albums.getOrNull(idx)?.let { fastScrollAlbumKey(it, sortOrder) } ?: "#"
+                    }
+                )
             }
         }
     }
@@ -1067,6 +1165,8 @@ fun FoldersTabContent(
     folders: List<FolderGroup>,
     sortOrder: TabSortOrder,
     onChangeSort: (SortField, SortDirection) -> Unit,
+    requestedFolderName: String? = null,
+    onClearRequestedFolder: () -> Unit = {},
     currentTrackUri: String?,
     isPlaying: Boolean,
     hasMiniPlayer: Boolean,
@@ -1074,11 +1174,20 @@ fun FoldersTabContent(
     onPlayAllTracks: (List<AudioTrack>, String) -> Unit,
     onShuffleTracks: (List<AudioTrack>, String) -> Unit,
     onToggleFavorite: (AudioTrack) -> Unit,
-    onOpenTrackMenu: (AudioTrack) -> Unit
+    onOpenTrackMenu: (AudioTrack) -> Unit,
+    listState: LazyListState = rememberLazyListState(),
+    scrollToTopTrigger: Int = 0
 ) {
-    val tokens = PulseThemeTokens
-    var selectedFolderName by remember { mutableStateOf<String?>(null) }
+    val tokens = EncordeThemeTokens
+    var selectedFolderName by rememberSaveable { mutableStateOf<String?>(null) }
     val bottomPad = if (hasMiniPlayer) 88.dp else 16.dp
+
+    LaunchedEffect(requestedFolderName) {
+        if (!requestedFolderName.isNullOrBlank()) {
+            selectedFolderName = requestedFolderName
+            onClearRequestedFolder()
+        }
+    }
 
     val activeFolder = folders.firstOrNull { it.folderName == selectedFolderName }
     if (activeFolder != null) {
@@ -1096,6 +1205,7 @@ fun FoldersTabContent(
             currentTrackUri = currentTrackUri,
             isPlaying = isPlaying,
             bottomPad = bottomPad,
+            scrollToTopTrigger = scrollToTopTrigger,
             onBack = { selectedFolderName = null },
             onPlayTrack = onPlayTrack,
             onPlayAllTracks = onPlayAllTracks,
@@ -1104,6 +1214,12 @@ fun FoldersTabContent(
             onOpenTrackMenu = onOpenTrackMenu
         )
         return
+    }
+
+    LaunchedEffect(scrollToTopTrigger) {
+        if (scrollToTopTrigger > 0) {
+            listState.animateScrollToItem(0)
+        }
     }
 
     if (folders.isEmpty()) {
@@ -1117,62 +1233,80 @@ fun FoldersTabContent(
         return
     }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = PulseSpace.Screen, end = PulseSpace.Screen, top = 8.dp, bottom = bottomPad),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        item(key = "folders_header") {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "${folders.size} ${if (folders.size == 1) "folder" else "folders"}",
-                    style = PulseType.heading,
-                    color = tokens.textPrimary
-                )
-                SortMenuButton(
-                    currentSort = sortOrder,
-                    onSelectSort = onChangeSort,
-                    testTag = "folders_sort_button"
-                )
-            }
-        }
-
-        itemsIndexed(folders, key = { _, f -> f.folderName }) { _, folder ->
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .animateItem(placementSpec = MotionTokens.standardTween(MotionTokens.Base))
-                    .pressScale()
-                    .clip(RoundedCornerShape(PulseRadius.Card))
-                    .background(tokens.surface)
-                    .border(1.dp, tokens.outline, RoundedCornerShape(PulseRadius.Card))
-                    .clickable { selectedFolderName = folder.folderName }
-                    .padding(12.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(RoundedCornerShape(PulseRadius.MiniPlayerArt))
-                        .background(tokens.accent.copy(alpha = 0.14f)),
-                    contentAlignment = Alignment.Center
+    Box(modifier = Modifier.fillMaxSize()) {
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = PulseSpace.Screen, end = PulseSpace.Screen, top = 8.dp, bottom = bottomPad),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            item(key = "folders_header", contentType = "folders_header") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(Icons.Rounded.Folder, contentDescription = null, tint = tokens.accent)
-                }
-                Spacer(modifier = Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(folder.folderName, style = MaterialTheme.typography.titleMedium, color = tokens.textPrimary)
                     Text(
-                        text = "${folder.tracks.size} ${if (folder.tracks.size == 1) "song" else "songs"}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = tokens.textSecondary
+                        text = "${folders.size} ${if (folders.size == 1) "folder" else "folders"}",
+                        style = PulseType.heading,
+                        color = tokens.textPrimary
+                    )
+                    SortMenuButton(
+                        currentSort = sortOrder,
+                        onSelectSort = onChangeSort,
+                        testTag = "folders_sort_button"
                     )
                 }
             }
+
+            itemsIndexed(
+                items = folders,
+                key = { _, f -> f.folderName },
+                contentType = { _, _ -> "folder_card" }
+            ) { _, folder ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(encordeAnimateItem())
+                        .pressScale()
+                        .clip(RoundedCornerShape(PulseRadius.Card))
+                        .background(tokens.surface)
+                        .border(1.dp, tokens.outline, RoundedCornerShape(PulseRadius.Card))
+                        .clickable { selectedFolderName = folder.folderName }
+                        .padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(PulseRadius.MiniPlayerArt))
+                            .background(tokens.accent.copy(alpha = 0.14f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Rounded.Folder, contentDescription = null, tint = tokens.accent)
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(folder.folderName, style = MaterialTheme.typography.titleMedium, color = tokens.textPrimary)
+                        Text(
+                            text = "${folder.tracks.size} ${if (folder.tracks.size == 1) "song" else "songs"}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = tokens.textSecondary
+                        )
+                    }
+                }
+            }
+        }
+
+        if (folders.size > 50) {
+            LazyListFastScrollerOverlay(
+                listState = listState,
+                itemCount = folders.size + 1,
+                labelForIndex = { rawIdx ->
+                    val folderIdx = (rawIdx - 1).coerceIn(0, (folders.size - 1).coerceAtLeast(0))
+                    folders.getOrNull(folderIdx)?.let { fastScrollFolderKey(it, sortOrder) } ?: "#"
+                }
+            )
         }
     }
 }
@@ -1190,7 +1324,7 @@ fun FavoritesScreen(
     onToggleFavorite: (AudioTrack) -> Unit,
     onOpenTrackMenu: (AudioTrack) -> Unit
 ) {
-    val tokens = PulseThemeTokens
+    val tokens = EncordeThemeTokens
     BackHandler(onBack = onBack)
     val bottomPad = if (hasMiniPlayer) 88.dp else 16.dp
 
@@ -1250,6 +1384,8 @@ private fun DetailTrackListView(
     currentTrackUri: String?,
     isPlaying: Boolean,
     bottomPad: Dp,
+    scrollToTopTrigger: Int = 0,
+    playCountByUri: Map<String, Int> = emptyMap(),
     onBack: () -> Unit,
     onPlayTrack: (AudioTrack, List<AudioTrack>, String) -> Unit,
     onPlayAllTracks: (List<AudioTrack>, String) -> Unit,
@@ -1257,13 +1393,27 @@ private fun DetailTrackListView(
     onToggleFavorite: (AudioTrack) -> Unit,
     onOpenTrackMenu: (AudioTrack) -> Unit
 ) {
-    val tokens = PulseThemeTokens
+    val tokens = EncordeThemeTokens
     val haptic = LocalHapticFeedback.current
+    val detailListState = rememberLazyListState()
+    val detailScrolled by remember(detailListState) {
+        derivedStateOf {
+            detailListState.firstVisibleItemIndex > 0 || detailListState.firstVisibleItemScrollOffset > 0
+        }
+    }
+
+    LaunchedEffect(scrollToTopTrigger) {
+        if (scrollToTopTrigger > 0) {
+            detailListState.animateScrollToItem(0)
+        }
+    }
+
     Column(modifier = Modifier.fillMaxSize()) {
         DetailHeader(
             title = title,
             subtitle = subtitle,
             onBack = onBack,
+            isScrolled = detailScrolled,
             trailingAction = if (sortOrder != null && onChangeSort != null) {
                 {
                     SortMenuButton(
@@ -1298,23 +1448,44 @@ private fun DetailTrackListView(
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
             )
 
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(top = 4.dp, bottom = bottomPad)
-            ) {
-                itemsIndexed(tracks, key = { _, track -> track.contentUri }) { idx, track ->
-                    TrackListItem(
-                        track = track,
-                        trackNumber = idx + 1,
-                        staggerIndex = idx,
-                        isCurrentTrack = track.contentUri == currentTrackUri,
-                        isPlaying = isPlaying,
-                        onClick = { onPlayTrack(track, tracks, sourceLabel) },
-                        onToggleFavorite = { onToggleFavorite(track) },
-                        onOpenMenu = { onOpenTrackMenu(track) },
-                        modifier = Modifier.animateItem(
-                            placementSpec = MotionTokens.standardTween(MotionTokens.Base)
+            Box(modifier = Modifier.fillMaxSize()) {
+                LazyColumn(
+                    state = detailListState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(top = 4.dp, bottom = bottomPad)
+                ) {
+                    itemsIndexed(
+                        items = tracks,
+                        key = { _, track -> track.contentUri },
+                        contentType = { _, _ -> "detail_track_row" }
+                    ) { idx, track ->
+                        TrackListItem(
+                            track = track,
+                            trackNumber = idx + 1,
+                            isCurrentTrack = track.contentUri == currentTrackUri,
+                            isPlaying = isPlaying,
+                            playCount = playCountByUri[track.contentUri],
+                            onClick = { onPlayTrack(track, tracks, sourceLabel) },
+                            onToggleFavorite = { onToggleFavorite(track) },
+                            onOpenMenu = { onOpenTrackMenu(track) },
+                            modifier = Modifier.then(encordeAnimateItem())
                         )
+                    }
+                }
+                if (tracks.size > 50) {
+                    LazyListFastScrollerOverlay(
+                        listState = detailListState,
+                        itemCount = tracks.size,
+                        labelForIndex = { idx ->
+                            val tr = tracks.getOrNull(idx)
+                            if (tr == null) {
+                                "#"
+                            } else if (sortOrder != null) {
+                                fastScrollTrackKey(tr, sortOrder)
+                            } else {
+                                fastScrollInitial(tr.title)
+                            }
+                        }
                     )
                 }
             }
@@ -1330,7 +1501,7 @@ private fun PlayAndShuffleRow(
     shuffleTestTag: String,
     modifier: Modifier = Modifier
 ) {
-    val tokens = PulseThemeTokens
+    val tokens = EncordeThemeTokens
     Row(
         modifier = modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1369,7 +1540,7 @@ fun SortMenuButton(
     onSelectSort: (SortField, SortDirection) -> Unit,
     testTag: String = "sort_menu_button"
 ) {
-    val tokens = PulseThemeTokens
+    val tokens = EncordeThemeTokens
     val haptic = LocalHapticFeedback.current
     var expanded by remember { mutableStateOf(false) }
 
@@ -1380,7 +1551,7 @@ fun SortMenuButton(
                 expanded = true
             },
             modifier = Modifier
-                .minimumInteractiveComponentSize()
+                .size(48.dp)
                 .pressScale()
                 .testTag(testTag)
         ) {
@@ -1484,7 +1655,7 @@ private fun PlaylistCollageThumb(
     fallbackTitle: String,
     size: Dp
 ) {
-    val tokens = PulseThemeTokens
+    val tokens = EncordeThemeTokens
     val shape = RoundedCornerShape(PulseRadius.MiniPlayerArt)
     if (tracks.isEmpty()) {
         Box(
@@ -1524,7 +1695,7 @@ private fun CollageCell(
     cellSize: Dp,
     modifier: Modifier = Modifier
 ) {
-    val tokens = PulseThemeTokens
+    val tokens = EncordeThemeTokens
     Box(
         modifier = modifier
             .fillMaxHeight()
@@ -1557,57 +1728,61 @@ private fun DetailHeader(
     title: String,
     subtitle: String,
     onBack: () -> Unit,
+    isScrolled: Boolean = false,
     trailingAction: (@Composable () -> Unit)? = null
 ) {
-    val tokens = PulseThemeTokens
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        IconButton(
-            onClick = onBack,
+    val tokens = EncordeThemeTokens
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
             modifier = Modifier
-                .minimumInteractiveComponentSize()
-                .pressScale()
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(
+            IconButton(
+                onClick = onBack,
                 modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(if (tokens.isDark) tokens.glass else tokens.surfaceRaised)
-                    .border(1.dp, if (tokens.isDark) tokens.glassBorder else tokens.outline, CircleShape),
-                contentAlignment = Alignment.Center
+                    .minimumInteractiveComponentSize()
+                    .pressScale()
             ) {
-                Icon(
-                    Icons.AutoMirrored.Rounded.ArrowBack,
-                    contentDescription = "Back",
-                    tint = tokens.textPrimary,
-                    modifier = Modifier.size(20.dp)
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(if (tokens.isDark) tokens.glass else tokens.surfaceRaised)
+                        .border(1.dp, if (tokens.isDark) tokens.glassBorder else tokens.outline, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Rounded.ArrowBack,
+                        contentDescription = "Back",
+                        tint = tokens.textPrimary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = PulseType.title,
+                    color = tokens.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = subtitle,
+                    style = PulseType.caption,
+                    color = tokens.textSecondary
                 )
             }
+            if (trailingAction != null) {
+                Spacer(modifier = Modifier.width(8.dp))
+                trailingAction.invoke()
+                Spacer(modifier = Modifier.width(4.dp))
+            }
         }
-        Spacer(modifier = Modifier.width(8.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                style = PulseType.title,
-                color = tokens.textPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                text = subtitle,
-                style = PulseType.caption,
-                color = tokens.textSecondary
-            )
-        }
-        if (trailingAction != null) {
-            Spacer(modifier = Modifier.width(8.dp))
-            trailingAction.invoke()
-            Spacer(modifier = Modifier.width(4.dp))
-        }
+        TopBarScrollBorder(isScrolled = isScrolled)
     }
 }
 
@@ -1624,7 +1799,7 @@ private fun EmptyLibraryState(
     onOpenDownloader: () -> Unit,
     onImportFiles: () -> Unit
 ) {
-    val tokens = PulseThemeTokens
+    val tokens = EncordeThemeTokens
     val reducedMotion = LocalReducedMotion.current
     val isForeground = rememberIsAppForeground()
     val haptic = LocalHapticFeedback.current
@@ -1775,7 +1950,7 @@ private fun EmptyLibraryState(
 
 @Composable
 private fun CalmVinylDiscArtwork(size: Dp) {
-    val tokens = PulseThemeTokens
+    val tokens = EncordeThemeTokens
     val reducedMotion = LocalReducedMotion.current
     val isForeground = rememberIsAppForeground()
     val rotationDeg = if (!reducedMotion && isForeground) {
@@ -1840,7 +2015,7 @@ private fun SecondaryPulseButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val tokens = PulseThemeTokens
+    val tokens = EncordeThemeTokens
     Row(
         modifier = modifier
             .height(52.dp)

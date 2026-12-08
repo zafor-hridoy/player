@@ -14,6 +14,7 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -43,7 +44,8 @@ fun cookieDepthFraction(energy: Float, reducedMotion: Boolean): Float {
 }
 
 /**
- * Reuses [path] (`rewind()`, never reallocates) to trace the scalloped cookie contour.
+ * Reuses [path] (`rewind()`, never reallocates) to trace the scalloped 12-lobe cookie contour
+ * starting at 12 o'clock (`-PI / 2`) and progressing clockwise.
  */
 fun buildCookiePath(
     path: Path,
@@ -51,15 +53,19 @@ fun buildCookiePath(
     centerY: Float,
     radiusPx: Float,
     depthFraction: Float,
-    steps: Int = 144
+    steps: Int = 144,
+    rotationAngleRad: Float = 0f
 ) {
     path.rewind()
     if (radiusPx <= 0f || steps < 12) return
     val d = depthFraction.coerceIn(0f, 0.25f)
     val twoPi = (2.0 * PI).toFloat()
+    val startAngle = (-PI / 2.0).toFloat() + rotationAngleRad
     for (i in 0 until steps) {
-        val theta = twoPi * i.toFloat() / steps.toFloat()
-        val r = radiusPx * (1f - d * (0.5f - 0.5f * cos(COOKIE_LOBES * theta)))
+        val u = i.toFloat() / steps.toFloat()
+        val theta = startAngle + twoPi * u
+        val lobePhase = twoPi * COOKIE_LOBES * u
+        val r = radiusPx * (1f - d * (0.5f - 0.5f * cos(lobePhase)))
         val x = centerX + r * cos(theta)
         val y = centerY + r * sin(theta)
         if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
@@ -90,10 +96,9 @@ class CookieShape(private val depthFraction: Float = 0.07f) : androidx.compose.u
 }
 
 /**
- * Decorative-only cookie ring around the Now Playing centerpiece:
+ * Decorative cookie ring around the Now Playing centerpiece:
  * - Same cookie shape & depth formula as the artwork edge, rippling in sync.
- * - NO progress arc, NO playhead, NO touch handling, NO seek semantics.
- * - Style: LIGHT outline color 1.5dp; DARK white 14% 1.5dp.
+ * - Does NOT rotate.
  */
 @Composable
 fun CookieRing(
@@ -101,6 +106,7 @@ fun CookieRing(
     energyProvider: () -> Float,
     reducedMotion: Boolean,
     modifier: Modifier = Modifier,
+    morphFractionProvider: () -> Float = { 1f },
     strokeWidth: Dp = 1.5.dp
 ) {
     Canvas(
@@ -111,7 +117,8 @@ fun CookieRing(
             onDrawBehind {
                 val r = (size.minDimension / 2f) - strokePx * 0.5f - 1.dp.toPx()
                 if (r > 4f) {
-                    val depth = cookieDepthFraction(energyProvider(), reducedMotion)
+                    val morph = morphFractionProvider().coerceIn(0f, 1f)
+                    val depth = cookieDepthFraction(energyProvider(), reducedMotion) * morph
                     buildCookiePath(
                         path = path,
                         centerX = size.width / 2f,
@@ -127,8 +134,9 @@ fun CookieRing(
 }
 
 /**
- * Spinning cookie-clipped album artwork + decorative [CookieRing] + optional DARK-only accent glow.
- * All transforms read inside `graphicsLayer` with zero per-frame allocations.
+ * Spinning cookie-clipped album artwork + optional DARK-only accent glow.
+ * The surrounding non-rotating decorative orbit ring is rendered by [NowPlayingBeatVisualsCanvas]
+ * (`drawOrbitRingSlot`). All transforms read inside `graphicsLayer` with zero per-frame allocations.
  */
 @Composable
 fun CookieArtworkCenterpiece(
@@ -138,7 +146,7 @@ fun CookieArtworkCenterpiece(
     glowBitmap: ImageBitmap?,
     isDark: Boolean,
     songAccent: Color,
-    ringStrokeColor: Color,
+    @Suppress("UNUSED_PARAMETER") ringStrokeColor: Color,
     energyProvider: () -> Float,
     spinAngleDegProvider: () -> Float,
     totalScaleProvider: () -> Float,
@@ -146,7 +154,8 @@ fun CookieArtworkCenterpiece(
     artAlphaProvider: () -> Float,
     glowAlphaProvider: () -> Float,
     reducedMotion: Boolean,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    morphFractionProvider: () -> Float = { 1f }
 ) {
     val artPath = remember { Path() }
 
@@ -174,7 +183,7 @@ fun CookieArtworkCenterpiece(
             )
         }
 
-        // Combined spinning + pulsing container so decorative ring & artwork stay perfectly in sync
+        // Spinning + pulsing container for the cookie-clipped artwork
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -189,15 +198,7 @@ fun CookieArtworkCenterpiece(
                 },
             contentAlignment = Alignment.Center
         ) {
-            // Decorative cookie ring around the artwork (no progress, no touch)
-            CookieRing(
-                strokeColor = ringStrokeColor,
-                energyProvider = energyProvider,
-                reducedMotion = reducedMotion,
-                modifier = Modifier.fillMaxSize()
-            )
-
-            // Spinning cookie-clipped artwork inset cleanly inside the ring
+            // Spinning cookie-clipped artwork inset cleanly inside the orbit ring
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -206,7 +207,8 @@ fun CookieArtworkCenterpiece(
                     .drawWithContent {
                         val r = size.minDimension / 2f
                         if (r > 2f) {
-                            val depth = cookieDepthFraction(energyProvider(), reducedMotion)
+                            val morph = morphFractionProvider().coerceIn(0f, 1f)
+                            val depth = cookieDepthFraction(energyProvider(), reducedMotion) * morph
                             buildCookiePath(
                                 path = artPath,
                                 centerX = size.width / 2f,
@@ -227,6 +229,7 @@ fun CookieArtworkCenterpiece(
                         bitmap = artworkBitmap,
                         contentDescription = "Album artwork for $fallbackTitle",
                         contentScale = ContentScale.Crop,
+                        filterQuality = FilterQuality.High,
                         modifier = Modifier.fillMaxSize()
                     )
                 } else {

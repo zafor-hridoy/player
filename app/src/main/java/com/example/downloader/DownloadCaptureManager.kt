@@ -299,7 +299,7 @@ class DownloadCaptureManager(private val context: Context) {
                 put(MediaStore.Audio.Media.DISPLAY_NAME, fileName)
                 put(MediaStore.Audio.Media.TITLE, fileName.substringBeforeLast('.'))
                 put(MediaStore.Audio.Media.MIME_TYPE, mimeType)
-                put(MediaStore.Audio.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MUSIC}/PulseWave")
+                put(MediaStore.Audio.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MUSIC}/Encorde")
                 put(MediaStore.Audio.Media.IS_MUSIC, 1)
                 put(MediaStore.Audio.Media.IS_PENDING, 1)
             }
@@ -341,16 +341,16 @@ class DownloadCaptureManager(private val context: Context) {
         } else {
             val musicDir = File(
                 Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC),
-                "PulseWave"
+                "Encorde"
             )
             if (!musicDir.exists() && !musicDir.mkdirs()) {
-                val fallbackDir = File(context.getExternalFilesDir(Environment.DIRECTORY_MUSIC), "PulseWave")
+                val fallbackDir = File(context.getExternalFilesDir(Environment.DIRECTORY_MUSIC), "Encorde")
                 fallbackDir.mkdirs()
             }
             val targetDir = if (musicDir.exists() && musicDir.canWrite()) {
                 musicDir
             } else {
-                File(context.getExternalFilesDir(Environment.DIRECTORY_MUSIC), "PulseWave").apply { mkdirs() }
+                File(context.getExternalFilesDir(Environment.DIRECTORY_MUSIC), "Encorde").apply { mkdirs() }
             }
             val targetFile = File(targetDir, fileName)
             FileOutputStream(targetFile).use { out ->
@@ -453,8 +453,8 @@ class DownloadCaptureManager(private val context: Context) {
         val cleaned = rawName
             .replace(Regex("[\\\\/:*?\"<>|]"), "_")
             .trim()
-            .ifBlank { "PulseWave_${System.currentTimeMillis()}.${forcedExt ?: "mp3"}" }
-        val base = cleaned.substringBeforeLast('.').ifBlank { "PulseWave_${System.currentTimeMillis()}" }
+            .ifBlank { "Encorde_${System.currentTimeMillis()}.${forcedExt ?: "mp3"}" }
+        val base = cleaned.substringBeforeLast('.').ifBlank { "Encorde_${System.currentTimeMillis()}" }
         if (forcedExt != null) {
             return "$base.$forcedExt"
         }

@@ -11,36 +11,58 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.core.content.res.ResourcesCompat
 import com.example.R
 import com.example.ui.theme.DarkTokens
+import com.example.ui.theme.LightTokens
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Generated fallback cover renderer (135° Night Glass glow gradient + large first letter in Inter).
+ * Generated fallback cover renderer (theme disc colors + large first letter in Inter).
  * Real album artwork cropping, caching, and palette extraction live solely in [NowPlayingArtworkProcessor].
  */
 object ArtworkPaletteCache {
 
     private val generatedCoverCache = ConcurrentHashMap<String, Bitmap>()
 
-    fun renderGeneratedCoverBitmap(context: Context, title: String, sizePx: Int = 512): Bitmap {
+    fun renderGeneratedCoverBitmap(
+        context: Context,
+        title: String,
+        sizePx: Int = 1024,
+        isDark: Boolean = true
+    ): Bitmap {
         val initial = firstTitleGlyph(title)
-        val cacheKey = "${initial}_$sizePx"
+        val cacheKey = "${initial}_${sizePx}_${if (isDark) "dark" else "light"}"
         generatedCoverCache[cacheKey]?.let { if (!it.isRecycled) return it }
 
         val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            shader = LinearGradient(
-                0f,
-                0f,
-                sizePx.toFloat(),
-                sizePx.toFloat(),
-                intArrayOf(
-                    DarkTokens.glowPrimary.toArgb(),
-                    DarkTokens.glowSecondary.toArgb()
-                ),
-                null,
-                Shader.TileMode.CLAMP
-            )
+            shader = if (isDark) {
+                LinearGradient(
+                    0f,
+                    0f,
+                    sizePx.toFloat(),
+                    sizePx.toFloat(),
+                    intArrayOf(
+                        DarkTokens.glowPrimary.toArgb(),
+                        DarkTokens.glowDeep.toArgb(),
+                        DarkTokens.glowSecondary.toArgb()
+                    ),
+                    null,
+                    Shader.TileMode.CLAMP
+                )
+            } else {
+                LinearGradient(
+                    0f,
+                    0f,
+                    sizePx.toFloat(),
+                    sizePx.toFloat(),
+                    intArrayOf(
+                        LightTokens.outlineStrong.toArgb(),
+                        LightTokens.surfaceRaised.toArgb()
+                    ),
+                    null,
+                    Shader.TileMode.CLAMP
+                )
+            }
         }
         canvas.drawRect(0f, 0f, sizePx.toFloat(), sizePx.toFloat(), bgPaint)
 
@@ -51,7 +73,7 @@ object ArtworkPaletteCache {
             Typeface.DEFAULT_BOLD
         }
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = DarkTokens.textPrimary.toArgb()
+            color = if (isDark) DarkTokens.textPrimary.toArgb() else LightTokens.ink.toArgb()
             textAlign = Paint.Align.CENTER
             textSize = sizePx * 0.44f
             this.typeface = typeface
@@ -67,6 +89,6 @@ object ArtworkPaletteCache {
     fun firstTitleGlyph(title: String): String {
         val trimmed = title.trim()
         val firstAlphaNum = trimmed.firstOrNull { it.isLetterOrDigit() }
-        return (firstAlphaNum ?: trimmed.firstOrNull() ?: 'P').uppercase()
+        return (firstAlphaNum ?: trimmed.firstOrNull() ?: 'E').uppercase()
     }
 }

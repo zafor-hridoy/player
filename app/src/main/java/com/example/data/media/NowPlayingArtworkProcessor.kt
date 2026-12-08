@@ -13,9 +13,9 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
+import androidx.core.content.FileProvider
 import androidx.core.graphics.ColorUtils
 import androidx.palette.graphics.Palette
-import com.example.ui.theme.DarkAccent
 import com.example.ui.theme.DarkTokens
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -49,10 +49,14 @@ data class NowPlayingArtworkBundle(
  */
 object NowPlayingArtworkProcessor {
 
-    private const val CACHE_VERSION = "v3"
+    internal const val CACHE_VERSION = "v4"
     private const val CROPPED_CACHE_FOLDER = "np_cropped_$CACHE_VERSION"
     private const val BLURRED_CACHE_FOLDER = "np_blurred_$CACHE_VERSION"
-    private const val MAX_CROPPED_DIM = 720
+    private const val NOTIF_CACHE_FOLDER = "covers_notif_$CACHE_VERSION"
+    private const val GENERATED_CACHE_FOLDER = "covers_gen_$CACHE_VERSION"
+    internal const val MAX_CROPPED_DIM = 1440
+    internal const val NOTIFICATION_ART_DIM = 1024
+    internal const val SMALL_SOURCE_THRESHOLD = 500
     private const val BLUR_WORK_DIM = 144
     // Radius 28 on a 144px image matches the visual spread of radius ~100 on 512px artwork
     private const val STACK_BLUR_RADIUS = 28
@@ -62,6 +66,7 @@ object NowPlayingArtworkProcessor {
 
     private val memoryCache = object : LruCache<String, NowPlayingArtworkBundle>(16) {}
     private val rawBitmapCache = object : LruCache<String, Bitmap>(12) {}
+    private val origMinDimCache = object : LruCache<String, Int>(64) {}
 
     @Volatile
     private var cachedGlowMask: ImageBitmap? = null
@@ -77,8 +82,181 @@ object NowPlayingArtworkProcessor {
 
     fun getCroppedCachedFileUri(context: Context, trackKey: String): String? {
         if (trackKey.isBlank()) return null
-        val file = cacheFile(context, CROPPED_CACHE_FOLDER, normalizeKey(trackKey))
+        val file = losslessCacheFile(context, CROPPED_CACHE_FOLDER, normalizeKey(trackKey))
         return if (file.exists() && file.length() > 0L) Uri.fromFile(file).toString() else null
+    }
+
+    fun getCachedCroppedFile(context: Context, trackKey: String): File? {
+        if (trackKey.isBlank()) return null
+        val file = losslessCacheFile(context, CROPPED_CACHE_FOLDER, normalizeKey(trackKey))
+        return if (file.exists() && file.length() > 0L) file else null
+    }
+
+    fun getOrigMinDim(context: Context, trackKey: String): Int? {
+        if (trackKey.isBlank()) return null
+        val norm = normalizeKey(trackKey)
+        origMinDimCache.get(norm)?.let { return it }
+        val dimFile = dimSidecarFile(context, norm)
+        val parsed = runCatching {
+            if (dimFile.exists()) dimFile.readText().trim().toIntOrNull() else null
+        }.getOrNull()
+        if (parsed != null && parsed > 0) {
+            origMinDimCache.put(norm, parsed)
+        }
+        return parsed
+    }
+
+    fun toFileProviderUri(context: Context, file: File): String {
+        val authority = "${context.packageName}.fileprovider"
+        return try {
+            FileProvider.getUriForFile(context, authority, file).toString()
+        } catch (e: IllegalArgumentException) {
+            // Under Robolectric, each test method uses a distinct temp filesDir while
+            // FileProvider.sCache statically caches the first test's PathStrategy.
+            val canonicalFilesDir = context.filesDir.canonicalPath
+            val canonicalFile = file.canonicalPath
+            val relativeFolder = file.parentFile?.name
+            val rootAlias = when {
+                !canonicalFile.startsWith(canonicalFilesDir) -> throw e
+                relativeFolder == CROPPED_CACHE_FOLDER -> "covers_cropped"
+                relativeFolder == AlbumArtCache.COVERS_FOLDER -> "covers_raw"
+                relativeFolder == NOTIF_CACHE_FOLDER -> "covers_notif"
+                relativeFolder == GENERATED_CACHE_FOLDER -> "covers_generated"
+                else -> throw e
+            }
+            Uri.Builder()
+                .scheme("content")
+                .authority(authority)
+                .appendPath(rootAlias)
+                .appendPath(file.name)
+                .build()
+                .toString()
+        }
+    }
+
+    fun getNotificationFileProviderUri(context: Context, trackKey: String): String? {
+        if (trackKey.isBlank()) return null
+        val file = losslessCacheFile(context, NOTIF_CACHE_FOLDER, normalizeKey(trackKey))
+        return if (file.exists() && file.length() > 0L) toFileProviderUri(context, file) else null
+    }
+
+    fun getOrCreateGeneratedFileProviderUri(
+        context: Context,
+        title: String,
+        isDark: Boolean
+    ): String {
+        val glyph = ArtworkPaletteCache.firstTitleGlyph(title)
+        val key = "gen_${if (isDark) "dark" else "light"}_$glyph"
+        val file = losslessCacheFile(context, GENERATED_CACHE_FOLDER, key)
+        if (!file.exists() || file.length() == 0L) {
+            val bmp = ArtworkPaletteCache.renderGeneratedCoverBitmap(
+                context = context,
+                title = title,
+                sizePx = NOTIFICATION_ART_DIM,
+                isDark = isDark
+            )
+            saveLosslessAtomic(bmp, file)
+        }
+        return toFileProviderUri(context, file)
+    }
+
+    /**
+     * Synchronous immediate cover URI for MediaItem creation: returns this song's own
+     * FileProvider URI (either cached processed lossless cover, or this song's generated cover).
+     */
+    fun getImmediateNotificationCoverUri(
+        context: Context,
+        trackKey: String,
+        title: String,
+        isDark: Boolean
+    ): String {
+        getNotificationFileProviderUri(context, trackKey)?.let { return it }
+        return getOrCreateGeneratedFileProviderUri(context, title, isDark)
+    }
+
+    /**
+     * Resolves and caches this song's lossless 1024px (or source size if >= 500px and < 1024px;
+     * bicubic-upscaled + unsharp-masked if shorter side < 500px) notification cover file,
+     * exposed via FileProvider content:// URI. Falls back to the song's generated cover if no art exists.
+     */
+    suspend fun resolveNotificationCoverUri(
+        context: Context,
+        trackUri: String?,
+        fallbackArtUri: String?,
+        title: String,
+        isDark: Boolean
+    ): String {
+        val rawKey = trackUri?.ifBlank { null } ?: fallbackArtUri?.ifBlank { null }
+        if (rawKey != null) {
+            val normKey = normalizeKey(rawKey)
+            val notifFile = losslessCacheFile(context, NOTIF_CACHE_FOLDER, normKey)
+            if (notifFile.exists() && notifFile.length() > 0L) {
+                return toFileProviderUri(context, notifFile)
+            }
+            val bundle = loadOrProcess(
+                context = context,
+                trackUri = trackUri,
+                fallbackArtUri = fallbackArtUri
+            )
+            if (bundle.hasCoverArt) {
+                val croppedBmp = rawBitmapCache.get(normKey)
+                    ?: withContext(Dispatchers.IO) {
+                        decodeFileBitmap(losslessCacheFile(context, CROPPED_CACHE_FOLDER, normKey))
+                    }
+                if (croppedBmp != null && !croppedBmp.isRecycled) {
+                    val origMin = getOrigMinDim(context, normKey) ?: croppedBmp.width
+                    val notifBmp = withContext(Dispatchers.Default) {
+                        buildNotificationBitmap(croppedBmp, origMin)
+                    }
+                    withContext(Dispatchers.IO) {
+                        saveLosslessAtomic(notifBmp, notifFile)
+                    }
+                    if (notifBmp !== croppedBmp) notifBmp.recycle()
+                    if (notifFile.exists() && notifFile.length() > 0L) {
+                        return toFileProviderUri(context, notifFile)
+                    }
+                }
+            }
+        }
+        return getOrCreateGeneratedFileProviderUri(context, title, isDark)
+    }
+
+    internal fun buildNotificationBitmap(croppedSquare: Bitmap, origShorterSide: Int): Bitmap {
+        val w = croppedSquare.width
+        return when {
+            w > NOTIFICATION_ART_DIM -> Bitmap.createScaledBitmap(
+                croppedSquare,
+                NOTIFICATION_ART_DIM,
+                NOTIFICATION_ART_DIM,
+                true
+            )
+            origShorterSide < SMALL_SOURCE_THRESHOLD && w < NOTIFICATION_ART_DIM -> {
+                upscaleSmallSourceOnce(croppedSquare, origShorterSide, NOTIFICATION_ART_DIM)
+            }
+            else -> croppedSquare.copy(Bitmap.Config.ARGB_8888, false)
+        }
+    }
+
+    fun deleteForTrack(context: Context, trackUri: String) {
+        if (trackUri.isBlank()) return
+        val norm = normalizeKey(trackUri)
+        memoryCache.remove(norm)
+        rawBitmapCache.remove(norm)
+        origMinDimCache.remove(norm)
+        runCatching {
+            val cropped = losslessCacheFile(context, CROPPED_CACHE_FOLDER, norm)
+            if (cropped.exists()) cropped.delete()
+            val dimFile = dimSidecarFile(context, norm)
+            if (dimFile.exists()) dimFile.delete()
+        }
+        runCatching {
+            val blurred = losslessCacheFile(context, BLURRED_CACHE_FOLDER, norm)
+            if (blurred.exists()) blurred.delete()
+        }
+        runCatching {
+            val notif = losslessCacheFile(context, NOTIF_CACHE_FOLDER, norm)
+            if (notif.exists()) notif.delete()
+        }
     }
 
     /**
@@ -98,44 +276,12 @@ object NowPlayingArtworkProcessor {
             loadOrProcess(context, trackUri, fallbackArtUri)
             getCroppedCachedFileUri(context, normKey)?.let { return it }
         }
-        return AlbumArtCache.resolveCoverForTrack(context, trackUri, fallbackArtUri)
-    }
-
-    /**
-     * Supplies the exact same processed cropped-square bitmap from [NowPlayingArtworkProcessor]
-     * for lock-screen & notification metadata (never the raw uncropped file).
-     */
-    suspend fun loadNotificationArtworkBitmap(
-        context: Context,
-        trackUri: String?,
-        fallbackArtUri: String?,
-        title: String
-    ): Bitmap {
-        val rawKey = trackUri?.ifBlank { null } ?: fallbackArtUri?.ifBlank { null }
-        if (rawKey != null) {
-            val normKey = normalizeKey(rawKey)
-            val bundle = loadOrProcess(
-                context = context,
-                trackUri = trackUri,
-                fallbackArtUri = fallbackArtUri
-            )
-            if (bundle.hasCoverArt) {
-                val bmp = rawBitmapCache.get(normKey)
-                    ?: withContext(Dispatchers.IO) {
-                        decodeFileBitmap(cacheFile(context, CROPPED_CACHE_FOLDER, normKey))
-                    }
-                if (bmp != null && !bmp.isRecycled) {
-                    return withContext(Dispatchers.Default) {
-                        if (bmp.width == 512 && bmp.height == 512) {
-                            bmp.copy(Bitmap.Config.ARGB_8888, false)
-                        } else {
-                            Bitmap.createScaledBitmap(bmp, 512, 512, true)
-                        }
-                    }
-                }
-            }
+        val rawResolved = AlbumArtCache.resolveCoverForTrack(context, trackUri, fallbackArtUri)
+        if (rawResolved != null) {
+            loadOrProcess(context, trackUri, fallbackArtUri)
+            getCroppedCachedFileUri(context, normKey)?.let { return it }
         }
-        return ArtworkPaletteCache.renderGeneratedCoverBitmap(context, title, 512)
+        return rawResolved
     }
 
     /**
@@ -217,19 +363,22 @@ object NowPlayingArtworkProcessor {
         context: Context,
         trackUri: String?,
         fallbackArtUri: String?,
-        fallbackAccent: Color = DarkAccent
+        fallbackAccent: Color = DarkTokens.noArtFallbackAccent,
+        targetDisplayPx: Int? = null
     ): NowPlayingArtworkBundle {
         val rawKey = trackUri?.ifBlank { null } ?: fallbackArtUri?.ifBlank { null }
             ?: return fallbackBundle("empty", fallbackAccent)
         val normKey = normalizeKey(rawKey)
 
-        memoryCache.get(normKey)?.let { return it }
+        memoryCache.get(normKey)?.let { cached ->
+            return maybeUpscaleBundleForDisplay(context, normKey, cached, targetDisplayPx)
+        }
 
         // Fast disk-cache check: never wait behind TrackAnalysisCoordinator or re-run border crop
-        // if v3 cropped & blurred bitmaps are already cached on disk.
+        // if v4 lossless cropped & blurred bitmaps are already cached on disk.
         val fastCached = withContext(Dispatchers.IO) {
-            val croppedFile = cacheFile(context, CROPPED_CACHE_FOLDER, normKey)
-            val blurredFile = cacheFile(context, BLURRED_CACHE_FOLDER, normKey)
+            val croppedFile = losslessCacheFile(context, CROPPED_CACHE_FOLDER, normKey)
+            val blurredFile = losslessCacheFile(context, BLURRED_CACHE_FOLDER, normKey)
             if (croppedFile.exists() && croppedFile.length() > 0L && blurredFile.exists() && blurredFile.length() > 0L) {
                 val croppedBmp = decodeFileBitmap(croppedFile)
                 val blurredBmp = decodeFileBitmap(blurredFile)
@@ -244,13 +393,15 @@ object NowPlayingArtworkProcessor {
             }
             null
         }
-        if (fastCached != null) return fastCached
+        if (fastCached != null) {
+            return maybeUpscaleBundleForDisplay(context, normKey, fastCached, targetDisplayPx)
+        }
 
         val processed = TrackAnalysisCoordinator.runBackgroundSerialized(normKey) {
             memoryCache.get(normKey)?.let { return@runBackgroundSerialized it }
 
-            val croppedFile = cacheFile(context, CROPPED_CACHE_FOLDER, normKey)
-            val blurredFile = cacheFile(context, BLURRED_CACHE_FOLDER, normKey)
+            val croppedFile = losslessCacheFile(context, CROPPED_CACHE_FOLDER, normKey)
+            val blurredFile = losslessCacheFile(context, BLURRED_CACHE_FOLDER, normKey)
 
             coroutineContext.ensureActive()
             val croppedBmp: Bitmap? = decodeFileBitmap(croppedFile) ?: run {
@@ -258,11 +409,13 @@ object NowPlayingArtworkProcessor {
                 if (resolvedUri.isNullOrBlank()) {
                     null
                 } else {
-                    val rawBmp = decodeBoundedSource(context, Uri.parse(resolvedUri), 1024)
+                    val rawBmp = decodeBoundedSource(context, Uri.parse(resolvedUri), MAX_CROPPED_DIM)
                     if (rawBmp != null) {
+                        val origMin = min(rawBmp.width, rawBmp.height)
+                        saveOrigMinDim(context, normKey, origMin)
                         val stripped = stripLetterboxAndCenterSquare(rawBmp)
                         if (stripped !== rawBmp) rawBmp.recycle()
-                        saveJpegAtomic(stripped, croppedFile, quality = 92)
+                        saveLosslessAtomic(stripped, croppedFile)
                         stripped
                     } else {
                         null
@@ -279,7 +432,7 @@ object NowPlayingArtworkProcessor {
             coroutineContext.ensureActive()
             val blurredBmp: Bitmap = decodeFileBitmap(blurredFile) ?: run {
                 val generated = renderStaticBlurredBitmap(croppedBmp)
-                saveJpegAtomic(generated, blurredFile, quality = 86)
+                saveLosslessAtomic(generated, blurredFile)
                 generated
             }
 
@@ -291,7 +444,26 @@ object NowPlayingArtworkProcessor {
             )
         }
 
-        return processed ?: fallbackBundle(normKey, fallbackAccent)
+        val resolvedBundle = processed ?: fallbackBundle(normKey, fallbackAccent)
+        return maybeUpscaleBundleForDisplay(context, normKey, resolvedBundle, targetDisplayPx)
+    }
+
+    private suspend fun maybeUpscaleBundleForDisplay(
+        context: Context,
+        normKey: String,
+        bundle: NowPlayingArtworkBundle,
+        targetDisplayPx: Int?
+    ): NowPlayingArtworkBundle {
+        if (!bundle.hasCoverArt || targetDisplayPx == null || targetDisplayPx <= 0) return bundle
+        val croppedBmp = rawBitmapCache.get(normKey) ?: return bundle
+        val origMin = getOrigMinDim(context, normKey) ?: croppedBmp.width
+        if (origMin >= SMALL_SOURCE_THRESHOLD || targetDisplayPx <= croppedBmp.width) {
+            return bundle
+        }
+        val upscaled = withContext(Dispatchers.Default) {
+            upscaleSmallSourceOnce(croppedBmp, origMin, targetDisplayPx)
+        }
+        return bundle.copy(croppedBitmap = upscaled.asImageBitmap())
     }
 
     private fun buildAndCacheBundle(
@@ -313,7 +485,7 @@ object NowPlayingArtworkProcessor {
             ?: fallbackAccent.toArgb()
 
         val rawVibrantInt = palette.vibrantSwatch?.rgb ?: palette.lightVibrantSwatch?.rgb
-        val vibrantInt = rawVibrantInt ?: com.example.ui.theme.NpDarkDefaultAccent.toArgb()
+        val vibrantInt = rawVibrantInt ?: DarkTokens.noArtFallbackAccent.toArgb()
 
         val darkMutedInt = palette.darkMutedSwatch?.rgb
             ?: palette.mutedSwatch?.rgb
@@ -907,10 +1079,181 @@ object NowPlayingArtworkProcessor {
         bitmap.setPixels(pix, 0, w, 0, 0, w, h)
     }
 
+    /**
+     * Upscales small sources ([origShorterSide] < 500px) once using 4x4 Catmull-Rom bicubic
+     * filtering and applies a mild unsharp mask (radius = 1px, amount = 0.4).
+     * Never upscales or sharpens sources >= 500px.
+     */
+    internal fun upscaleSmallSourceOnce(
+        source: Bitmap,
+        origShorterSide: Int,
+        targetSizePx: Int
+    ): Bitmap {
+        if (origShorterSide >= SMALL_SOURCE_THRESHOLD || targetSizePx <= source.width) {
+            return source
+        }
+        val bicubic = upscaleBicubic(source, targetSizePx, targetSizePx)
+        val sharpened = applyUnsharpMask(bicubic, radius = 1f, amount = 0.4f)
+        if (sharpened !== bicubic) bicubic.recycle()
+        return sharpened
+    }
+
+    internal fun upscaleBicubic(source: Bitmap, targetWidth: Int, targetHeight: Int): Bitmap {
+        val dstW = targetWidth.coerceAtLeast(1)
+        val dstH = targetHeight.coerceAtLeast(1)
+        val srcW = source.width
+        val srcH = source.height
+        if (srcW == dstW && srcH == dstH) {
+            return source.copy(Bitmap.Config.ARGB_8888, false)
+        }
+        val srcPixels = IntArray(srcW * srcH)
+        source.getPixels(srcPixels, 0, srcW, 0, 0, srcW, srcH)
+        val dstPixels = IntArray(dstW * dstH)
+
+        val xRatio = srcW.toFloat() / dstW.toFloat()
+        val yRatio = srcH.toFloat() / dstH.toFloat()
+
+        // Precompute horizontal weights for each dstX
+        val ixArr = IntArray(dstW * 4)
+        val wxArr = FloatArray(dstW * 4)
+        for (dx in 0 until dstW) {
+            val gx = (dx + 0.5f) * xRatio - 0.5f
+            val x0 = kotlin.math.floor(gx).toInt()
+            val fx = gx - x0
+            val base = dx * 4
+            for (k in 0..3) {
+                ixArr[base + k] = (x0 + (k - 1)).coerceIn(0, srcW - 1)
+                wxArr[base + k] = catmullRomWeight((k - 1) - fx)
+            }
+        }
+
+        for (dy in 0 until dstH) {
+            val gy = (dy + 0.5f) * yRatio - 0.5f
+            val y0 = kotlin.math.floor(gy).toInt()
+            val fy = gy - y0
+            val rowOff = dy * dstW
+
+            val iy0 = (y0 - 1).coerceIn(0, srcH - 1) * srcW
+            val iy1 = y0.coerceIn(0, srcH - 1) * srcW
+            val iy2 = (y0 + 1).coerceIn(0, srcH - 1) * srcW
+            val iy3 = (y0 + 2).coerceIn(0, srcH - 1) * srcW
+
+            val wy0 = catmullRomWeight(-1f - fy)
+            val wy1 = catmullRomWeight(0f - fy)
+            val wy2 = catmullRomWeight(1f - fy)
+            val wy3 = catmullRomWeight(2f - fy)
+
+            for (dx in 0 until dstW) {
+                val base = dx * 4
+                var a = 0f
+                var r = 0f
+                var g = 0f
+                var b = 0f
+
+                for (kx in 0..3) {
+                    val ix = ixArr[base + kx]
+                    val wx = wxArr[base + kx]
+
+                    val p0 = srcPixels[iy0 + ix]
+                    val p1 = srcPixels[iy1 + ix]
+                    val p2 = srcPixels[iy2 + ix]
+                    val p3 = srcPixels[iy3 + ix]
+
+                    val w0 = wx * wy0
+                    val w1 = wx * wy1
+                    val w2 = wx * wy2
+                    val w3 = wx * wy3
+
+                    a += ((p0 ushr 24) and 0xFF) * w0 + ((p1 ushr 24) and 0xFF) * w1 +
+                        ((p2 ushr 24) and 0xFF) * w2 + ((p3 ushr 24) and 0xFF) * w3
+                    r += ((p0 ushr 16) and 0xFF) * w0 + ((p1 ushr 16) and 0xFF) * w1 +
+                        ((p2 ushr 16) and 0xFF) * w2 + ((p3 ushr 16) and 0xFF) * w3
+                    g += ((p0 ushr 8) and 0xFF) * w0 + ((p1 ushr 8) and 0xFF) * w1 +
+                        ((p2 ushr 8) and 0xFF) * w2 + ((p3 ushr 8) and 0xFF) * w3
+                    b += (p0 and 0xFF) * w0 + (p1 and 0xFF) * w1 +
+                        (p2 and 0xFF) * w2 + (p3 and 0xFF) * w3
+                }
+
+                dstPixels[rowOff + dx] = (a.toInt().coerceIn(0, 255) shl 24) or
+                    (r.toInt().coerceIn(0, 255) shl 16) or
+                    (g.toInt().coerceIn(0, 255) shl 8) or
+                    b.toInt().coerceIn(0, 255)
+            }
+        }
+
+        return Bitmap.createBitmap(dstPixels, dstW, dstH, Bitmap.Config.ARGB_8888)
+    }
+
+    private fun catmullRomWeight(t: Float): Float {
+        val x = abs(t)
+        return when {
+            x <= 1f -> (1.5f * x - 2.5f) * x * x + 1f
+            x < 2f -> ((-0.5f * x + 2.5f) * x - 4f) * x + 2f
+            else -> 0f
+        }
+    }
+
+    /** Mild unsharp mask: out = orig + amount * (orig - gaussianBlur(radius)). */
+    internal fun applyUnsharpMask(
+        source: Bitmap,
+        radius: Float = 1f,
+        amount: Float = 0.4f
+    ): Bitmap {
+        val w = source.width
+        val h = source.height
+        if (w <= 2 || h <= 2 || amount <= 0f || radius <= 0f) return source
+
+        val src = IntArray(w * h)
+        source.getPixels(src, 0, w, 0, 0, w, h)
+        val horiz = IntArray(w * h)
+        val out = IntArray(w * h)
+
+        // Separable [0.25, 0.5, 0.25] Gaussian approximation for radius ~ 1px
+        for (y in 0 until h) {
+            val rowOff = y * w
+            for (x in 0 until w) {
+                val p0 = src[rowOff + (x - 1).coerceAtLeast(0)]
+                val p1 = src[rowOff + x]
+                val p2 = src[rowOff + (x + 1).coerceAtMost(w - 1)]
+                val r = (((p0 ushr 16) and 0xFF) + 2 * ((p1 ushr 16) and 0xFF) + ((p2 ushr 16) and 0xFF)) shr 2
+                val g = (((p0 ushr 8) and 0xFF) + 2 * ((p1 ushr 8) and 0xFF) + ((p2 ushr 8) and 0xFF)) shr 2
+                val b = ((p0 and 0xFF) + 2 * (p1 and 0xFF) + (p2 and 0xFF)) shr 2
+                horiz[rowOff + x] = (r shl 16) or (g shl 8) or b
+            }
+        }
+
+        for (y in 0 until h) {
+            val ym = (y - 1).coerceAtLeast(0) * w
+            val y0 = y * w
+            val yp = (y + 1).coerceAtMost(h - 1) * w
+            for (x in 0 until w) {
+                val q0 = horiz[ym + x]
+                val q1 = horiz[y0 + x]
+                val q2 = horiz[yp + x]
+                val br = (((q0 ushr 16) and 0xFF) + 2 * ((q1 ushr 16) and 0xFF) + ((q2 ushr 16) and 0xFF)) shr 2
+                val bg = (((q0 ushr 8) and 0xFF) + 2 * ((q1 ushr 8) and 0xFF) + ((q2 ushr 8) and 0xFF)) shr 2
+                val bb = ((q0 and 0xFF) + 2 * (q1 and 0xFF) + (q2 and 0xFF)) shr 2
+
+                val orig = src[y0 + x]
+                val oa = (orig ushr 24) and 0xFF
+                val or = (orig ushr 16) and 0xFF
+                val og = (orig ushr 8) and 0xFF
+                val ob = orig and 0xFF
+
+                val nr = (or + amount * (or - br)).toInt().coerceIn(0, 255)
+                val ng = (og + amount * (og - bg)).toInt().coerceIn(0, 255)
+                val nb = (ob + amount * (ob - bb)).toInt().coerceIn(0, 255)
+                out[y0 + x] = (oa shl 24) or (nr shl 16) or (ng shl 8) or nb
+            }
+        }
+
+        return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
+    }
+
     private fun decodeBoundedSource(context: Context, uri: Uri, maxDim: Int): Bitmap? {
         return runCatching {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            context.contentResolver.openInputStream(uri)?.use {
+            openStream(context, uri)?.use {
                 BitmapFactory.decodeStream(it, null, bounds)
             }
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
@@ -922,10 +1265,21 @@ object NowPlayingArtworkProcessor {
                 inSampleSize = sampleSize
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
-            context.contentResolver.openInputStream(uri)?.use {
+            openStream(context, uri)?.use {
                 BitmapFactory.decodeStream(it, null, opts)
             }
         }.getOrNull()
+    }
+
+    private fun openStream(context: Context, uri: Uri): java.io.InputStream? {
+        return when (uri.scheme) {
+            null, "file" -> {
+                val path = uri.path ?: return null
+                val f = File(path)
+                if (f.exists() && f.isFile) java.io.FileInputStream(f) else null
+            }
+            else -> context.contentResolver.openInputStream(uri)
+        }
     }
 
     private fun decodeFileBitmap(file: File): Bitmap? {
@@ -938,15 +1292,24 @@ object NowPlayingArtworkProcessor {
         }.getOrNull()
     }
 
-    private fun saveJpegAtomic(bitmap: Bitmap, target: File, quality: Int) {
+    private fun saveLosslessAtomic(bitmap: Bitmap, target: File) {
         runCatching {
             target.parentFile?.mkdirs()
             val tmp = File(target.parentFile, "${target.name}.tmp")
             FileOutputStream(tmp).use { out ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)
+                bitmap.compress(AlbumArtCache.losslessCompressFormat(), 100, out)
             }
             if (target.exists()) target.delete()
             tmp.renameTo(target)
+        }
+    }
+
+    private fun saveOrigMinDim(context: Context, normKey: String, origMinDim: Int) {
+        origMinDimCache.put(normKey, origMinDim)
+        runCatching {
+            val f = dimSidecarFile(context, normKey)
+            f.parentFile?.mkdirs()
+            f.writeText(origMinDim.toString())
         }
     }
 
@@ -965,9 +1328,18 @@ object NowPlayingArtworkProcessor {
     private fun normalizeKey(key: String): String =
         key.replace("content://media/external_primary/", "content://media/external/")
 
-    private fun cacheFile(context: Context, folder: String, key: String): File {
+    private fun hashKey(key: String): String {
         val md = MessageDigest.getInstance("SHA-256").digest(key.toByteArray())
-        val hex = md.take(16).joinToString("") { "%02x".format(it) }
-        return File(File(context.filesDir, folder), "$hex.jpg")
+        return md.take(16).joinToString("") { "%02x".format(it) }
+    }
+
+    private fun dimSidecarFile(context: Context, key: String): File {
+        val hex = hashKey(key)
+        return File(File(context.filesDir, CROPPED_CACHE_FOLDER), "$hex.dim")
+    }
+
+    private fun losslessCacheFile(context: Context, folder: String, key: String): File {
+        val hex = hashKey(key)
+        return File(File(context.filesDir, folder), "$hex.${AlbumArtCache.losslessFileExtension()}")
     }
 }

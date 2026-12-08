@@ -67,12 +67,13 @@ import androidx.compose.ui.unit.sp
 import androidx.media3.common.Player
 import com.example.data.model.AudioTrack
 import com.example.playback.PlayerUiState
+import com.example.playback.UpNextState
 import com.example.ui.components.SongInfoDialog
 import com.example.ui.nowplaying.NowPlayingSpring
 import com.example.ui.theme.InterFontFamily
 import com.example.ui.theme.LocalReducedMotion
 import com.example.ui.theme.MotionTokens
-import com.example.ui.theme.NowPlayingThemeTokens
+import com.example.ui.theme.EncordeThemeTokens
 import com.example.ui.theme.PulseRadius
 import com.example.ui.theme.PulseSignatureGlowBackdrop
 import com.example.ui.theme.PulseSpace
@@ -96,7 +97,7 @@ internal fun OnceMarqueeTitleText(
     isForeground: Boolean,
     modifier: Modifier = Modifier
 ) {
-    val npTokens = NowPlayingThemeTokens
+    val npTokens = EncordeThemeTokens
     val style = textStyle
     val textMeasurer = rememberTextMeasurer()
     val density = LocalDensity.current
@@ -197,6 +198,7 @@ internal fun ShuffleControlButton(
     active: Boolean,
     activeColor: Color,
     secondaryColor: Color,
+    testTag: String = "now_playing_shuffle",
     onClick: () -> Unit
 ) {
     val reducedMotion = LocalReducedMotion.current
@@ -235,11 +237,11 @@ internal fun ShuffleControlButton(
                 .size(48.dp)
                 .minimumInteractiveComponentSize()
                 .pressScale()
-                .testTag("now_playing_shuffle")
+                .testTag(testTag)
         ) {
             Icon(
                 imageVector = Icons.Rounded.Shuffle,
-                contentDescription = "Shuffle",
+                contentDescription = if (active) "Shuffle on" else "Shuffle off",
                 tint = tint,
                 modifier = Modifier
                     .size(24.dp)
@@ -248,7 +250,7 @@ internal fun ShuffleControlButton(
         }
         Box(
             modifier = Modifier
-                .size(4.dp)
+                .size(5.dp)
                 .graphicsLayer {
                     scaleX = dotScale
                     scaleY = dotScale
@@ -267,6 +269,7 @@ internal fun RepeatControlButton(
     badgeBgColor: Color,
     badgeTextColor: Color,
     secondaryColor: Color,
+    testTag: String = "now_playing_repeat",
     onClick: () -> Unit
 ) {
     val reducedMotion = LocalReducedMotion.current
@@ -306,6 +309,12 @@ internal fun RepeatControlButton(
         label = "repeat_one_badge"
     )
 
+    val repeatDesc = when (repeatMode) {
+        Player.REPEAT_MODE_ALL -> "Repeat all"
+        Player.REPEAT_MODE_ONE -> "Repeat one"
+        else -> "Repeat off"
+    }
+
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         IconButton(
             onClick = onClick,
@@ -313,7 +322,7 @@ internal fun RepeatControlButton(
                 .size(48.dp)
                 .minimumInteractiveComponentSize()
                 .pressScale()
-                .testTag("now_playing_repeat")
+                .testTag(testTag)
         ) {
             Box(
                 modifier = Modifier.size(28.dp),
@@ -321,7 +330,7 @@ internal fun RepeatControlButton(
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Repeat,
-                    contentDescription = "Repeat mode",
+                    contentDescription = repeatDesc,
                     tint = tint,
                     modifier = Modifier
                         .size(24.dp)
@@ -354,7 +363,7 @@ internal fun RepeatControlButton(
         }
         Box(
             modifier = Modifier
-                .size(4.dp)
+                .size(5.dp)
                 .graphicsLayer {
                     scaleX = dotScale
                     scaleY = dotScale
@@ -439,6 +448,12 @@ internal fun BouncingEqualizerIcon(
 internal fun NowPlayingDialogs(
     track: AudioTrack,
     playerState: PlayerUiState,
+    upNextState: UpNextState,
+    playCount: Int = 0,
+    lastPlayedAtMs: Long = 0L,
+    fileLocation: String? = null,
+    shuffleEnabled: Boolean,
+    repeatMode: Int,
     showQueueSheet: Boolean,
     showSleepTimerSheet: Boolean,
     showSongInfoDialog: Boolean,
@@ -448,18 +463,25 @@ internal fun NowPlayingDialogs(
     onSelectQueueIndex: (Int) -> Unit,
     onMoveQueueItem: (Int, Int) -> Unit,
     onRemoveQueueIndex: (Int) -> Unit,
+    onToggleShuffle: () -> Unit,
+    onCycleRepeat: () -> Unit,
     onSetSleepTimerMinutes: (Int?) -> Unit,
     onSetSleepTimerEndOfTrack: () -> Unit
 ) {
-    val npTokens = NowPlayingThemeTokens
+    val npTokens = EncordeThemeTokens
 
     if (showQueueSheet) {
         QueueBottomSheet(
             playerState = playerState,
+            orderedUpNext = upNextState.orderedUpNext,
+            shuffleEnabled = shuffleEnabled,
+            repeatMode = repeatMode,
             onDismiss = onDismissQueue,
             onSelectIndex = onSelectQueueIndex,
             onMoveItem = onMoveQueueItem,
-            onRemoveIndex = onRemoveQueueIndex
+            onRemoveIndex = onRemoveQueueIndex,
+            onToggleShuffle = onToggleShuffle,
+            onCycleRepeat = onCycleRepeat
         )
     }
 
@@ -536,6 +558,9 @@ internal fun NowPlayingDialogs(
     if (showSongInfoDialog) {
         SongInfoDialog(
             track = track,
+            playCount = playCount,
+            lastPlayedAtMs = lastPlayedAtMs,
+            fileLocation = fileLocation,
             onDismiss = onDismissSongInfo
         )
     }

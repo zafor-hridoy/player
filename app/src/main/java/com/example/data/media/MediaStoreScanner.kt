@@ -9,23 +9,43 @@ import android.os.Build
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import com.example.data.local.ImportedTrackEntity
+import com.example.data.local.SongEntity
 import com.example.data.model.AudioTrack
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 data class ScanResult(
     val tracks: List<AudioTrack>,
-    val allFolders: Set<String>
+    val songEntities: List<SongEntity> = emptyList(),
+    val allFolders: Set<String>,
+    val excludedUris: Set<String> = emptySet()
 )
 
 class MediaStoreScanner(private val context: Context) {
 
-    suspend fun scanDeviceAudio(excludedFolders: Set<String> = emptySet()): ScanResult = withContext(Dispatchers.IO) {
-        val tracks = mutableListOf<AudioTrack>()
+    private data class RawMediaRow(
+        val id: Long,
+        val contentUri: String,
+        val rawTitle: String,
+        val rawArtist: String,
+        val album: String,
+        val folderName: String,
+        val mimeType: String,
+        val durationMs: Long,
+        val sizeBytes: Long,
+        val albumArtUri: String?,
+        val dateAddedSec: Long,
+        val relativePath: String
+    )
+
+    suspend fun scanDeviceAudio(
+        excludedFolders: Set<String> = MessagingAudioFilter.DEFAULT_EXCLUDED_FOLDERS_SET,
+        hideMessagingAudio: Boolean = true,
+        onProgressCount: ((Int) -> Unit)? = null
+    ): ScanResult = withContext(Dispatchers.IO) {
+        val rawRows = mutableListOf<RawMediaRow>()
         val allFolders = linkedSetOf<String>()
-        val normalizedExclusions = excludedFolders
-            .map { it.trim().trim('/').replace('\\', '/') }
-            .filter { it.isNotEmpty() }
+        val excludedUris = linkedSetOf<String>()
 
         val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
@@ -43,8 +63,15 @@ class MediaStoreScanner(private val context: Context) {
             MediaStore.Audio.Media.SIZE,
             MediaStore.Audio.Media.MIME_TYPE,
             MediaStore.Audio.Media.DATE_ADDED,
-            MediaStore.Audio.Media.DISPLAY_NAME
+            MediaStore.Audio.Media.DISPLAY_NAME,
+            MediaStore.Audio.Media.IS_MUSIC,
+            MediaStore.Audio.Media.IS_NOTIFICATION,
+            MediaStore.Audio.Media.IS_ALARM,
+            MediaStore.Audio.Media.IS_RINGTONE
         ).apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(MediaStore.Audio.Media.IS_RECORDING)
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 add(MediaStore.Audio.Media.RELATIVE_PATH)
                 add(MediaStore.Audio.Media.BUCKET_DISPLAY_NAME)
@@ -54,13 +81,10 @@ class MediaStoreScanner(private val context: Context) {
             }
         }.toTypedArray()
 
-        // Capture all MP3s and music files across the entire device (including Download, WhatsApp, Music, etc.)
-        val baseSelection = "(${MediaStore.Audio.Media.MIME_TYPE} LIKE 'audio/%' OR ${MediaStore.Audio.Media.IS_MUSIC} != 0)"
-        val selection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            "$baseSelection AND ${MediaStore.Audio.Media.IS_PENDING} = 0"
-        } else {
-            baseSelection
-        }
+        val selection = MessagingAudioFilter.buildMediaStoreSelection(
+            hideMessagingAudio = hideMessagingAudio,
+            sdkInt = Build.VERSION.SDK_INT
+        )
         val sortOrder = "${MediaStore.Audio.Media.DATE_ADDED} DESC"
 
         runCatching {
@@ -81,6 +105,13 @@ class MediaStoreScanner(private val context: Context) {
                 val mimeCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.MIME_TYPE)
                 val dateCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATE_ADDED)
                 val displayCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DISPLAY_NAME)
+                val isMusicCol = cursor.getColumnIndex(MediaStore.Audio.Media.IS_MUSIC)
+                val isNotificationCol = cursor.getColumnIndex(MediaStore.Audio.Media.IS_NOTIFICATION)
+                val isAlarmCol = cursor.getColumnIndex(MediaStore.Audio.Media.IS_ALARM)
+                val isRingtoneCol = cursor.getColumnIndex(MediaStore.Audio.Media.IS_RINGTONE)
+                val isRecordingCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    cursor.getColumnIndex(MediaStore.Audio.Media.IS_RECORDING)
+                } else -1
 
                 val relPathCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     cursor.getColumnIndex(MediaStore.Audio.Media.RELATIVE_PATH)
@@ -102,18 +133,23 @@ class MediaStoreScanner(private val context: Context) {
                     val mime = cursor.getString(mimeCol) ?: "audio/mpeg"
                     val displayName = cursor.getString(displayCol) ?: ""
 
-                    // Filter out tiny empty stubs and ultra-short UI notification sounds (<3s) unless newly added
                     if (sizeBytes <= 0L) continue
-                    if (durationMs in 1L..2999L && !displayName.endsWith(".mp3", ignoreCase = true)) continue
-
-                    val rawTitle = cursor.getString(titleCol).orEmpty().trim()
-                    val title = rawTitle.ifEmpty {
-                        displayName.substringBeforeLast('.').ifEmpty { "Unknown Track" }
+                    if (hideMessagingAudio && durationMs in 1L..2999L && !displayName.endsWith(".mp3", ignoreCase = true)) {
+                        continue
                     }
-                    val artistRaw = cursor.getString(artistCol).orEmpty().trim()
-                    val artist = if (artistRaw.isEmpty() || artistRaw == "<unknown>") "Unknown Artist" else artistRaw
+
+                    val rawTitle = cursor.getString(titleCol).orEmpty().trim().ifEmpty {
+                        displayName.ifEmpty { "Unknown track" }
+                    }
+                    val artistRaw = cursor.getString(artistCol).orEmpty().trim().let {
+                        if (it.equals("<unknown>", ignoreCase = true)) "" else it
+                    }
                     val albumRaw = cursor.getString(albumCol).orEmpty().trim()
-                    val album = if (albumRaw.isEmpty() || albumRaw == "<unknown>") "Single / Unknown" else albumRaw
+                    val album = if (albumRaw.isEmpty() || albumRaw.equals("<unknown>", ignoreCase = true)) {
+                        "Single / Unknown"
+                    } else {
+                        albumRaw
+                    }
 
                     val relPath = when {
                         relPathCol >= 0 -> cursor.getString(relPathCol).orEmpty().trim().trim('/').replace('\\', '/')
@@ -131,29 +167,48 @@ class MediaStoreScanner(private val context: Context) {
 
                     allFolders.add(folderName)
 
-                    val isExcluded = normalizedExclusions.any { excl ->
-                        folderName.equals(excl, ignoreCase = true) ||
-                            relPath.equals(excl, ignoreCase = true) ||
-                            relPath.startsWith("$excl/", ignoreCase = true) ||
-                            relPath.endsWith("/$excl", ignoreCase = true)
-                    }
-                    if (isExcluded) continue
-
-                    val albumId = cursor.getLong(albumIdCol)
                     val contentUri = ContentUris.withAppendedId(
                         MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
                         id
                     ).toString()
-                    val albumArtUri = if (albumId > 0L) {
+
+                    val isMusic = if (isMusicCol >= 0) cursor.getInt(isMusicCol) != 0 else true
+                    val isNotification = if (isNotificationCol >= 0) cursor.getInt(isNotificationCol) != 0 else false
+                    val isAlarm = if (isAlarmCol >= 0) cursor.getInt(isAlarmCol) != 0 else false
+                    val isRingtone = if (isRingtoneCol >= 0) cursor.getInt(isRingtoneCol) != 0 else false
+                    val isRecording = if (isRecordingCol >= 0) cursor.getInt(isRecordingCol) != 0 else false
+
+                    val isExcluded = MessagingAudioFilter.isExcluded(
+                        candidate = AudioFilterCandidate(
+                            displayName = displayName,
+                            rawTitle = rawTitle,
+                            relativePath = relPath,
+                            folderName = folderName,
+                            isMusic = isMusic,
+                            isNotification = isNotification,
+                            isAlarm = isAlarm,
+                            isRingtone = isRingtone,
+                            isRecording = isRecording
+                        ),
+                        hideMessagingAudio = hideMessagingAudio,
+                        excludedFolders = excludedFolders
+                    )
+                    if (isExcluded) {
+                        excludedUris.add(contentUri)
+                        continue
+                    }
+
+                    val albumId = cursor.getLong(albumIdCol)
+                    val albumArtUri = if (albumId > 0L && album != "Single / Unknown") {
                         ContentUris.withAppendedId(albumArtBase, albumId).toString()
                     } else null
 
-                    tracks.add(
-                        AudioTrack(
+                    rawRows.add(
+                        RawMediaRow(
                             id = id,
                             contentUri = contentUri,
-                            title = title,
-                            artist = artist,
+                            rawTitle = rawTitle,
+                            rawArtist = artistRaw,
                             album = album,
                             folderName = folderName,
                             mimeType = mime,
@@ -164,13 +219,83 @@ class MediaStoreScanner(private val context: Context) {
                             relativePath = relPath
                         )
                     )
+                    onProgressCount?.invoke(rawRows.size)
                 }
             }
         }
-        ScanResult(tracks = tracks, allFolders = allFolders)
+
+        val knownArtists = buildSet {
+            rawRows.forEach { row ->
+                if (!TrackMetadataParser.isMissingArtist(row.rawArtist)) {
+                    add(row.rawArtist)
+                }
+            }
+        }
+
+        val rawTracks = ArrayList<AudioTrack>(rawRows.size)
+        val rawEntities = ArrayList<SongEntity>(rawRows.size)
+        rawRows.forEach { row ->
+            val parsed = TrackMetadataParser.parse(
+                rawTitle = row.rawTitle,
+                rawArtist = row.rawArtist,
+                album = row.album,
+                folderName = row.folderName,
+                knownArtists = knownArtists
+            )
+            rawTracks.add(
+                AudioTrack(
+                    id = row.id,
+                    contentUri = row.contentUri,
+                    title = parsed.title,
+                    artist = parsed.artist,
+                    album = row.album,
+                    folderName = row.folderName,
+                    mimeType = row.mimeType,
+                    durationMs = row.durationMs,
+                    sizeBytes = row.sizeBytes,
+                    albumArtUri = row.albumArtUri,
+                    dateAddedSec = row.dateAddedSec,
+                    relativePath = row.relativePath,
+                    displayTitle = parsed.title,
+                    displayArtist = parsed.artist,
+                    bitrateKbps = DuplicateSongGrouper.estimateBitrateKbps(row.sizeBytes, row.durationMs)
+                )
+            )
+            rawEntities.add(
+                SongEntity(
+                    contentUri = row.contentUri,
+                    mediaStoreId = row.id,
+                    rawTitle = row.rawTitle,
+                    rawArtist = row.rawArtist,
+                    displayTitle = parsed.title,
+                    displayArtist = parsed.artist,
+                    album = row.album,
+                    folderName = row.folderName,
+                    mimeType = row.mimeType,
+                    durationMs = row.durationMs,
+                    sizeBytes = row.sizeBytes,
+                    albumArtUri = row.albumArtUri,
+                    dateAddedSec = row.dateAddedSec,
+                    relativePath = row.relativePath,
+                    metadataVersion = TrackMetadataParser.METADATA_VERSION
+                )
+            )
+        }
+
+        val groupedTracks = DuplicateSongGrouper.assignGroupIds(rawTracks)
+        val songEntities = rawEntities.mapIndexed { idx, entity ->
+            entity.copy(groupId = groupedTracks[idx].groupId)
+        }
+
+        ScanResult(
+            tracks = groupedTracks,
+            songEntities = songEntities,
+            allFolders = allFolders,
+            excludedUris = excludedUris
+        )
     }
 
-    suspend fun extractSafTrack(uri: Uri): ImportedTrackEntity? = withContext(Dispatchers.IO) {
+    suspend fun extractSafTrack(uri: Uri): Pair<ImportedTrackEntity, SongEntity>? = withContext(Dispatchers.IO) {
         runCatching {
             try {
                 context.contentResolver.takePersistableUriPermission(
@@ -193,35 +318,63 @@ class MediaStoreScanner(private val context: Context) {
             }
 
             val retriever = MediaMetadataRetriever()
-            var title = displayName.substringBeforeLast('.')
-            var artist = "Unknown Artist"
+            var rawTitle = displayName
+            var rawArtist = ""
             var album = "Imported Audio"
             var durationMs = 0L
             try {
                 retriever.setDataSource(context, uri)
                 retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
-                    ?.takeIf { it.isNotBlank() }?.let { title = it }
+                    ?.takeIf { it.isNotBlank() }?.let { rawTitle = it }
                 retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
-                    ?.takeIf { it.isNotBlank() }?.let { artist = it }
+                    ?.takeIf { it.isNotBlank() && !it.equals("<unknown>", ignoreCase = true) }
+                    ?.let { rawArtist = it }
                 retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
-                    ?.takeIf { it.isNotBlank() }?.let { album = it }
+                    ?.takeIf { it.isNotBlank() && !it.equals("<unknown>", ignoreCase = true) }
+                    ?.let { album = it }
                 retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                     ?.toLongOrNull()?.let { durationMs = it }
             } finally {
                 runCatching { retriever.release() }
             }
 
+            val parsed = TrackMetadataParser.parse(
+                rawTitle = rawTitle,
+                rawArtist = rawArtist,
+                album = album,
+                folderName = "Imported"
+            )
             val mime = context.contentResolver.getType(uri) ?: "audio/mpeg"
-            ImportedTrackEntity(
+            val nowMs = System.currentTimeMillis()
+            val imported = ImportedTrackEntity(
                 trackUri = uri.toString(),
-                title = title,
-                artist = artist,
+                title = parsed.title,
+                artist = parsed.artist,
                 album = album,
                 folderName = "Imported",
                 durationMs = durationMs,
                 sizeBytes = sizeBytes,
-                mimeType = mime
+                mimeType = mime,
+                addedAt = nowMs
             )
+            val song = SongEntity(
+                contentUri = uri.toString(),
+                mediaStoreId = 0L,
+                rawTitle = rawTitle,
+                rawArtist = rawArtist,
+                displayTitle = parsed.title,
+                displayArtist = parsed.artist,
+                album = album,
+                folderName = "Imported",
+                mimeType = mime,
+                durationMs = durationMs,
+                sizeBytes = sizeBytes,
+                albumArtUri = null,
+                dateAddedSec = nowMs / 1000L,
+                relativePath = "",
+                metadataVersion = TrackMetadataParser.METADATA_VERSION
+            )
+            imported to song
         }.getOrNull()
     }
 }

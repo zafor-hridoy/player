@@ -10,20 +10,18 @@ data class ParsedTrackMetadata(
 )
 
 /**
- * 1B) Smart Title / Artist parser for Now Playing with memory + SharedPreferences persistence.
- * - Triggers when ID3 artist is missing/"Unknown Artist" or title has raw filename/YouTube noise.
- * - Strips "(Official Video)", "(Lyrics)", "[HD]", "| ...", file extensions, extra whitespace.
- * - Preserves "&", "ft.", "feat." as part of the artist.
- * - Side rule: if uploader/channel or a known artist from other songs matches one side, use that;
- *   otherwise default to "Title – Artist".
- * - Persists parsed result per song so it never re-runs on subsequent plays.
+ * Single deterministic metadata parser used on scan, import, download, and Room backfill.
+ * - Keeps valid ID3 title/artist intact (stripping only download/YouTube junk if present).
+ * - When ID3 artist is missing or generic ("<unknown>", "Unknown Artist"), strips file extensions,
+ *   downloader prefixes ("y2mate.com - "), leading track numbers ("01 - "), pipe suffixes, and
+ *   noise tags ("(Official Music Video)", "(Lyrics)", "[HD]", etc.), then splits Title – Artist
+ *   while preserving "&", "ft.", "feat." as part of the artist.
+ * - Falls back to "Unknown artist" when no artist can be determined.
  */
 object TrackMetadataParser {
 
-    private const val PREFS_NAME = "pulsewave_parsed_track_meta_v1"
-    private const val DELIM = "\u001F"
-
-    private val memoryCache = ConcurrentHashMap<String, ParsedTrackMetadata>()
+    const val METADATA_VERSION = 1
+    const val UNKNOWN_ARTIST = "Unknown artist"
 
     private val fileExtRegex = Regex("""\.(mp3|m4a|wav|flac|ogg|opus|aac|webm|wma|mp4)$""", RegexOption.IGNORE_CASE)
     private val pipeSuffixRegex = Regex("""\s*\|.*$""")
@@ -34,6 +32,11 @@ object TrackMetadataParser {
             """download|y2mate[^\)\]]*|explicit|clean\s+version)\s*[\)\]]""",
         RegexOption.IGNORE_CASE
     )
+    private val downloaderPrefixRegex = Regex(
+        """^(?:y2mate\.[a-z]{2,4}|yt1s\.[a-z]{2,4}|ytmp3\.[a-z]{2,4}|ssyoutube\.com|mp3juices\.cc|savefrom\.net|snaptube|tubidy)\s*[-–—_:]+\s*""",
+        RegexOption.IGNORE_CASE
+    )
+    private val leadingTrackNumberRegex = Regex("""^(?:\d{1,3}\s*[-–—.]\s*|0\d\s+(?=[A-Za-z]))""")
     private val multiSpaceRegex = Regex("""\s{2,}""")
     private val underscoreAsSpaceRegex = Regex("""(?<=\w)_(?=\w)""")
     private val genericNames = setOf(
@@ -42,106 +45,84 @@ object TrackMetadataParser {
         "unknown artist",
         "<unknown>",
         "unknown album",
+        "single / unknown",
         "various artists",
         "music",
         "download",
         "downloads",
-        "pulsewave",
+        "encorde",
         "audio",
         "songs",
+        "imported",
+        "imported audio",
+        "device storage",
         "0",
         "internal storage"
     )
 
-    fun parseOrGetCached(
-        context: Context,
-        track: AudioTrack,
-        otherTracks: List<AudioTrack> = emptyList()
+    fun parse(
+        rawTitle: String,
+        rawArtist: String = "",
+        album: String = "",
+        folderName: String = "",
+        knownArtists: Set<String> = emptySet()
     ): ParsedTrackMetadata {
-        val cacheKey = "${track.contentUri}|${track.title}|${track.artist}"
-        memoryCache[cacheKey]?.let { return it }
+        val trimmedArtist = rawArtist.trim()
+        val artistMissing = isMissingArtist(trimmedArtist)
 
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.getString(cacheKey, null)?.let { stored ->
-            val parts = stored.split(DELIM)
-            if (parts.size == 2 && parts[0].isNotBlank()) {
-                val restored = ParsedTrackMetadata(title = parts[0], artist = parts[1])
-                memoryCache[cacheKey] = restored
-                return restored
-            }
-        }
-
-        val parsed = computeParsed(track, otherTracks)
-        memoryCache[cacheKey] = parsed
-        prefs.edit()
-            .putString(cacheKey, "${parsed.title}$DELIM${parsed.artist}")
-            .apply()
-        return parsed
-    }
-
-    internal fun computeParsed(
-        track: AudioTrack,
-        otherTracks: List<AudioTrack>
-    ): ParsedTrackMetadata {
-        val rawArtist = track.artist.trim()
-        val artistMissing = isMissingArtist(rawArtist)
-
-        val cleanedRawTitle = cleanJunk(track.title)
-
-        // If ID3 artist is already real & present, keep it and only return cleaned title
         if (!artistMissing) {
-            // Strip redundant "Artist - " prefix from title if it duplicates the ID3 artist
-            val split = splitTitleArtistSides(cleanedRawTitle)
+            val cleanedTitle = cleanJunk(rawTitle, stripTrackNumber = false)
+            val split = splitTitleArtistSides(cleanedTitle)
             val finalTitle = if (split != null) {
                 val (left, right) = split
                 when {
-                    artistMatchesCandidate(rawArtist, left) -> right
-                    artistMatchesCandidate(rawArtist, right) -> left
-                    else -> cleanedRawTitle
+                    artistMatchesCandidate(trimmedArtist, left) -> right
+                    artistMatchesCandidate(trimmedArtist, right) -> left
+                    else -> cleanedTitle
                 }
             } else {
-                cleanedRawTitle
+                cleanedTitle
             }
             return ParsedTrackMetadata(
-                title = finalTitle.ifBlank { track.title.trim() },
-                artist = rawArtist
+                title = finalTitle.ifBlank { rawTitle.trim().ifBlank { "Unknown track" } },
+                artist = trimmedArtist
             )
         }
 
-        // Artist is missing / "Unknown Artist" — parse sides from cleaned title/filename
+        val cleanedRawTitle = cleanJunk(rawTitle, stripTrackNumber = true)
+
+        // Artist is missing / "Unknown artist" — parse sides from cleaned title/filename
         val split = splitTitleArtistSides(cleanedRawTitle)
         if (split == null) {
-            // Check inline "Title ft. Artist" / "Title feat. Artist" if no dash separator exists
             val featRegex = Regex("""^(.+?)\s+(?:ft\.?|feat\.?|featuring)\s+(.+)$""", RegexOption.IGNORE_CASE)
             val featMatch = featRegex.find(cleanedRawTitle)
             if (featMatch != null) {
                 return ParsedTrackMetadata(
                     title = featMatch.groupValues[1].trim().ifBlank { cleanedRawTitle },
-                    artist = featMatch.groupValues[2].trim().ifBlank { "Unknown Artist" }
+                    artist = featMatch.groupValues[2].trim().ifBlank { UNKNOWN_ARTIST }
                 )
             }
             return ParsedTrackMetadata(
-                title = cleanedRawTitle.ifBlank { track.title.trim() },
-                artist = "Unknown Artist"
+                title = cleanedRawTitle.ifBlank { rawTitle.trim().ifBlank { "Unknown track" } },
+                artist = UNKNOWN_ARTIST
             )
         }
 
         val (leftSide, rightSide) = split
 
-        // Gather known artists from other tracks in library/queue + possible uploader/channel hints
-        val knownArtists = buildSet {
-            otherTracks.forEach { other ->
-                val a = other.artist.trim()
-                if (!isMissingArtist(a)) add(a)
+        val hints = buildSet {
+            knownArtists.forEach { a ->
+                val clean = a.trim()
+                if (!isMissingArtist(clean)) add(clean)
             }
-            val albumHint = track.album.trim()
+            val albumHint = album.trim()
             if (albumHint.lowercase() !in genericNames) add(albumHint)
-            val folderHint = track.folderName.trim()
+            val folderHint = folderName.trim()
             if (folderHint.lowercase() !in genericNames) add(folderHint)
         }
 
-        val leftMatchesKnown = knownArtists.any { known -> artistMatchesCandidate(known, leftSide) }
-        val rightMatchesKnown = knownArtists.any { known -> artistMatchesCandidate(known, rightSide) }
+        val leftMatchesKnown = hints.any { known -> artistMatchesCandidate(known, leftSide) }
+        val rightMatchesKnown = hints.any { known -> artistMatchesCandidate(known, rightSide) }
 
         val (resolvedTitle, resolvedArtist) = when {
             leftMatchesKnown && !rightMatchesKnown -> rightSide to leftSide
@@ -152,11 +133,35 @@ object TrackMetadataParser {
 
         return ParsedTrackMetadata(
             title = resolvedTitle.trim().ifBlank { cleanedRawTitle },
-            artist = resolvedArtist.trim().ifBlank { "Unknown Artist" }
+            artist = resolvedArtist.trim().ifBlank { UNKNOWN_ARTIST }
         )
     }
 
-    private fun isMissingArtist(artist: String): Boolean {
+    fun parse(
+        track: AudioTrack,
+        otherTracks: List<AudioTrack> = emptyList()
+    ): ParsedTrackMetadata {
+        val knownArtists = buildSet {
+            otherTracks.forEach { other ->
+                val a = other.artist.trim()
+                if (!isMissingArtist(a)) add(a)
+            }
+        }
+        return parse(
+            rawTitle = track.title,
+            rawArtist = track.artist,
+            album = track.album,
+            folderName = track.folderName,
+            knownArtists = knownArtists
+        )
+    }
+
+    fun computeParsed(
+        track: AudioTrack,
+        otherTracks: List<AudioTrack> = emptyList()
+    ): ParsedTrackMetadata = parse(track, otherTracks)
+
+    fun isMissingArtist(artist: String): Boolean {
         val norm = artist.trim().lowercase()
         return norm.isEmpty() ||
             norm == "unknown artist" ||
@@ -165,21 +170,22 @@ object TrackMetadataParser {
             norm == "various artists"
     }
 
-    private fun cleanJunk(raw: String): String {
+    private fun cleanJunk(raw: String, stripTrackNumber: Boolean): String {
         var s = raw.trim()
         s = fileExtRegex.replace(s, "")
-        // Replace underscores with spaces only when there are no spaces (raw filenames)
         if (!s.contains(' ') && s.contains('_')) {
             s = underscoreAsSpaceRegex.replace(s, " ")
         }
+        s = downloaderPrefixRegex.replace(s, "")
+        if (stripTrackNumber) {
+            s = leadingTrackNumberRegex.replace(s, "")
+        }
         s = pipeSuffixRegex.replace(s, "")
-        // Run noise tag stripping iteratively in case multiple tags exist e.g. "(Official Video) [HD]"
         var prev: String
         do {
             prev = s
             s = noiseTagRegex.replace(s, "")
         } while (s != prev)
-        // Strip empty leftover parentheses/brackets
         s = s.replace(Regex("""\s*[\(\[]\s*[\)\]]"""), "")
         s = multiSpaceRegex.replace(s, " ").trim()
         return s.trim('-', '–', '—', ' ')

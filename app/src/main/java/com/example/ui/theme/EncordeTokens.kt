@@ -18,7 +18,7 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.dp
 
 /**
- * Single source of truth for PulseWave visual design tokens.
+ * Single source of truth for Encorde visual design tokens.
  * LIGHT — "Paper" (warm, quiet, monochrome)
  * DARK  — "Night Glass" (obsidian depth, floating translucent glass, top aurora glow)
  */
@@ -51,6 +51,7 @@ object DarkTokens {
     val textTertiary = Color(0xFF6E6880)
     val accent = Color(0xFFB98CFF)
     val accentCool = Color(0xFFA9C8FF)
+    val noArtFallbackAccent = Color(0xFF8FB4FF)
     val onAccent = Color(0xFF160B24)
     val danger = Color(0xFFFF8A8A)
     val success = Color(0xFF7FE0B4)
@@ -64,7 +65,7 @@ internal object ThemeInternalColors {
 }
 
 @Immutable
-data class PulseTokens(
+data class EncordeTokens(
     val isDark: Boolean,
     val canvas: Color,
     val bg: Color,
@@ -106,7 +107,7 @@ data class PulseTokens(
     fun compositeOverCanvas(layer: Color = surface): Color = layer.compositeOver(canvas)
 }
 
-val LightPulseTokens = PulseTokens(
+val LightEncordeTokens = EncordeTokens(
     isDark = false,
     canvas = LightTokens.canvas,
     bg = LightTokens.canvas,
@@ -145,7 +146,7 @@ val LightPulseTokens = PulseTokens(
     fadeMaskOpaque = ThemeInternalColors.OpaqueMask
 )
 
-val DarkPulseTokens = PulseTokens(
+val DarkEncordeTokens = EncordeTokens(
     isDark = true,
     canvas = DarkTokens.canvas,
     bg = DarkTokens.canvas,
@@ -183,6 +184,7 @@ val DarkPulseTokens = PulseTokens(
     transparent = ThemeInternalColors.Transparent,
     fadeMaskOpaque = ThemeInternalColors.OpaqueMask
 )
+
 
 /** Shape & 4dp grid spacing constants. */
 object PulseSpace {
@@ -237,7 +239,6 @@ object PulseBackdropRenderer {
         deepColor: Color = DarkTokens.glowDeep
     ): ImageBitmap? {
         if (widthPx <= 0 || heightPx <= 0) return null
-        // Scale down to a smooth 1/2-res buffer capped cleanly for fast single-pass bitmap creation
         val w = (widthPx / 2).coerceIn(180, 720)
         val h = ((w.toFloat() / widthPx.toFloat()) * heightPx.toFloat()).toInt().coerceIn(220, 1440)
         val key = GlowBitmapKey(
@@ -312,7 +313,6 @@ object PulseBackdropRenderer {
         for (i in pixels.indices) {
             seed = seed * 1664525 + 1013904223
             val v = (seed ushr 24) and 0xFF
-            // Subtle deterministic 0..8 (~3% max opacity) monochrome paper grain
             val alpha = ((v * 8) / 255).coerceIn(0, 8)
             pixels[i] = (alpha shl 24) or inkRgb
         }

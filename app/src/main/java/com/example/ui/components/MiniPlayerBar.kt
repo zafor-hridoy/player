@@ -65,7 +65,7 @@ import com.example.ui.nowplaying.CookieShape
 import com.example.ui.theme.LocalReducedMotion
 import com.example.ui.theme.MotionTokens
 import com.example.ui.theme.PulseRadius
-import com.example.ui.theme.PulseThemeTokens
+import com.example.ui.theme.EncordeThemeTokens
 import com.example.ui.theme.PulseType
 import com.example.ui.theme.pressScale
 import com.example.ui.theme.ribbonBrush
@@ -94,7 +94,7 @@ fun MiniPlayerBar(
     modifier: Modifier = Modifier
 ) {
     val track = playerState.currentTrack ?: return
-    val tokens = PulseThemeTokens
+    val tokens = EncordeThemeTokens
     val reducedMotion = LocalReducedMotion.current
     val haptic = LocalHapticFeedback.current
 
@@ -168,7 +168,9 @@ fun MiniPlayerBar(
                     .clip(shape)
                     .then(
                         if (tokens.isDark) {
-                            Modifier.border(1.dp, tokens.glassBorder, shape)
+                            Modifier
+                                .background(tokens.canvas.copy(alpha = 0.84f), shape)
+                                .border(1.dp, tokens.glassBorder, shape)
                         } else Modifier
                     )
                     .pointerInput(track.contentUri) {
@@ -216,7 +218,7 @@ fun MiniPlayerBar(
                     .clickable(onClick = onExpand)
                     .testTag("mini_player_bar"),
                 shape = shape,
-                color = if (tokens.isDark) tokens.menuSurface else tokens.surfaceRaised,
+                color = if (tokens.isDark) tokens.glass else tokens.surfaceRaised,
                 tonalElevation = 0.dp,
                 shadowElevation = 0.dp
             ) {
@@ -256,7 +258,7 @@ fun MiniPlayerBar(
                                     size = 44.dp,
                                     cornerRadius = PulseRadius.Thumb,
                                     trackUri = activeTrack.contentUri,
-                                    title = activeTrack.title,
+                                    title = activeTrack.displayTitle,
                                     preferCropped = true,
                                     clipShape = cookieThumbShape,
                                     modifier = Modifier.sharedElement(
@@ -268,7 +270,7 @@ fun MiniPlayerBar(
                                 Spacer(modifier = Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = activeTrack.title,
+                                        text = activeTrack.displayTitle,
                                         style = PulseType.bodyStrong,
                                         color = tokens.textPrimary,
                                         maxLines = 1,
@@ -286,7 +288,7 @@ fun MiniPlayerBar(
                                             )
                                     )
                                     Text(
-                                        text = activeTrack.artist,
+                                        text = activeTrack.displayArtist,
                                         style = PulseType.caption,
                                         color = tokens.textSecondary,
                                         maxLines = 1,
@@ -307,7 +309,7 @@ fun MiniPlayerBar(
                                 onTogglePlay()
                             },
                             modifier = Modifier
-                                .minimumInteractiveComponentSize()
+                                .size(48.dp)
                                 .pressScale()
                                 .sharedBounds(
                                     sharedContentState = rememberSharedContentState(key = "player_play_btn"),
@@ -319,7 +321,7 @@ fun MiniPlayerBar(
                             MorphingPlayPauseIcon(
                                 isPlaying = playerState.isPlaying,
                                 tint = tokens.textPrimary,
-                                size = 22.dp
+                                size = 24.dp
                             )
                         }
 
@@ -329,7 +331,7 @@ fun MiniPlayerBar(
                                 onNext()
                             },
                             modifier = Modifier
-                                .minimumInteractiveComponentSize()
+                                .size(48.dp)
                                 .pressScale()
                                 .testTag("mini_player_next")
                         ) {
@@ -342,14 +344,16 @@ fun MiniPlayerBar(
                         }
                     }
 
-                    // 2dp bottom progress line clipped inside the 22dp card radius
+                    // 2dp bottom progress line inset 16dp horizontally inside the clipped 22dp shape
                     MiniPlayerProgressLine(
                         playbackPositionFlow = playbackPositionFlow,
                         durationMs = playerState.durationMs,
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .fillMaxWidth()
+                            .padding(horizontal = 16.dp)
                             .height(2.dp)
+                            .testTag("mini_player_progress")
                     )
                 }
             }
@@ -363,7 +367,7 @@ private fun MiniPlayerProgressLine(
     durationMs: Long,
     modifier: Modifier = Modifier
 ) {
-    val tokens = PulseThemeTokens
+    val tokens = EncordeThemeTokens
     val positionMs by playbackPositionFlow.collectAsStateWithLifecycle()
     val fraction = if (durationMs > 0L) {
         (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)

@@ -1,17 +1,26 @@
 package com.example
 
 import android.Manifest
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.AnimatorSet
+import android.animation.ObjectAnimator
+import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
+import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -19,6 +28,7 @@ import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -45,25 +55,35 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Equalizer
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -72,7 +92,10 @@ import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -95,39 +118,59 @@ import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import android.view.animation.PathInterpolator
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.data.local.SortDirection
+import com.example.data.local.SortField
 import com.example.data.local.SortTabKey
+import com.example.data.local.TabSortOrder
+import com.example.data.media.DeletePromptMode
+import com.example.data.media.DeleteRequestResult
 import com.example.data.model.AudioTrack
+import com.example.data.model.AutoPlaylistKind
 import com.example.playback.PlaybackService
 import com.example.ui.AppDestination
 import com.example.ui.LibraryTab
 import com.example.ui.MainViewModel
+import com.example.ui.brand.EncordeWordmark
 import com.example.ui.components.AddToPlaylistDialog
+import com.example.ui.components.CopiesBottomSheet
 import com.example.ui.components.CreatePlaylistDialog
+import com.example.ui.components.DeleteConfirmDialog
 import com.example.ui.components.MiniPlayerBar
 import com.example.ui.components.PulseSidebarDrawer
 import com.example.ui.components.PulseSnackbarOverlay
-import com.example.ui.components.PulseSplashIntro
 import com.example.ui.components.SongInfoDialog
+import com.example.ui.components.TopBarScrollBorder
 import com.example.ui.components.TrackActionsBottomSheet
-import com.example.ui.nowplaying.MiniRibbonIndicator
+import androidx.paging.compose.collectAsLazyPagingItems
 import com.example.ui.screens.AlbumsTabContent
+import com.example.ui.screens.ArtistDetailScreen
 import com.example.ui.screens.EqualizerBottomSheet
 import com.example.ui.screens.FavoritesScreen
 import com.example.ui.screens.FoldersTabContent
+import com.example.ui.screens.HistoryScreen
 import com.example.ui.screens.NowPlayingSheet
+import com.example.ui.screens.PermissionFlowHost
 import com.example.ui.screens.PlaylistsTabContent
 import com.example.ui.screens.PortalDownloaderScreen
+import com.example.ui.screens.SearchScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.SongsTabContent
+import com.example.ui.screens.SortMenuButton
+import com.example.ui.screens.rememberPermissionFlowController
 import com.example.ui.theme.AppThemeMode
 import com.example.ui.theme.DarkTokens
 import com.example.ui.theme.LightTokens
@@ -136,10 +179,11 @@ import com.example.ui.theme.MotionTokens
 import com.example.ui.theme.PulseRadius
 import com.example.ui.theme.PulseSignatureGlowBackdrop
 import com.example.ui.theme.PulseSpace
-import com.example.ui.theme.PulseThemeTokens
+import com.example.ui.theme.EncordeThemeTokens
 import com.example.ui.theme.PulseType
 import com.example.ui.theme.PulseWaveTheme
 import com.example.ui.theme.pressScale
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlin.math.hypot
@@ -147,9 +191,54 @@ import kotlin.math.hypot
 class MainActivity : ComponentActivity() {
 
     private val openNowPlayingFromNotif = MutableStateFlow(false)
+    @Volatile
+    private var libraryReady: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        val splashScreen = installSplashScreen()
+        val launchTimeMs = SystemClock.uptimeMillis()
         super.onCreate(savedInstanceState)
+
+        splashScreen.setKeepOnScreenCondition {
+            !libraryReady && (SystemClock.uptimeMillis() - launchTimeMs) < 1200L
+        }
+        splashScreen.setOnExitAnimationListener { provider ->
+            val animatorScale = runCatching {
+                Settings.Global.getFloat(
+                    contentResolver,
+                    Settings.Global.ANIMATOR_DURATION_SCALE,
+                    1f
+                )
+            }.getOrDefault(1f)
+            if (animatorScale == 0f) {
+                provider.remove()
+                return@setOnExitAnimationListener
+            }
+            val animators = mutableListOf<Animator>()
+            val splashView = provider.view
+            animators += ObjectAnimator.ofFloat(splashView, View.ALPHA, 1f, 0f)
+            runCatching { provider.iconView }.getOrNull()?.let { iconView ->
+                animators += ObjectAnimator.ofFloat(iconView, View.SCALE_X, 1f, 1.3f)
+                animators += ObjectAnimator.ofFloat(iconView, View.SCALE_Y, 1f, 1.3f)
+                animators += ObjectAnimator.ofFloat(iconView, View.ALPHA, 1f, 0f)
+            }
+            AnimatorSet().apply {
+                playTogether(animators)
+                duration = 320L
+                interpolator = PathInterpolator(0.4f, 0f, 0.2f, 1f)
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
+                        provider.remove()
+                    }
+
+                    override fun onAnimationCancel(animation: Animator) {
+                        provider.remove()
+                    }
+                })
+                start()
+            }
+        }
+
         enableEdgeToEdge()
         if (intent?.getBooleanExtra(PlaybackService.EXTRA_OPEN_NOW_PLAYING, false) == true) {
             openNowPlayingFromNotif.value = true
@@ -163,7 +252,8 @@ class MainActivity : ComponentActivity() {
                 PulseWaveRoot(
                     viewModel = viewModel,
                     openNowPlayingRequest = openNowPlayingRequest,
-                    onConsumeOpenNowPlayingRequest = { openNowPlayingFromNotif.value = false }
+                    onConsumeOpenNowPlayingRequest = { openNowPlayingFromNotif.value = false },
+                    onLibraryReady = { libraryReady = true }
                 )
             }
         }
@@ -184,43 +274,120 @@ private data class TrackMenuContext(
     val extraAction: (() -> Unit)? = null
 )
 
+private data class PendingIntentSenderDelete(
+    val tracks: List<AudioTrack>,
+    val mode: DeletePromptMode,
+    val remainingTracks: List<AudioTrack> = emptyList()
+)
+
 @OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
 private fun PulseWaveRoot(
     viewModel: MainViewModel,
     openNowPlayingRequest: Boolean,
-    onConsumeOpenNowPlayingRequest: () -> Unit
+    onConsumeOpenNowPlayingRequest: () -> Unit,
+    onLibraryReady: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
-    val tokens = PulseThemeTokens
+    val tokens = EncordeThemeTokens
     val reducedMotion = LocalReducedMotion.current
     val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
 
     val libraryState by viewModel.libraryState.collectAsStateWithLifecycle()
     val playerState by viewModel.playerState.collectAsStateWithLifecycle()
     val eqState by viewModel.equalizerState.collectAsStateWithLifecycle()
-    val customPresets by viewModel.customEqPresets.collectAsStateWithLifecycle()
     val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
     val destination by viewModel.currentDestination.collectAsStateWithLifecycle()
     val isEqSheetOpen by viewModel.isEqualizerSheetOpen.collectAsStateWithLifecycle()
     val requestedAlbumName by viewModel.requestedAlbumName.collectAsStateWithLifecycle()
+    val requestedFolderName by viewModel.requestedFolderName.collectAsStateWithLifecycle()
+    val requestedPlaylistId by viewModel.requestedPlaylistId.collectAsStateWithLifecycle()
+    val requestedAutoPlaylistKind by viewModel.requestedAutoPlaylistKind.collectAsStateWithLifecycle()
+    val requestedArtistName by viewModel.requestedArtistName.collectAsStateWithLifecycle()
     val prefs by viewModel.preferences.collectAsStateWithLifecycle()
     val hasLoadedPrefs by viewModel.hasLoadedPreferences.collectAsStateWithLifecycle()
     val downloadTasks by viewModel.downloadTasks.collectAsStateWithLifecycle()
     val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
+    val hiddenTracks by viewModel.hiddenTracks.collectAsStateWithLifecycle()
+    val selectedTrackUris by viewModel.selectedTrackUris.collectAsStateWithLifecycle()
+    val pendingDeleteTracks by viewModel.pendingDeleteTracks.collectAsStateWithLifecycle()
+    val searchResults by viewModel.searchResults.collectAsStateWithLifecycle()
+    val searchFilter by viewModel.searchFilter.collectAsStateWithLifecycle()
+    val weeklyHistorySummary by viewModel.weeklyHistorySummary.collectAsStateWithLifecycle()
+    val historyPagingItems = viewModel.historyPagingFlow.collectAsLazyPagingItems()
 
-    var showSplash by remember { mutableStateOf(true) }
+    LaunchedEffect(hasLoadedPrefs, libraryState.isScanning, libraryState.hasAudioPermission) {
+        if (hasLoadedPrefs && (!libraryState.isScanning || !libraryState.hasAudioPermission)) {
+            onLibraryReady()
+        }
+    }
+
+    val rootEntrance = remember { Animatable(if (reducedMotion) 1f else 0f) }
+    LaunchedEffect(reducedMotion) {
+        if (reducedMotion) {
+            rootEntrance.snapTo(1f)
+        } else {
+            rootEntrance.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing)
+            )
+        }
+    }
+
     var isSearchVisible by remember { mutableStateOf(false) }
+    var isSearchScrolled by remember { mutableStateOf(false) }
     var isSettingsOpen by remember { mutableStateOf(false) }
     var isNowPlayingExpanded by remember { mutableStateOf(false) }
     var hasTriggeredNotifPromptThisSession by remember { mutableStateOf(false) }
     var trackMenuContext by remember { mutableStateOf<TrackMenuContext?>(null) }
+    var copiesSheetGroupId by remember { mutableStateOf<String?>(null) }
     var songInfoTrack by remember { mutableStateOf<AudioTrack?>(null) }
-    var trackForPlaylistDialog by remember { mutableStateOf<AudioTrack?>(null) }
+    var tracksForPlaylistDialog by remember { mutableStateOf<List<AudioTrack>>(emptyList()) }
     var showCreatePlaylistForTrack by remember { mutableStateOf(false) }
+
+    // Hoisted per-tab scroll states so positions persist across tab and destination switches
+    val songsListState = rememberLazyListState()
+    val playlistsListState = rememberLazyListState()
+    val albumsGridState = rememberLazyGridState()
+    val foldersListState = rememberLazyListState()
+    var playlistsScrollTopTrigger by remember { mutableIntStateOf(0) }
+    var albumsScrollTopTrigger by remember { mutableIntStateOf(0) }
+    var foldersScrollTopTrigger by remember { mutableIntStateOf(0) }
+    val activeLibraryScrolled by remember {
+        derivedStateOf {
+            when (selectedTab) {
+                LibraryTab.SONGS ->
+                    songsListState.firstVisibleItemIndex > 0 || songsListState.firstVisibleItemScrollOffset > 0
+                LibraryTab.PLAYLISTS ->
+                    playlistsListState.firstVisibleItemIndex > 0 || playlistsListState.firstVisibleItemScrollOffset > 0
+                LibraryTab.ALBUMS ->
+                    albumsGridState.firstVisibleItemIndex > 0 || albumsGridState.firstVisibleItemScrollOffset > 0
+                LibraryTab.FOLDERS ->
+                    foldersListState.firstVisibleItemIndex > 0 || foldersListState.firstVisibleItemScrollOffset > 0
+            }
+        }
+    }
+
+    // Section 10: Active system delete/trash IntentSender & API <= 28 write permission state
+    var activeDeleteRequest by remember { mutableStateOf<PendingIntentSenderDelete?>(null) }
+    var pendingLegacyWriteTracks by remember { mutableStateOf<List<AudioTrack>>(emptyList()) }
+
+    // Section 12: Predictive back progress values (0f..1f)
+    var settingsBackProgress by remember { mutableFloatStateOf(0f) }
+    var artistBackProgress by remember { mutableFloatStateOf(0f) }
+
+    val selectionMode = selectedTrackUris.isNotEmpty()
+    LaunchedEffect(isSearchVisible, selectionMode) {
+        if (!isSearchVisible || selectionMode) {
+            isSearchScrolled = false
+        }
+    }
+    val sharedAxisSlidePx = remember(density) { with(density) { 30.dp.toPx().toInt() } }
 
     // Theme circular reveal state (450ms emphasized expanding from tap point)
     var revealOrigin by remember { mutableStateOf(Offset.Zero) }
@@ -231,6 +398,9 @@ private fun PulseWaveRoot(
         AppThemeMode.DARK -> true
         AppThemeMode.LIGHT -> false
         AppThemeMode.SYSTEM -> systemDark
+    }
+    LaunchedEffect(isCurrentlyDark) {
+        viewModel.playbackController.setDarkTheme(isCurrentlyDark)
     }
 
     fun switchThemeWithReveal(nextMode: AppThemeMode, origin: Offset) {
@@ -257,7 +427,7 @@ private fun PulseWaveRoot(
     LaunchedEffect(openNowPlayingRequest, playerState.currentTrack) {
         if (openNowPlayingRequest && playerState.currentTrack != null) {
             isNowPlayingExpanded = true
-            showSplash = false
+            onLibraryReady()
             onConsumeOpenNowPlayingRequest()
         }
     }
@@ -268,11 +438,23 @@ private fun PulseWaveRoot(
         Manifest.permission.READ_EXTERNAL_STORAGE
     }
 
+    val initialAudioGranted = remember {
+        ContextCompat.checkSelfPermission(context, audioPermission) == PackageManager.PERMISSION_GRANTED
+    }
+    val permissionController = rememberPermissionFlowController(initialGranted = initialAudioGranted)
+
     val audioPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         val audioGranted = granted ||
             ContextCompat.checkSelfPermission(context, audioPermission) == PackageManager.PERMISSION_GRANTED
+        val shouldShowRationale = (context as? Activity)?.let { activity ->
+            ActivityCompat.shouldShowRequestPermissionRationale(activity, audioPermission)
+        } ?: false
+        permissionController.onPermissionResult(
+            granted = audioGranted,
+            shouldShowRationale = shouldShowRationale
+        )
         viewModel.onPermissionUpdated(audioGranted)
     }
 
@@ -291,8 +473,101 @@ private fun PulseWaveRoot(
         viewModel.importAudioFiles(uris)
     }
 
+    // Section 10b: Untrash Undo launcher (API 30+)
+    val untrashLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { activityResult ->
+        if (activityResult.resultCode == Activity.RESULT_OK) {
+            viewModel.onUntrashSucceeded()
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.untrashIntentEvents.collect { sender ->
+            runCatching {
+                untrashLauncher.launch(IntentSenderRequest.Builder(sender).build())
+            }
+        }
+    }
+
+    // Helper declared via lateinit holder to dispatch DeleteRequestResult cleanly
+    lateinit var handleDeleteResult: (DeleteRequestResult) -> Unit
+
+    val deleteIntentSenderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { activityResult ->
+        val req = activeDeleteRequest
+        activeDeleteRequest = null
+        if (req != null) {
+            val next = viewModel.onDeviceDeleteIntentResult(
+                resultCode = activityResult.resultCode,
+                tracks = req.tracks,
+                mode = req.mode,
+                remainingTracks = req.remainingTracks
+            )
+            handleDeleteResult(next)
+        }
+    }
+
+    val legacyWritePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val tracks = pendingLegacyWriteTracks
+        pendingLegacyWriteTracks = emptyList()
+        if (granted && tracks.isNotEmpty()) {
+            handleDeleteResult(viewModel.beginDeviceDelete(tracks))
+        } else if (!granted && tracks.isNotEmpty()) {
+            viewModel.onDeviceDeleteCancelled()
+        }
+    }
+
+    handleDeleteResult = { result ->
+        when (result) {
+            is DeleteRequestResult.LaunchIntentSender -> {
+                activeDeleteRequest = PendingIntentSenderDelete(
+                    tracks = result.tracks,
+                    mode = result.mode,
+                    remainingTracks = result.remainingTracksAfterCurrent
+                )
+                runCatching {
+                    deleteIntentSenderLauncher.launch(
+                        IntentSenderRequest.Builder(result.intentSender).build()
+                    )
+                }.onFailure {
+                    activeDeleteRequest = null
+                    viewModel.onDeviceDeleteFailed(result.tracks.firstOrNull()?.title ?: "song")
+                }
+            }
+            is DeleteRequestResult.RequestLegacyWritePermission -> {
+                pendingLegacyWriteTracks = result.tracks
+                legacyWritePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            }
+            is DeleteRequestResult.Completed -> {
+                viewModel.commitDeletedTracks(
+                    deletedTracks = result.deletedTracks,
+                    canUndoTrash = result.canUndoTrash,
+                    failedTrack = result.failedTrack
+                )
+            }
+            DeleteRequestResult.Cancelled -> {
+                viewModel.onDeviceDeleteCancelled()
+            }
+            is DeleteRequestResult.Failed -> {
+                viewModel.onDeviceDeleteFailed(result.failedTitle)
+            }
+        }
+    }
+
     fun requestAudioPermission() {
         audioPermissionLauncher.launch(audioPermission)
+    }
+
+    fun openAppSettings() {
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", context.packageName, null)
+        )
+        runCatching { context.startActivity(intent) }
     }
 
     val currentHasAudioPermission by rememberUpdatedState(libraryState.hasAudioPermission)
@@ -302,6 +577,7 @@ private fun PulseWaveRoot(
             if (event == Lifecycle.Event.ON_RESUME) {
                 val granted = ContextCompat.checkSelfPermission(context, audioPermission) ==
                     PackageManager.PERMISSION_GRANTED
+                permissionController.onResumePermissionCheck(granted)
                 if (granted != currentHasAudioPermission) {
                     viewModel.onPermissionUpdated(granted)
                 }
@@ -316,11 +592,7 @@ private fun PulseWaveRoot(
     LaunchedEffect(Unit) {
         val audioGranted = ContextCompat.checkSelfPermission(context, audioPermission) ==
             PackageManager.PERMISSION_GRANTED
-        if (audioGranted) {
-            viewModel.onPermissionUpdated(true)
-        } else {
-            requestAudioPermission()
-        }
+        viewModel.onPermissionUpdated(audioGranted)
     }
 
     // Request POST_NOTIFICATIONS on Android 13+ the first time the user plays a song (not at launch)
@@ -351,10 +623,21 @@ private fun PulseWaveRoot(
         }
     }
 
-    if (isSearchVisible && !drawerState.isOpen && !isNowPlayingExpanded && !isSettingsOpen && destination == AppDestination.LIBRARY) {
+    if (selectionMode) {
         BackHandler {
-            viewModel.setSearchQuery("")
-            isSearchVisible = false
+            viewModel.clearSelection()
+        }
+    }
+
+    if (isSearchVisible && !drawerState.isOpen && !isNowPlayingExpanded && !isSettingsOpen && requestedArtistName == null && destination == AppDestination.LIBRARY) {
+        PredictiveBackHandler { progressFlow ->
+            try {
+                progressFlow.collect { }
+                keyboardController?.hide()
+                viewModel.setSearchQuery("")
+                isSearchVisible = false
+            } catch (_: CancellationException) {
+            }
         }
     }
 
@@ -365,15 +648,35 @@ private fun PulseWaveRoot(
     }
 
     val hasMiniPlayer = playerState.currentTrack != null && !isNowPlayingExpanded
+    val isDrawerShowing = drawerState.isOpen || drawerState.targetValue == DrawerValue.Open
+    val showMiniPlayer = hasMiniPlayer && !isDrawerShowing
 
-    SharedTransitionLayout(modifier = Modifier.fillMaxSize()) {
+    SharedTransitionLayout(
+        modifier = Modifier
+            .fillMaxSize()
+            .graphicsLayer {
+                val p = rootEntrance.value
+                alpha = p
+                val s = 0.97f + 0.03f * p
+                scaleX = s
+                scaleY = s
+            }
+    ) {
         val sharedScope = this
 
         Box(modifier = Modifier.fillMaxSize()) {
+            PermissionFlowHost(
+                controller = permissionController,
+                hasAudioPermission = libraryState.hasAudioPermission,
+                isScanning = libraryState.isScanning,
+                discoveredSongCount = maxOf(libraryState.scanProgressCount, libraryState.allTracks.size),
+                onRequestPermission = { requestAudioPermission() },
+                onOpenSettings = { openAppSettings() }
+            ) {
             ModalNavigationDrawer(
                 drawerState = drawerState,
                 scrimColor = tokens.scrim,
-                gesturesEnabled = destination == AppDestination.LIBRARY && !isNowPlayingExpanded && !isSettingsOpen && !showSplash,
+                gesturesEnabled = destination == AppDestination.LIBRARY && !isNowPlayingExpanded && !isSettingsOpen && requestedArtistName == null && !selectionMode,
                 drawerContent = {
                     PulseSidebarDrawer(
                         isOpen = drawerState.isOpen,
@@ -384,18 +687,22 @@ private fun PulseWaveRoot(
                         themeMode = prefs.themeMode,
                         totalTracksCount = libraryState.allTracks.size,
                         favoritesCount = libraryState.favoriteTracks.size,
+                        recentlyPlayedTracks = libraryState.recentlyPlayedTracks,
+                        hasMiniPlayer = hasMiniPlayer,
                         onSelectDestination = { dest ->
+                            // Section 12: Close drawer and navigate simultaneously
                             isSettingsOpen = false
+                            viewModel.clearRequestedArtist()
                             viewModel.navigateTo(dest)
                             scope.launch { drawerState.close() }
                         },
                         onOpenEqualizer = {
-                            scope.launch { drawerState.close() }
                             viewModel.openEqualizerSheet()
+                            scope.launch { drawerState.close() }
                         },
                         onOpenSettings = {
-                            scope.launch { drawerState.close() }
                             isSettingsOpen = true
+                            scope.launch { drawerState.close() }
                         },
                         onRescanLibrary = {
                             viewModel.refreshLibrary(announceResult = true)
@@ -405,12 +712,27 @@ private fun PulseWaveRoot(
                             scope.launch { drawerState.close() }
                             safImportLauncher.launch(arrayOf("audio/*"))
                         },
+                        onPlayRecentTrack = { track ->
+                            viewModel.playTrack(
+                                track = track,
+                                queue = libraryState.recentlyPlayedTracks.ifEmpty { listOf(track) },
+                                sourceLabel = "Recently played"
+                            )
+                            scope.launch { drawerState.close() }
+                        },
+                        onSeeAllRecentlyPlayed = {
+                            isSettingsOpen = false
+                            viewModel.clearRequestedArtist()
+                            viewModel.navigateTo(AppDestination.HISTORY)
+                            scope.launch { drawerState.close() }
+                        },
                         onSelectTheme = { mode, tapOrigin ->
                             switchThemeWithReveal(mode, tapOrigin)
                         }
                     )
                 }
             ) {
+                Box(modifier = Modifier.fillMaxSize()) {
                 Scaffold(
                     containerColor = tokens.canvas
                 ) { innerPadding ->
@@ -422,6 +744,7 @@ private fun PulseWaveRoot(
                         if (tokens.isDark) {
                             PulseSignatureGlowBackdrop()
                         }
+                        // Section 12: Shared-axis X (30dp slide + fade, 240ms FastOutSlowInEasing), reversed on back
                         AnimatedContent(
                             targetState = destination,
                             transitionSpec = {
@@ -429,8 +752,15 @@ private fun PulseWaveRoot(
                                     fadeIn(tween(MotionTokens.ReducedFade)) togetherWith
                                         fadeOut(tween(MotionTokens.ReducedFade))
                                 } else {
-                                    fadeIn(MotionTokens.standardTween(MotionTokens.Base)) togetherWith
-                                        fadeOut(MotionTokens.exitTween(MotionTokens.Base))
+                                    val isBackToLibrary = targetState == AppDestination.LIBRARY
+                                    val enterOffset = if (isBackToLibrary) -sharedAxisSlidePx else sharedAxisSlidePx
+                                    val exitOffset = if (isBackToLibrary) sharedAxisSlidePx else -sharedAxisSlidePx
+                                    val spec = tween<Int>(durationMillis = 240, easing = FastOutSlowInEasing)
+                                    val fadeSpec = tween<Float>(durationMillis = 240, easing = FastOutSlowInEasing)
+                                    (slideInHorizontally(animationSpec = tween(240, easing = FastOutSlowInEasing)) { enterOffset } +
+                                        fadeIn(animationSpec = fadeSpec)) togetherWith
+                                        (slideOutHorizontally(animationSpec = tween(240, easing = FastOutSlowInEasing)) { exitOffset } +
+                                            fadeOut(animationSpec = fadeSpec))
                                 }
                             },
                             modifier = Modifier
@@ -456,7 +786,7 @@ private fun PulseWaveRoot(
                                                 animationSpec = if (reducedMotion) {
                                                     tween(MotionTokens.ReducedFade)
                                                 } else {
-                                                    MotionTokens.tabSpringSpec()
+                                                    tween(durationMillis = 180, easing = FastOutSlowInEasing)
                                                 }
                                             )
                                         }
@@ -468,148 +798,307 @@ private fun PulseWaveRoot(
                                         }
                                     }
 
+                                    val selectedTracks = remember(selectedTrackUris, libraryState.allTracks) {
+                                        libraryState.allTracks.filter { it.contentUri in selectedTrackUris }
+                                    }
+
                                     Column(modifier = Modifier.fillMaxSize()) {
-                                        // Top Bar (Hamburger morphs to back arrow when drawer open; Search expands in place)
-                                        LibraryTopBar(
-                                            isDrawerOpen = drawerState.isOpen,
-                                            isSearchVisible = isSearchVisible,
-                                            searchQuery = libraryState.searchQuery,
-                                            isCurrentlyDark = isCurrentlyDark,
-                                            isPlaying = playerState.isPlaying,
-                                            eqEnabled = eqState.isEnabled,
-                                            onOpenDrawer = { scope.launch { drawerState.open() } },
-                                            onSearchQueryChange = viewModel::setSearchQuery,
-                                            onOpenSearch = { isSearchVisible = true },
-                                            onCloseSearch = {
-                                                viewModel.setSearchQuery("")
-                                                isSearchVisible = false
+                                        // Contextual multi-select bar OR standard LibraryTopBar
+                                        AnimatedContent(
+                                            targetState = selectionMode,
+                                            transitionSpec = {
+                                                val dur = if (reducedMotion) MotionTokens.ReducedFade else 180
+                                                fadeIn(tween(dur)) togetherWith fadeOut(tween(dur))
                                             },
-                                            onToggleTheme = { origin ->
-                                                switchThemeWithReveal(
-                                                    if (isCurrentlyDark) AppThemeMode.LIGHT else AppThemeMode.DARK,
-                                                    origin
+                                            label = "topbar_selection_switch"
+                                        ) { inSelectionMode ->
+                                            if (inSelectionMode) {
+                                                SelectionTopBar(
+                                                    selectedCount = selectedTrackUris.size,
+                                                    onClose = { viewModel.clearSelection() },
+                                                    onAddToPlaylist = {
+                                                        tracksForPlaylistDialog = selectedTracks
+                                                    },
+                                                    onRemoveFromLibrary = {
+                                                        viewModel.removeTracksFromLibrary(selectedTracks)
+                                                    },
+                                                    onDeleteFromDevice = {
+                                                        viewModel.requestDeleteConfirmation(selectedTracks)
+                                                    },
+                                                    onSelectAll = {
+                                                        viewModel.selectAllTracks(libraryState.filteredTracks)
+                                                    }
                                                 )
-                                            },
-                                            onOpenNowPlayingOrEq = {
-                                                if (playerState.currentTrack != null) {
-                                                    isNowPlayingExpanded = true
-                                                } else {
-                                                    viewModel.openEqualizerSheet()
+                                            } else {
+                                                val activeSortTabKey = when (selectedTab) {
+                                                    LibraryTab.SONGS -> SortTabKey.SONGS
+                                                    LibraryTab.PLAYLISTS -> SortTabKey.PLAYLISTS
+                                                    LibraryTab.ALBUMS -> SortTabKey.ALBUMS
+                                                    LibraryTab.FOLDERS -> SortTabKey.FOLDERS
                                                 }
-                                            },
-                                            onOpenEqualizer = { viewModel.openEqualizerSheet() }
-                                        )
-
-                                        // Sliding Pill Tab Bar (accent 16% behind active label, follows swipe smoothly)
-                                        SlidingPillTabRow(
-                                            tabs = tabs,
-                                            currentPage = pagerState.currentPage,
-                                            pageOffsetFraction = pagerState.currentPageOffsetFraction,
-                                            onSelectTab = { tab ->
-                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                viewModel.selectTab(tab)
-                                            }
-                                        )
-
-                                        HorizontalPager(
-                                            state = pagerState,
-                                            modifier = Modifier.weight(1f)
-                                        ) { page ->
-                                            when (tabs[page]) {
-                                                LibraryTab.SONGS -> SongsTabContent(
-                                                    libraryState = libraryState,
-                                                    sortOrder = prefs.songsSort,
-                                                    onChangeSort = { field, dir ->
-                                                        viewModel.setSortForTab(SortTabKey.SONGS, field, dir)
+                                                LibraryTopBar(
+                                                    isDrawerOpen = drawerState.isOpen,
+                                                    isSearchVisible = isSearchVisible,
+                                                    searchQuery = libraryState.searchQuery,
+                                                    isCurrentlyDark = isCurrentlyDark,
+                                                    hasCurrentTrack = playerState.currentTrack != null,
+                                                    eqEnabled = eqState.isEnabled,
+                                                    currentSort = prefs.sortForTab(activeSortTabKey),
+                                                    onSelectSort = { field, dir ->
+                                                        viewModel.setSortForTab(activeSortTabKey, field, dir)
                                                     },
-                                                    currentTrackUri = playerState.currentTrack?.contentUri,
-                                                    isPlaying = playerState.isPlaying,
-                                                    hasMiniPlayer = hasMiniPlayer,
-                                                    isSearchActive = isSearchVisible,
-                                                    onPlayTrack = viewModel::playTrack,
-                                                    onPlayAll = { tracks ->
-                                                        viewModel.playAllTracks(tracks, "Songs")
+                                                    onOpenDrawer = { scope.launch { drawerState.open() } },
+                                                    onSearchQueryChange = viewModel::setSearchQuery,
+                                                    onSubmitSearch = {
+                                                        keyboardController?.hide()
+                                                        viewModel.addRecentSearch(libraryState.searchQuery)
                                                     },
-                                                    onShuffleAll = { tracks ->
-                                                        viewModel.shuffleTracks(tracks, "Songs")
+                                                    onOpenSearch = { isSearchVisible = true },
+                                                    onCloseSearch = {
+                                                        keyboardController?.hide()
+                                                        viewModel.setSearchQuery("")
+                                                        isSearchVisible = false
                                                     },
-                                                    onToggleFavorite = viewModel::toggleFavorite,
-                                                    onOpenTrackMenu = { track ->
-                                                        trackMenuContext = TrackMenuContext(track)
-                                                    },
-                                                    onGrantPermission = { requestAudioPermission() },
-                                                    onOpenSettings = {
-                                                        val intent = Intent(
-                                                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                                            Uri.fromParts("package", context.packageName, null)
+                                                    onToggleTheme = { origin ->
+                                                        switchThemeWithReveal(
+                                                            if (isCurrentlyDark) AppThemeMode.LIGHT else AppThemeMode.DARK,
+                                                            origin
                                                         )
-                                                        context.startActivity(intent)
                                                     },
-                                                    onImportFiles = { safImportLauncher.launch(arrayOf("audio/*")) },
-                                                    onOpenDownloader = { viewModel.navigateTo(AppDestination.PORTAL_DOWNLOADER) }
+                                                    onOpenNowPlaying = {
+                                                        if (playerState.currentTrack != null) {
+                                                            isNowPlayingExpanded = true
+                                                        }
+                                                    },
+                                                    onOpenEqualizer = { viewModel.openEqualizerSheet() },
+                                                    onOpenSettings = { isSettingsOpen = true }
                                                 )
+                                            }
+                                        }
 
-                                                LibraryTab.PLAYLISTS -> PlaylistsTabContent(
-                                                    playlists = libraryState.playlists,
-                                                    autoPlaylists = libraryState.autoPlaylists,
-                                                    sortOrder = prefs.playlistsSort,
-                                                    onChangeSort = { field, dir ->
-                                                        viewModel.setSortForTab(SortTabKey.PLAYLISTS, field, dir)
-                                                    },
+                                        if (isSearchVisible && !selectionMode) {
+                                            TopBarScrollBorder(isScrolled = isSearchScrolled)
+                                        }
+
+                                        // Section 11: Library fades out, SearchScreen fades in (220ms); back/close reverses
+                                        AnimatedContent(
+                                            targetState = isSearchVisible && !selectionMode,
+                                            transitionSpec = {
+                                                val dur = if (reducedMotion) MotionTokens.ReducedFade else 220
+                                                fadeIn(tween(dur, easing = FastOutSlowInEasing)) togetherWith
+                                                    fadeOut(tween(dur, easing = FastOutSlowInEasing))
+                                            },
+                                            modifier = Modifier.weight(1f),
+                                            label = "library_search_fade"
+                                        ) { showingSearch ->
+                                            if (showingSearch) {
+                                                SearchScreen(
+                                                    query = libraryState.searchQuery,
+                                                    results = searchResults,
+                                                    activeFilter = searchFilter,
+                                                    recentSearches = prefs.recentSearches,
+                                                    recentlyPlayedTracks = libraryState.recentlyPlayedTracks,
                                                     currentTrackUri = playerState.currentTrack?.contentUri,
                                                     isPlaying = playerState.isPlaying,
                                                     hasMiniPlayer = hasMiniPlayer,
-                                                    onCreatePlaylist = viewModel::createPlaylist,
-                                                    onRenamePlaylist = viewModel::renamePlaylist,
-                                                    onDeletePlaylist = viewModel::deletePlaylistWithUndo,
-                                                    onRemoveTrackFromPlaylist = viewModel::removeTrackFromPlaylist,
-                                                    onReorderPlaylistTracks = viewModel::reorderPlaylistTracks,
-                                                    onPlayTrack = viewModel::playTrack,
-                                                    onPlayAllTracks = viewModel::playAllTracks,
-                                                    onShuffleTracks = viewModel::shuffleTracks,
-                                                    onToggleFavorite = viewModel::toggleFavorite,
-                                                    onOpenTrackMenu = { track, extraLabel, extraAction ->
-                                                        trackMenuContext = TrackMenuContext(track, extraLabel, extraAction)
-                                                    }
-                                                )
-
-                                                LibraryTab.ALBUMS -> AlbumsTabContent(
-                                                    albums = libraryState.albums,
-                                                    sortOrder = prefs.albumsSort,
-                                                    onChangeSort = { field, dir ->
-                                                        viewModel.setSortForTab(SortTabKey.ALBUMS, field, dir)
+                                                    onSelectFilter = viewModel::setSearchFilter,
+                                                    onSelectRecentSearch = { recent ->
+                                                        viewModel.setSearchQuery(recent)
                                                     },
-                                                    requestedAlbumName = requestedAlbumName,
-                                                    onClearRequestedAlbum = viewModel::clearRequestedAlbum,
-                                                    currentTrackUri = playerState.currentTrack?.contentUri,
-                                                    isPlaying = playerState.isPlaying,
-                                                    hasMiniPlayer = hasMiniPlayer,
-                                                    onPlayTrack = viewModel::playTrack,
-                                                    onPlayAllTracks = viewModel::playAllTracks,
-                                                    onShuffleTracks = viewModel::shuffleTracks,
-                                                    onToggleFavorite = viewModel::toggleFavorite,
+                                                    onRemoveRecentSearch = viewModel::removeRecentSearch,
+                                                    onClearRecentSearches = viewModel::clearRecentSearches,
+                                                    onPlaySongFromSearch = { track, queue ->
+                                                        viewModel.addRecentSearch(libraryState.searchQuery)
+                                                        viewModel.playTrack(track, queue, "Search")
+                                                    },
+                                                    onPlayRecentTrack = { track ->
+                                                        viewModel.playTrack(
+                                                            track,
+                                                            libraryState.recentlyPlayedTracks.ifEmpty { listOf(track) },
+                                                            "Recently played"
+                                                        )
+                                                    },
                                                     onOpenTrackMenu = { track ->
                                                         trackMenuContext = TrackMenuContext(track)
-                                                    }
-                                                )
-
-                                                LibraryTab.FOLDERS -> FoldersTabContent(
-                                                    folders = libraryState.folders,
-                                                    sortOrder = prefs.foldersSort,
-                                                    onChangeSort = { field, dir ->
-                                                        viewModel.setSortForTab(SortTabKey.FOLDERS, field, dir)
                                                     },
-                                                    currentTrackUri = playerState.currentTrack?.contentUri,
-                                                    isPlaying = playerState.isPlaying,
-                                                    hasMiniPlayer = hasMiniPlayer,
-                                                    onPlayTrack = viewModel::playTrack,
-                                                    onPlayAllTracks = viewModel::playAllTracks,
-                                                    onShuffleTracks = viewModel::shuffleTracks,
-                                                    onToggleFavorite = viewModel::toggleFavorite,
-                                                    onOpenTrackMenu = { track ->
-                                                        trackMenuContext = TrackMenuContext(track)
-                                                    }
+                                                    onOpenArtist = { artist ->
+                                                        viewModel.addRecentSearch(libraryState.searchQuery)
+                                                        viewModel.openArtistDetail(artist.name)
+                                                    },
+                                                    onOpenAlbum = { album ->
+                                                        viewModel.addRecentSearch(libraryState.searchQuery)
+                                                        isSearchVisible = false
+                                                        viewModel.setSearchQuery("")
+                                                        viewModel.openAlbumFromTrack(album.name)
+                                                    },
+                                                    onOpenFolder = { folder ->
+                                                        viewModel.addRecentSearch(libraryState.searchQuery)
+                                                        isSearchVisible = false
+                                                        viewModel.setSearchQuery("")
+                                                        viewModel.openFolderFromSearch(folder.folderName)
+                                                    },
+                                                    onOpenPlaylist = { playlist ->
+                                                        viewModel.addRecentSearch(libraryState.searchQuery)
+                                                        isSearchVisible = false
+                                                        viewModel.setSearchQuery("")
+                                                        viewModel.openPlaylistFromSearch(playlist.id)
+                                                    },
+                                                    onRescanAudio = {
+                                                        viewModel.refreshLibrary(announceResult = true)
+                                                    },
+                                                    onScrolledChanged = { isSearchScrolled = it }
                                                 )
+                                            } else {
+                                                Column(modifier = Modifier.fillMaxSize()) {
+                                                    // Sliding Pill Tab Bar
+                                                    SlidingPillTabRow(
+                                                        tabs = tabs,
+                                                        currentPage = pagerState.currentPage,
+                                                        pageOffsetFraction = pagerState.currentPageOffsetFraction,
+                                                        onSelectTab = { tab ->
+                                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                            if (tab != selectedTab) {
+                                                                viewModel.selectTab(tab)
+                                                            } else {
+                                                                when (tab) {
+                                                                    LibraryTab.SONGS -> scope.launch {
+                                                                        songsListState.animateScrollToItem(0)
+                                                                    }
+                                                                    LibraryTab.PLAYLISTS -> playlistsScrollTopTrigger++
+                                                                    LibraryTab.ALBUMS -> albumsScrollTopTrigger++
+                                                                    LibraryTab.FOLDERS -> foldersScrollTopTrigger++
+                                                                }
+                                                            }
+                                                        }
+                                                    )
+                                                    TopBarScrollBorder(isScrolled = activeLibraryScrolled)
+
+                                                    // Section 12: HorizontalPager with beyondViewportPageCount = 1
+                                                    HorizontalPager(
+                                                        state = pagerState,
+                                                        beyondViewportPageCount = 1,
+                                                        modifier = Modifier.weight(1f)
+                                                    ) { page ->
+                                                        when (tabs[page]) {
+                                                            LibraryTab.SONGS -> SongsTabContent(
+                                                                libraryState = libraryState,
+                                                                sortOrder = prefs.songsSort,
+                                                                onChangeSort = { field, dir ->
+                                                                    viewModel.setSortForTab(SortTabKey.SONGS, field, dir)
+                                                                },
+                                                                currentTrackUri = playerState.currentTrack?.contentUri,
+                                                                isPlaying = playerState.isPlaying,
+                                                                hasMiniPlayer = hasMiniPlayer,
+                                                                isSearchActive = false,
+                                                                selectionMode = selectionMode,
+                                                                selectedTrackUris = selectedTrackUris,
+                                                                onLongPressTrack = { track ->
+                                                                    viewModel.startSelection(track.contentUri)
+                                                                },
+                                                                onToggleSelectTrack = { track ->
+                                                                    viewModel.toggleTrackSelection(track.contentUri)
+                                                                },
+                                                                onPlayTrack = viewModel::playTrack,
+                                                                onPlayAll = { tracks ->
+                                                                    viewModel.playAllTracks(tracks, "Songs")
+                                                                },
+                                                                onShuffleAll = { tracks ->
+                                                                    viewModel.shuffleTracks(tracks, "Songs")
+                                                                },
+                                                                onToggleFavorite = viewModel::toggleFavorite,
+                                                                onOpenTrackMenu = { track ->
+                                                                    trackMenuContext = TrackMenuContext(track)
+                                                                },
+                                                                onGrantPermission = { requestAudioPermission() },
+                                                                onOpenSettings = {
+                                                                    val intent = Intent(
+                                                                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                                                        Uri.fromParts("package", context.packageName, null)
+                                                                    )
+                                                                    context.startActivity(intent)
+                                                                },
+                                                                onImportFiles = { safImportLauncher.launch(arrayOf("audio/*")) },
+                                                                onOpenDownloader = { viewModel.navigateTo(AppDestination.PORTAL_DOWNLOADER) },
+                                                                listState = songsListState
+                                                            )
+
+                                                            LibraryTab.PLAYLISTS -> PlaylistsTabContent(
+                                                                playlists = libraryState.playlists,
+                                                                autoPlaylists = libraryState.autoPlaylists,
+                                                                playCountByUri = libraryState.playCountByUri,
+                                                                sortOrder = prefs.playlistsSort,
+                                                                onChangeSort = { field, dir ->
+                                                                    viewModel.setSortForTab(SortTabKey.PLAYLISTS, field, dir)
+                                                                },
+                                                                requestedPlaylistId = requestedPlaylistId,
+                                                                onClearRequestedPlaylist = viewModel::clearRequestedPlaylist,
+                                                                requestedAutoPlaylistKind = requestedAutoPlaylistKind,
+                                                                onClearRequestedAutoPlaylist = viewModel::clearRequestedAutoPlaylist,
+                                                                currentTrackUri = playerState.currentTrack?.contentUri,
+                                                                isPlaying = playerState.isPlaying,
+                                                                hasMiniPlayer = hasMiniPlayer,
+                                                                onCreatePlaylist = viewModel::createPlaylist,
+                                                                onRenamePlaylist = viewModel::renamePlaylist,
+                                                                onDeletePlaylist = viewModel::deletePlaylistWithUndo,
+                                                                onRemoveTrackFromPlaylist = viewModel::removeTrackFromPlaylist,
+                                                                onReorderPlaylistTracks = viewModel::reorderPlaylistTracks,
+                                                                onPlayTrack = viewModel::playTrack,
+                                                                onPlayAllTracks = viewModel::playAllTracks,
+                                                                onShuffleTracks = viewModel::shuffleTracks,
+                                                                onToggleFavorite = viewModel::toggleFavorite,
+                                                                onOpenTrackMenu = { track, extraLabel, extraAction ->
+                                                                    trackMenuContext = TrackMenuContext(track, extraLabel, extraAction)
+                                                                },
+                                                                listState = playlistsListState,
+                                                                scrollToTopTrigger = playlistsScrollTopTrigger
+                                                            )
+
+                                                            LibraryTab.ALBUMS -> AlbumsTabContent(
+                                                                albums = libraryState.albums,
+                                                                sortOrder = prefs.albumsSort,
+                                                                onChangeSort = { field, dir ->
+                                                                    viewModel.setSortForTab(SortTabKey.ALBUMS, field, dir)
+                                                                },
+                                                                requestedAlbumName = requestedAlbumName,
+                                                                onClearRequestedAlbum = viewModel::clearRequestedAlbum,
+                                                                currentTrackUri = playerState.currentTrack?.contentUri,
+                                                                isPlaying = playerState.isPlaying,
+                                                                hasMiniPlayer = hasMiniPlayer,
+                                                                onPlayTrack = viewModel::playTrack,
+                                                                onPlayAllTracks = viewModel::playAllTracks,
+                                                                onShuffleTracks = viewModel::shuffleTracks,
+                                                                onToggleFavorite = viewModel::toggleFavorite,
+                                                                onOpenTrackMenu = { track ->
+                                                                    trackMenuContext = TrackMenuContext(track)
+                                                                },
+                                                                gridState = albumsGridState,
+                                                                scrollToTopTrigger = albumsScrollTopTrigger
+                                                            )
+
+                                                            LibraryTab.FOLDERS -> FoldersTabContent(
+                                                                folders = libraryState.folders,
+                                                                sortOrder = prefs.foldersSort,
+                                                                onChangeSort = { field, dir ->
+                                                                    viewModel.setSortForTab(SortTabKey.FOLDERS, field, dir)
+                                                                },
+                                                                requestedFolderName = requestedFolderName,
+                                                                onClearRequestedFolder = viewModel::clearRequestedFolder,
+                                                                currentTrackUri = playerState.currentTrack?.contentUri,
+                                                                isPlaying = playerState.isPlaying,
+                                                                hasMiniPlayer = hasMiniPlayer,
+                                                                onPlayTrack = viewModel::playTrack,
+                                                                onPlayAllTracks = viewModel::playAllTracks,
+                                                                onShuffleTracks = viewModel::shuffleTracks,
+                                                                onToggleFavorite = viewModel::toggleFavorite,
+                                                                onOpenTrackMenu = { track ->
+                                                                    trackMenuContext = TrackMenuContext(track)
+                                                                },
+                                                                listState = foldersListState,
+                                                                scrollToTopTrigger = foldersScrollTopTrigger
+                                                            )
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -639,66 +1128,178 @@ private fun PulseWaveRoot(
                                         trackMenuContext = TrackMenuContext(track)
                                     }
                                 )
+
+                                AppDestination.HISTORY -> HistoryScreen(
+                                    historyItems = historyPagingItems,
+                                    weeklySummary = weeklyHistorySummary,
+                                    currentTrackUri = playerState.currentTrack?.contentUri,
+                                    hasMiniPlayer = hasMiniPlayer,
+                                    onBack = { viewModel.navigateTo(AppDestination.LIBRARY) },
+                                    onPlayTrack = { track ->
+                                        val queue = libraryState.allTracks.ifEmpty { listOf(track) }
+                                        viewModel.playTrack(track, queue, sourceLabel = "History")
+                                    },
+                                    onOpenTrackMenu = { track ->
+                                        val freshTrack = libraryState.allTracks.firstOrNull {
+                                            it.contentUri == track.contentUri
+                                        } ?: track
+                                        trackMenuContext = TrackMenuContext(freshTrack)
+                                    },
+                                    onShuffleAll = {
+                                        viewModel.shuffleTracks(
+                                            libraryState.filteredTracks.ifEmpty { libraryState.allTracks },
+                                            "Songs"
+                                        )
+                                    },
+                                    onClearHistory = {
+                                        viewModel.clearListeningHistory()
+                                    }
+                                )
                             }
                         }
                     }
                 }
+
+            // Artist Detail Screen (shared-axis X 240ms + PredictiveBackHandler)
+            AnimatedVisibility(
+                visible = requestedArtistName != null,
+                enter = if (reducedMotion) {
+                    fadeIn(tween(MotionTokens.ReducedFade))
+                } else {
+                    slideInHorizontally(
+                        animationSpec = tween(240, easing = FastOutSlowInEasing),
+                        initialOffsetX = { sharedAxisSlidePx }
+                    ) + fadeIn(tween(240, easing = FastOutSlowInEasing))
+                },
+                exit = if (reducedMotion) {
+                    fadeOut(tween(MotionTokens.ReducedFade))
+                } else {
+                    slideOutHorizontally(
+                        animationSpec = tween(240, easing = FastOutSlowInEasing),
+                        targetOffsetX = { sharedAxisSlidePx }
+                    ) + fadeOut(tween(240, easing = FastOutSlowInEasing))
+                }
+            ) {
+                requestedArtistName?.let { artist ->
+                    PredictiveBackHandler { progressFlow ->
+                        try {
+                            progressFlow.collect { event ->
+                                artistBackProgress = event.progress
+                            }
+                            artistBackProgress = 0f
+                            viewModel.clearRequestedArtist()
+                        } catch (_: CancellationException) {
+                            artistBackProgress = 0f
+                        }
+                    }
+                    val artistTracks = remember(artist, libraryState.allTracks) {
+                        libraryState.allTracks.filter { it.artist.equals(artist, ignoreCase = true) }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                translationX = artistBackProgress * sharedAxisSlidePx * 2f
+                                alpha = 1f - (artistBackProgress * 0.25f)
+                            }
+                    ) {
+                        ArtistDetailScreen(
+                            artistName = artist,
+                            tracks = artistTracks,
+                            currentTrackUri = playerState.currentTrack?.contentUri,
+                            isPlaying = playerState.isPlaying,
+                            hasMiniPlayer = hasMiniPlayer,
+                            onBack = { viewModel.clearRequestedArtist() },
+                            onPlayTrack = viewModel::playTrack,
+                            onPlayAll = viewModel::playAllTracks,
+                            onShuffle = viewModel::shuffleTracks,
+                            onToggleFavorite = viewModel::toggleFavorite,
+                            onOpenTrackMenu = { track -> trackMenuContext = TrackMenuContext(track) }
+                        )
+                    }
+                }
             }
 
-            // Settings Screen (slides in from right 380ms emphasized; Back slides it out)
+            // Settings Screen (shared-axis X 240ms + PredictiveBackHandler)
             AnimatedVisibility(
                 visible = isSettingsOpen,
                 enter = if (reducedMotion) {
                     fadeIn(tween(MotionTokens.ReducedFade))
                 } else {
                     slideInHorizontally(
-                        animationSpec = MotionTokens.emphasizedTween(MotionTokens.Slow),
-                        initialOffsetX = { it }
-                    ) + fadeIn(MotionTokens.standardTween(MotionTokens.Base))
+                        animationSpec = tween(240, easing = FastOutSlowInEasing),
+                        initialOffsetX = { sharedAxisSlidePx }
+                    ) + fadeIn(tween(240, easing = FastOutSlowInEasing))
                 },
                 exit = if (reducedMotion) {
                     fadeOut(tween(MotionTokens.ReducedFade))
                 } else {
                     slideOutHorizontally(
-                        animationSpec = MotionTokens.emphasizedTween(MotionTokens.Slow),
-                        targetOffsetX = { it }
-                    ) + fadeOut(MotionTokens.exitTween(MotionTokens.Base))
+                        animationSpec = tween(240, easing = FastOutSlowInEasing),
+                        targetOffsetX = { sharedAxisSlidePx }
+                    ) + fadeOut(tween(240, easing = FastOutSlowInEasing))
                 }
             ) {
-                SettingsScreen(
-                    preferences = prefs,
-                    discoveredFolders = libraryState.discoveredFolders,
-                    hasMiniPlayer = hasMiniPlayer,
-                    onBack = { isSettingsOpen = false },
-                    onCrossfadeChange = viewModel::setCrossfadeSeconds,
-                    onEvenOutVolumeChange = viewModel::setEvenOutVolume,
-                    onHideShortAudioChange = viewModel::setHideShortAudio,
-                    onAddExcludedFolder = viewModel::addExcludedFolder,
-                    onRemoveExcludedFolder = viewModel::removeExcludedFolder,
-                    onRescanLibrary = {
-                        viewModel.refreshLibrary(forceLibraryUpdatedMessage = true)
+                PredictiveBackHandler { progressFlow ->
+                    try {
+                        progressFlow.collect { event ->
+                            settingsBackProgress = event.progress
+                        }
+                        settingsBackProgress = 0f
+                        isSettingsOpen = false
+                    } catch (_: CancellationException) {
+                        settingsBackProgress = 0f
                     }
-                )
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            translationX = settingsBackProgress * sharedAxisSlidePx * 2f
+                            alpha = 1f - (settingsBackProgress * 0.25f)
+                        }
+                ) {
+                    SettingsScreen(
+                        preferences = prefs,
+                        discoveredFolders = libraryState.discoveredFolders,
+                        hiddenTracks = hiddenTracks,
+                        hasMiniPlayer = hasMiniPlayer,
+                        onBack = { isSettingsOpen = false },
+                        onCrossfadeChange = viewModel::setCrossfadeSeconds,
+                        onEvenOutVolumeChange = viewModel::setEvenOutVolume,
+                        onHideShortAudioChange = viewModel::setHideShortAudio,
+                        onHideMessagingAudioChange = viewModel::setHideMessagingAudio,
+                        onShowDuplicatesOnceChange = viewModel::setShowDuplicatesOnce,
+                        onAddExcludedFolder = viewModel::addExcludedFolder,
+                        onRemoveExcludedFolder = viewModel::removeExcludedFolder,
+                        onRestoreDefaultExcludedFolders = viewModel::restoreDefaultExcludedFolders,
+                        onRestoreHiddenTrack = viewModel::restoreHiddenTrack,
+                        onRestoreAllHiddenTracks = viewModel::restoreAllHiddenTracks,
+                        onRescanLibrary = {
+                            viewModel.refreshLibrary(forceLibraryUpdatedMessage = true)
+                        }
+                    )
+                }
             }
 
-            // Shared-Element Mini Player <-> Now Playing
+            // Shared-Element Mini Player <-> Now Playing (inside ModalNavigationDrawer content so Drawer+scrim draw above it; slides down 220ms when drawer opens)
             AnimatedVisibility(
-                visible = hasMiniPlayer && !showSplash,
+                visible = showMiniPlayer,
                 enter = if (reducedMotion) {
                     fadeIn(tween(MotionTokens.ReducedFade))
                 } else {
                     slideInVertically(
-                        animationSpec = MotionTokens.emphasizedTween(MotionTokens.Slow),
-                        initialOffsetY = { 72 }
-                    ) + fadeIn(MotionTokens.emphasizedTween(MotionTokens.Slow))
+                        animationSpec = tween(220, easing = FastOutSlowInEasing),
+                        initialOffsetY = { it }
+                    ) + fadeIn(tween(220, easing = FastOutSlowInEasing))
                 },
                 exit = if (reducedMotion) {
                     fadeOut(tween(MotionTokens.ReducedFade))
                 } else {
                     slideOutVertically(
-                        animationSpec = MotionTokens.exitTween(MotionTokens.Base),
-                        targetOffsetY = { 72 }
-                    ) + fadeOut(MotionTokens.exitTween(MotionTokens.Base))
+                        animationSpec = tween(220, easing = FastOutSlowInEasing),
+                        targetOffsetY = { it }
+                    ) + fadeOut(tween(220, easing = FastOutSlowInEasing))
                 },
                 modifier = Modifier.align(Alignment.BottomCenter)
             ) {
@@ -714,25 +1315,40 @@ private fun PulseWaveRoot(
                     onExpand = { isNowPlayingExpanded = true }
                 )
             }
+                }
+            }
+            }
 
             AnimatedVisibility(
                 visible = isNowPlayingExpanded && playerState.currentTrack != null,
                 enter = if (reducedMotion) {
                     fadeIn(tween(MotionTokens.ReducedFade))
                 } else {
-                    fadeIn(MotionTokens.emphasizedTween(MotionTokens.Slow))
+                    fadeIn(tween(220, easing = FastOutSlowInEasing))
                 },
                 exit = if (reducedMotion) {
                     fadeOut(tween(MotionTokens.ReducedFade))
                 } else {
-                    fadeOut(MotionTokens.exitTween(MotionTokens.Slow))
+                    fadeOut(tween(180, easing = FastOutSlowInEasing))
                 }
             ) {
+                val curTrack = playerState.currentTrack
+                val curUri = curTrack?.contentUri
+                val resolvedLocation = curTrack?.let { t ->
+                    val rel = libraryState.relativePathByUri[t.contentUri]?.takeIf { it.isNotBlank() }
+                        ?: t.relativePath.takeIf { it.isNotBlank() }
+                    rel ?: t.folderName
+                }
                 NowPlayingSheet(
                     playerState = playerState,
                     playbackPositionFlow = viewModel.playbackPositionMs,
                     eqEnabled = eqState.isEnabled,
-                    playCount = libraryState.playCountByUri[playerState.currentTrack?.contentUri] ?: 0,
+                    playCount = curUri?.let { libraryState.playCountByUri[it] } ?: 0,
+                    lastPlayedAtMs = curUri?.let { libraryState.lastPlayedAtByUri[it] } ?: 0L,
+                    fileLocation = resolvedLocation,
+                    upNextStateFlow = viewModel.upNextState,
+                    shuffleEnabledFlow = viewModel.shuffleEnabled,
+                    repeatModeFlow = viewModel.repeatMode,
                     onCollapse = { isNowPlayingExpanded = false },
                     onTogglePlayPause = { viewModel.playbackController.togglePlayPause() },
                     onNext = { viewModel.playbackController.skipNext() },
@@ -741,14 +1357,15 @@ private fun PulseWaveRoot(
                     onToggleShuffle = { viewModel.toggleShuffle() },
                     onCycleRepeat = { viewModel.cycleRepeatMode() },
                     onToggleFavorite = viewModel::toggleFavorite,
-                    onAddToPlaylist = { trackForPlaylistDialog = it },
+                    onAddToPlaylist = { tracksForPlaylistDialog = listOf(it) },
                     onGoToAlbum = { album ->
                         isSettingsOpen = false
+                        viewModel.clearRequestedArtist()
                         viewModel.openAlbumFromTrack(album)
                     },
                     onOpenEqualizerSheet = { viewModel.openEqualizerSheet() },
                     onSelectQueueIndex = { idx -> viewModel.playbackController.playIndex(idx) },
-                    onMoveQueueItem = { from, to -> viewModel.moveQueueItem(from, to) },
+                    onMoveQueueItem = { fromVisible, toVisible -> viewModel.moveUpNextItem(fromVisible, toVisible) },
                     onRemoveQueueIndex = { idx -> viewModel.removeQueueItemWithUndo(idx) },
                     onSetSleepTimerMinutes = { mins ->
                         viewModel.playbackController.setSleepTimerMinutes(mins)
@@ -769,12 +1386,14 @@ private fun PulseWaveRoot(
             }
 
             // Custom Calm Snackbar Overlay (sits above Mini Player, swipe to dismiss, 3s auto-dismiss)
-            PulseSnackbarOverlay(
-                message = snackbarMessage,
-                hasMiniPlayer = hasMiniPlayer,
-                onDismiss = viewModel::clearSnackbar,
-                modifier = Modifier.align(Alignment.BottomCenter)
-            )
+            if (!isEqSheetOpen) {
+                PulseSnackbarOverlay(
+                    message = snackbarMessage,
+                    hasMiniPlayer = hasMiniPlayer,
+                    onDismiss = viewModel::clearSnackbar,
+                    modifier = Modifier.align(Alignment.BottomCenter)
+                )
+            }
 
             // Circular Theme Reveal Mask Overlay (450ms emphasized expanding from tap point)
             revealOldBg?.let { oldBg ->
@@ -804,66 +1423,115 @@ private fun PulseWaveRoot(
                 }
             }
 
-            // Calm Startup Splash
-            AnimatedVisibility(
-                visible = showSplash,
-                exit = fadeOut(MotionTokens.standardTween(MotionTokens.Base))
-            ) {
-                PulseSplashIntro(onFinished = { showSplash = false })
-            }
         }
     }
 
-    // Equalizer & FX Bottom Sheet (Interaction F)
+    // Equalizer & FX Bottom Sheet
     if (isEqSheetOpen) {
         EqualizerBottomSheet(
             eqState = eqState,
-            customPresets = customPresets,
             onDismiss = { viewModel.closeEqualizerSheet() },
             onToggleEnabled = viewModel::setEqEnabled,
             onResetClean = viewModel::resetEqToClean,
             onBandLevelChange = viewModel::setEqBandLevel,
             onSelectBuiltInPreset = viewModel::applyBuiltInPreset,
-            onSelectCustomPreset = viewModel::applyCustomPreset,
-            onSavePreset = viewModel::saveCurrentEqAsPreset,
-            onDeleteCustomPreset = viewModel::deleteCustomEqPreset,
             onBassBoostChange = viewModel::setBassBoost,
-            onVirtualizerChange = viewModel::setVirtualizer
+            onVirtualizerChange = viewModel::setVirtualizer,
+            onLoudnessChange = viewModel::setLoudnessGain,
+            snackbarMessage = snackbarMessage,
+            onDismissSnackbar = viewModel::clearSnackbar
         )
     }
 
-    // Long-press / Overflow Track Action Bottom Sheet (Interaction G)
+    // Long-press / Overflow Track Action Bottom Sheet (Section 10: Remove from library vs Delete from device + Copies)
     trackMenuContext?.let { ctx ->
+        val groupCopies = libraryState.copiesForTrack(ctx.track)
         TrackActionsBottomSheet(
             track = ctx.track,
             onDismiss = { trackMenuContext = null },
             onPlayNext = { viewModel.playNext(ctx.track) },
             onAddToQueue = { viewModel.addToQueue(ctx.track) },
-            onAddToPlaylist = { trackForPlaylistDialog = ctx.track },
+            onAddToPlaylist = { tracksForPlaylistDialog = listOf(ctx.track) },
             onToggleFavorite = { viewModel.toggleFavorite(ctx.track) },
             onSongInfo = { songInfoTrack = ctx.track },
-            onDelete = { viewModel.removeTrackWithUndo(ctx.track) },
+            onRemoveFromLibrary = { viewModel.removeTracksFromLibrary(listOf(ctx.track)) },
+            onDeleteFromDevice = { viewModel.requestDeleteConfirmation(listOf(ctx.track)) },
+            copyCount = groupCopies.size,
+            onOpenCopies = if (groupCopies.size > 1) {
+                { copiesSheetGroupId = ctx.track.groupId }
+            } else {
+                null
+            },
             extraActionLabel = ctx.extraLabel,
             onExtraAction = ctx.extraAction
         )
     }
 
+    copiesSheetGroupId?.let { activeGroupId ->
+        val activeCopies = libraryState.copiesByGroupId[activeGroupId].orEmpty()
+        if (activeCopies.isEmpty()) {
+            LaunchedEffect(activeGroupId) {
+                copiesSheetGroupId = null
+            }
+        } else {
+            CopiesBottomSheet(
+                copies = activeCopies,
+                onDismiss = { copiesSheetGroupId = null },
+                onPlayCopy = { copy ->
+                    viewModel.playTrack(copy, listOf(copy), sourceLabel = "Copies")
+                },
+                onDeleteCopy = { copy ->
+                    viewModel.requestDeleteConfirmation(listOf(copy))
+                }
+            )
+        }
+    }
+
+    // Section 10b: Delete confirmation dialog
+    if (pendingDeleteTracks.isNotEmpty()) {
+        val targets = pendingDeleteTracks
+        DeleteConfirmDialog(
+            count = targets.size,
+            onDismiss = { viewModel.dismissDeleteConfirmation() },
+            onConfirm = {
+                val res = viewModel.beginDeviceDelete(targets)
+                handleDeleteResult(res)
+            }
+        )
+    }
+
     songInfoTrack?.let { infoTarget ->
+        val relLoc = libraryState.relativePathByUri[infoTarget.contentUri]?.takeIf { it.isNotBlank() }
+            ?: infoTarget.relativePath.takeIf { it.isNotBlank() }
+            ?: infoTarget.folderName
         SongInfoDialog(
             track = infoTarget,
+            playCount = libraryState.playCountByUri[infoTarget.contentUri] ?: 0,
+            lastPlayedAtMs = libraryState.lastPlayedAtByUri[infoTarget.contentUri] ?: 0L,
+            fileLocation = relLoc,
             onDismiss = { songInfoTrack = null }
         )
     }
 
-    // Add to Playlist Dialog
-    trackForPlaylistDialog?.let { targetTrack ->
+    // Add to Playlist Dialog (supports single track or multi-select batch)
+    if (tracksForPlaylistDialog.isNotEmpty()) {
+        val targets = tracksForPlaylistDialog
+        val subtitle = if (targets.size == 1) {
+            targets.first().title
+        } else {
+            "${targets.size} songs selected"
+        }
         AddToPlaylistDialog(
-            track = targetTrack,
+            subtitle = subtitle,
             playlists = libraryState.playlists,
-            onDismiss = { trackForPlaylistDialog = null },
+            onDismiss = { tracksForPlaylistDialog = emptyList() },
             onSelectPlaylist = { pl ->
-                viewModel.addTrackToPlaylist(pl.id, pl.name, targetTrack)
-                trackForPlaylistDialog = null
+                if (targets.size == 1) {
+                    viewModel.addTrackToPlaylist(pl.id, pl.name, targets.first())
+                } else {
+                    viewModel.addTracksToPlaylist(pl.id, pl.name, targets)
+                }
+                tracksForPlaylistDialog = emptyList()
             },
             onCreateNewPlaylist = { showCreatePlaylistForTrack = true }
         )
@@ -880,34 +1548,152 @@ private fun PulseWaveRoot(
     }
 }
 
+/**
+ * Section 10 Multi-Select Contextual Top Bar:
+ * "{n} selected", Add to playlist, Remove from library, Delete from device, Select all in overflow.
+ */
 @Composable
-private fun LibraryTopBar(
+private fun SelectionTopBar(
+    selectedCount: Int,
+    onClose: () -> Unit,
+    onAddToPlaylist: () -> Unit,
+    onRemoveFromLibrary: () -> Unit,
+    onDeleteFromDevice: () -> Unit,
+    onSelectAll: () -> Unit
+) {
+    val tokens = EncordeThemeTokens
+    var overflowExpanded by remember { mutableStateOf(false) }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = PulseSpace.Screen - 4.dp, vertical = 6.dp)
+            .testTag("selection_top_bar"),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        IconButton(
+            onClick = onClose,
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .testTag("selection_close_button")
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = "Exit selection",
+                tint = tokens.textPrimary
+            )
+        }
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(
+            text = "$selectedCount selected",
+            style = PulseType.heading,
+            color = tokens.textPrimary,
+            maxLines = 1,
+            modifier = Modifier
+                .weight(1f)
+                .testTag("selection_count_label")
+        )
+        IconButton(
+            onClick = onAddToPlaylist,
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .testTag("selection_add_playlist")
+        ) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.PlaylistAdd,
+                contentDescription = "Add to playlist",
+                tint = tokens.textPrimary
+            )
+        }
+        IconButton(
+            onClick = onRemoveFromLibrary,
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .testTag("selection_remove_library")
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.VisibilityOff,
+                contentDescription = "Remove from library",
+                tint = tokens.textPrimary
+            )
+        }
+        IconButton(
+            onClick = onDeleteFromDevice,
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .testTag("selection_delete_device")
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.DeleteOutline,
+                contentDescription = "Delete from device",
+                tint = tokens.danger
+            )
+        }
+        Box {
+            IconButton(
+                onClick = { overflowExpanded = true },
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("selection_overflow_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.MoreVert,
+                    contentDescription = "Selection options",
+                    tint = tokens.textPrimary
+                )
+            }
+            DropdownMenu(
+                expanded = overflowExpanded,
+                onDismissRequest = { overflowExpanded = false },
+                containerColor = tokens.menuSurface
+            ) {
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = "Select all",
+                            style = PulseType.body,
+                            color = tokens.textPrimary
+                        )
+                    },
+                    onClick = {
+                        overflowExpanded = false
+                        onSelectAll()
+                    },
+                    modifier = Modifier.testTag("selection_select_all")
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun LibraryTopBar(
     isDrawerOpen: Boolean,
     isSearchVisible: Boolean,
     searchQuery: String,
     isCurrentlyDark: Boolean,
-    isPlaying: Boolean,
+    hasCurrentTrack: Boolean,
     eqEnabled: Boolean,
+    currentSort: TabSortOrder,
+    onSelectSort: (SortField, SortDirection) -> Unit,
     onOpenDrawer: () -> Unit,
     onSearchQueryChange: (String) -> Unit,
+    onSubmitSearch: () -> Unit,
     onOpenSearch: () -> Unit,
     onCloseSearch: () -> Unit,
     onToggleTheme: (Offset) -> Unit,
-    onOpenNowPlayingOrEq: () -> Unit,
-    onOpenEqualizer: () -> Unit
+    onOpenNowPlaying: () -> Unit,
+    onOpenEqualizer: () -> Unit,
+    onOpenSettings: () -> Unit
 ) {
-    val tokens = PulseThemeTokens
+    val tokens = EncordeThemeTokens
     val reducedMotion = LocalReducedMotion.current
+    val haptic = LocalHapticFeedback.current
     val focusRequester = remember { FocusRequester() }
-    var themeBtnCenter by remember { mutableStateOf(Offset.Zero) }
+    val keyboardController = LocalSoftwareKeyboardController.current
+    var overflowExpanded by remember { mutableStateOf(false) }
+    var overflowBtnCenter by remember { mutableStateOf(Offset.Zero) }
 
-    // Sun <-> Moon rotates 90° and crossfades (380ms)
-    val themeIconRotation by animateFloatAsState(
-        targetValue = if (isCurrentlyDark) 0f else 90f,
-        animationSpec = if (reducedMotion) tween(MotionTokens.ReducedFade) else MotionTokens.standardTween(MotionTokens.Slow),
-        label = "theme_icon_rot"
-    )
-    // Hamburger morphs toward back arrow when drawer opens
     val menuRotation by animateFloatAsState(
         targetValue = if (isDrawerOpen) 180f else 0f,
         animationSpec = if (reducedMotion) tween(MotionTokens.ReducedFade) else MotionTokens.standardTween(MotionTokens.Base),
@@ -916,7 +1702,10 @@ private fun LibraryTopBar(
 
     LaunchedEffect(isSearchVisible) {
         if (isSearchVisible) {
-            runCatching { focusRequester.requestFocus() }
+            runCatching {
+                focusRequester.requestFocus()
+                keyboardController?.show()
+            }
         }
     }
 
@@ -932,7 +1721,7 @@ private fun LibraryTopBar(
         IconButton(
             onClick = if (isSearchVisible) onCloseSearch else onOpenDrawer,
             modifier = Modifier
-                .minimumInteractiveComponentSize()
+                .size(48.dp)
                 .pressScale()
                 .testTag("open_drawer_button")
         ) {
@@ -966,6 +1755,7 @@ private fun LibraryTopBar(
             }
         }
 
+        // Section 11: Field expands from search icon into top bar (220ms)
         AnimatedContent(
             targetState = isSearchVisible,
             transitionSpec = {
@@ -973,8 +1763,8 @@ private fun LibraryTopBar(
                     fadeIn(tween(MotionTokens.ReducedFade)) togetherWith
                         fadeOut(tween(MotionTokens.ReducedFade))
                 } else {
-                    fadeIn(MotionTokens.standardTween(MotionTokens.Base)) togetherWith
-                        fadeOut(MotionTokens.exitTween(MotionTokens.Fast))
+                    fadeIn(tween(220, easing = FastOutSlowInEasing)) togetherWith
+                        fadeOut(tween(180, easing = FastOutSlowInEasing))
                 }
             },
             modifier = Modifier.weight(1f),
@@ -1001,9 +1791,11 @@ private fun LibraryTopBar(
                     Box(modifier = Modifier.weight(1f)) {
                         if (searchQuery.isEmpty()) {
                             Text(
-                                text = "Search songs, artists, folders",
+                                text = "Search songs, artists, albums, folders",
                                 style = PulseType.body,
-                                color = tokens.textSecondary
+                                color = tokens.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                         BasicTextField(
@@ -1012,6 +1804,10 @@ private fun LibraryTopBar(
                             textStyle = PulseType.body.copy(color = tokens.textPrimary),
                             cursorBrush = SolidColor(tokens.accent),
                             singleLine = true,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                            keyboardActions = KeyboardActions(
+                                onSearch = { onSubmitSearch() }
+                            ),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .focusRequester(focusRequester)
@@ -1037,63 +1833,19 @@ private fun LibraryTopBar(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "PulseWave",
-                        style = PulseType.title,
-                        color = tokens.textPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                    Box(
                         modifier = Modifier
                             .weight(1f)
-                            .padding(horizontal = 6.dp)
-                    )
-
-                    IconButton(
-                        onClick = { onToggleTheme(themeBtnCenter) },
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .pressScale()
-                            .onGloballyPositioned { coords ->
-                                val pos = coords.positionInRoot()
-                                themeBtnCenter = Offset(
-                                    pos.x + coords.size.width / 2f,
-                                    pos.y + coords.size.height / 2f
-                                )
-                            }
-                            .testTag("topbar_theme_toggle")
+                            .padding(horizontal = 6.dp),
+                        contentAlignment = Alignment.CenterStart
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(40.dp)
-                                .clip(CircleShape)
-                                .background(topCircleBg)
-                                .border(1.dp, topCircleBorder, CircleShape),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            AnimatedContent(
-                                targetState = isCurrentlyDark,
-                                transitionSpec = {
-                                    fadeIn(MotionTokens.standardTween(MotionTokens.Slow)) togetherWith
-                                        fadeOut(MotionTokens.exitTween(MotionTokens.Slow))
-                                },
-                                label = "sun_moon_crossfade"
-                            ) { dark ->
-                                Icon(
-                                    imageVector = if (dark) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
-                                    contentDescription = "Switch theme",
-                                    tint = tokens.textPrimary,
-                                    modifier = Modifier
-                                        .size(20.dp)
-                                        .graphicsLayer { rotationZ = themeIconRotation }
-                                )
-                            }
-                        }
+                        EncordeWordmark(height = 20.dp)
                     }
 
                     IconButton(
                         onClick = onOpenSearch,
                         modifier = Modifier
-                            .minimumInteractiveComponentSize()
+                            .size(48.dp)
                             .pressScale()
                             .testTag("search_toggle_button")
                     ) {
@@ -1114,49 +1866,137 @@ private fun LibraryTopBar(
                         }
                     }
 
-                    IconButton(
-                        onClick = onOpenNowPlayingOrEq,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .pressScale()
-                            .testTag("topbar_visualizer_btn")
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(40.dp)
-                                .clip(CircleShape)
-                                .background(topCircleBg)
-                                .border(1.dp, topCircleBorder, CircleShape),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            MiniRibbonIndicator(isPlaying = isPlaying)
-                        }
-                    }
+                    SortMenuButton(
+                        currentSort = currentSort,
+                        onSelectSort = onSelectSort,
+                        testTag = "topbar_sort_button"
+                    )
 
-                    IconButton(
-                        onClick = onOpenEqualizer,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .pressScale()
-                            .testTag("topbar_eq_button")
-                    ) {
-                        Box(
+                    Box {
+                        IconButton(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                overflowExpanded = true
+                            },
                             modifier = Modifier
-                                .size(40.dp)
-                                .clip(CircleShape)
-                                .background(topCircleBg)
-                                .border(
-                                    1.dp,
-                                    if (eqEnabled) tokens.accent else topCircleBorder,
-                                    CircleShape
-                                ),
-                            contentAlignment = Alignment.Center
+                                .size(48.dp)
+                                .pressScale()
+                                .onGloballyPositioned { coords ->
+                                    val pos = coords.positionInRoot()
+                                    overflowBtnCenter = Offset(
+                                        pos.x + coords.size.width / 2f,
+                                        pos.y + coords.size.height / 2f
+                                    )
+                                }
+                                .testTag("topbar_overflow_button")
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Equalizer,
-                                contentDescription = "Equalizer and FX",
-                                tint = if (eqEnabled) tokens.accent else tokens.textSecondary,
-                                modifier = Modifier.size(20.dp)
+                            Box(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(CircleShape)
+                                    .background(topCircleBg)
+                                    .border(1.dp, topCircleBorder, CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.MoreVert,
+                                    contentDescription = "More options",
+                                    tint = tokens.textPrimary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+
+                        DropdownMenu(
+                            expanded = overflowExpanded,
+                            onDismissRequest = { overflowExpanded = false },
+                            containerColor = tokens.menuSurface
+                        ) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = if (eqEnabled) "Equalizer & FX (On)" else "Equalizer & FX",
+                                        style = PulseType.body,
+                                        color = tokens.textPrimary
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Equalizer,
+                                        contentDescription = null,
+                                        tint = if (eqEnabled) tokens.accent else tokens.textSecondary
+                                    )
+                                },
+                                onClick = {
+                                    overflowExpanded = false
+                                    onOpenEqualizer()
+                                },
+                                modifier = Modifier.testTag("topbar_overflow_eq")
+                            )
+                            if (hasCurrentTrack) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = "Now Playing",
+                                            style = PulseType.body,
+                                            color = tokens.textPrimary
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.MusicNote,
+                                            contentDescription = null,
+                                            tint = tokens.textSecondary
+                                        )
+                                    },
+                                    onClick = {
+                                        overflowExpanded = false
+                                        onOpenNowPlaying()
+                                    },
+                                    modifier = Modifier.testTag("topbar_overflow_now_playing")
+                                )
+                            }
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = if (isCurrentlyDark) "Switch to Light" else "Switch to Dark",
+                                        style = PulseType.body,
+                                        color = tokens.textPrimary
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = if (isCurrentlyDark) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
+                                        contentDescription = null,
+                                        tint = tokens.textSecondary
+                                    )
+                                },
+                                onClick = {
+                                    overflowExpanded = false
+                                    onToggleTheme(overflowBtnCenter)
+                                },
+                                modifier = Modifier.testTag("topbar_overflow_theme")
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = "Settings",
+                                        style = PulseType.body,
+                                        color = tokens.textPrimary
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Settings,
+                                        contentDescription = null,
+                                        tint = tokens.textSecondary
+                                    )
+                                },
+                                onClick = {
+                                    overflowExpanded = false
+                                    onOpenSettings()
+                                },
+                                modifier = Modifier.testTag("topbar_overflow_settings")
                             )
                         }
                     }
@@ -1177,7 +2017,8 @@ private fun SlidingPillTabRow(
     pageOffsetFraction: Float,
     onSelectTab: (LibraryTab) -> Unit
 ) {
-    val tokens = PulseThemeTokens
+    val tokens = EncordeThemeTokens
+    val reducedMotion = LocalReducedMotion.current
     val density = LocalDensity.current
 
     BoxWithConstraints(
@@ -1188,9 +2029,18 @@ private fun SlidingPillTabRow(
     ) {
         val tabWidthDp = maxWidth / tabs.size
         val tabWidthPx = with(density) { tabWidthDp.toPx() }
-        val continuousPage = (currentPage + pageOffsetFraction).coerceIn(0f, (tabs.size - 1).toFloat())
-        val pillBg = if (tokens.isDark) tokens.glassStrong else tokens.surface
-        val pillBorder = if (tokens.isDark) tokens.glassBorder else tokens.outline
+        val targetContinuousPage = (currentPage + pageOffsetFraction).coerceIn(0f, (tabs.size - 1).toFloat())
+        val animatedPage by animateFloatAsState(
+            targetValue = targetContinuousPage,
+            animationSpec = if (reducedMotion || pageOffsetFraction != 0f) {
+                tween(durationMillis = 1)
+            } else {
+                MotionTokens.tabSpringSpec()
+            },
+            label = "tab_pill_pos"
+        )
+        val pillBg = if (tokens.isDark) tokens.glassStrong else tokens.ink
+        val pillBorder = if (tokens.isDark) tokens.glassBorder else tokens.transparent
 
         Box(
             modifier = Modifier
@@ -1198,11 +2048,15 @@ private fun SlidingPillTabRow(
                 .fillMaxHeight()
                 .padding(vertical = 3.dp, horizontal = 2.dp)
                 .graphicsLayer {
-                    translationX = continuousPage * tabWidthPx
+                    translationX = animatedPage * tabWidthPx
                 }
                 .clip(RoundedCornerShape(19.dp))
                 .background(pillBg)
-                .border(1.dp, pillBorder, RoundedCornerShape(19.dp))
+                .then(
+                    if (tokens.isDark) {
+                        Modifier.border(1.dp, pillBorder, RoundedCornerShape(19.dp))
+                    } else Modifier
+                )
         )
 
         Row(
@@ -1211,8 +2065,9 @@ private fun SlidingPillTabRow(
         ) {
             tabs.forEachIndexed { idx, tab ->
                 val isSelected = idx == currentPage
+                val activeLabelColor = if (tokens.isDark) tokens.textPrimary else tokens.onInk
                 val labelColor by animateColorAsState(
-                    targetValue = if (isSelected) tokens.textPrimary else tokens.textSecondary,
+                    targetValue = if (isSelected) activeLabelColor else tokens.textSecondary,
                     animationSpec = MotionTokens.standardTween(MotionTokens.Fast),
                     label = "tab_label_$idx"
                 )

@@ -1,7 +1,12 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -55,12 +60,15 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.shape.CircleShape
 import com.example.data.model.AudioTrack
 import com.example.playback.PlayerUiState
+import com.example.playback.UpNextEntry
 import com.example.ui.components.AlbumArtThumb
+import com.example.ui.components.encordeAnimateItem
 import com.example.ui.nowplaying.MiniRibbonIndicator
+import com.example.ui.theme.LocalReducedMotion
 import com.example.ui.theme.MotionTokens
 import com.example.ui.theme.PulseRadius
 import com.example.ui.theme.PulseSignatureGlowBackdrop
-import com.example.ui.theme.PulseThemeTokens
+import com.example.ui.theme.EncordeThemeTokens
 import com.example.ui.theme.PulseType
 import kotlin.math.abs
 
@@ -75,18 +83,24 @@ import kotlin.math.abs
 @Composable
 fun QueueBottomSheet(
     playerState: PlayerUiState,
+    orderedUpNext: List<UpNextEntry> = emptyList(),
+    shuffleEnabled: Boolean = playerState.shuffleEnabled,
+    repeatMode: Int = playerState.repeatMode,
     onDismiss: () -> Unit,
     onSelectIndex: (Int) -> Unit,
-    onMoveItem: (fromIndex: Int, toIndex: Int) -> Unit,
-    onRemoveIndex: (Int) -> Unit
+    onMoveItem: (fromVisibleIndex: Int, toVisibleIndex: Int) -> Unit,
+    onRemoveIndex: (Int) -> Unit,
+    onToggleShuffle: () -> Unit = {},
+    onCycleRepeat: () -> Unit = {}
 ) {
-    val tokens = PulseThemeTokens
+    val tokens = EncordeThemeTokens
+    val reducedMotion = LocalReducedMotion.current
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val rowHeightPx = remember(density) { with(density) { 64.dp.toPx() } }
 
-    var draggingIndex by remember { mutableIntStateOf(-1) }
+    var draggingVisibleIndex by remember { mutableIntStateOf(-1) }
     var dragAccumY by remember { mutableFloatStateOf(0f) }
 
     ModalBottomSheet(
@@ -121,16 +135,46 @@ fun QueueBottomSheet(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "Queue",
-                        style = PulseType.title,
-                        color = tokens.textPrimary
-                    )
-                    Text(
-                        text = "${playerState.queue.size} ${if (playerState.queue.size == 1) "song" else "songs"}",
-                        style = PulseType.body,
-                        color = tokens.textSecondary
-                    )
+                    Column {
+                        Text(
+                            text = "Queue",
+                            style = PulseType.title,
+                            color = tokens.textPrimary
+                        )
+                        Text(
+                            text = "${playerState.queue.size} ${if (playerState.queue.size == 1) "song" else "songs"}",
+                            style = PulseType.caption,
+                            color = tokens.textSecondary
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        val activeModeColor = if (tokens.isDark) tokens.accent else tokens.ink
+                        ShuffleControlButton(
+                            active = shuffleEnabled,
+                            activeColor = activeModeColor,
+                            secondaryColor = tokens.textSecondary,
+                            testTag = "queue_shuffle",
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onToggleShuffle()
+                            }
+                        )
+                        RepeatControlButton(
+                            repeatMode = repeatMode,
+                            activeColor = activeModeColor,
+                            badgeBgColor = activeModeColor,
+                            badgeTextColor = if (tokens.isDark) tokens.onAccent else tokens.onInk,
+                            secondaryColor = tokens.textSecondary,
+                            testTag = "queue_repeat",
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onCycleRepeat()
+                            }
+                        )
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(12.dp))
@@ -194,146 +238,148 @@ fun QueueBottomSheet(
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
             )
 
-            val upNextItems = remember(playerState.queue, playerState.currentIndex) {
-                if (playerState.currentIndex in playerState.queue.indices) {
-                    playerState.queue.mapIndexed { idx, track -> idx to track }
-                        .filter { it.first > playerState.currentIndex }
+            AnimatedContent(
+                targetState = Triple(shuffleEnabled, playerState.currentIndex, orderedUpNext.isEmpty()),
+                transitionSpec = {
+                    val dur = if (reducedMotion) MotionTokens.ReducedFade else 150
+                    fadeIn(tween(dur)) togetherWith fadeOut(tween(dur))
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                label = "queue_up_next_crossfade"
+            ) { (_, _, isEmpty) ->
+                if (isEmpty) {
+                    Box(
+                        modifier = Modifier.fillMaxWidth().fillMaxHeight(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "No upcoming songs in queue.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.textSecondary
+                        )
+                    }
                 } else {
-                    playerState.queue.mapIndexed { idx, track -> idx to track }
-                }
-            }
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .fillMaxHeight()
+                            .testTag("queue_up_next_list"),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        itemsIndexed(
+                            items = orderedUpNext,
+                            key = { _, entry -> "${System.identityHashCode(entry.track)}_${entry.track.contentUri}" },
+                            contentType = { _, _ -> "queue_up_next_row" }
+                        ) { visibleIdx, entry ->
+                            val queueIdx = entry.queueIndex
+                            val item = entry.track
+                            val isLifted = draggingVisibleIndex == visibleIdx
+                            val liftedScale by animateFloatAsState(
+                                targetValue = if (isLifted) 1.02f else 1f,
+                                animationSpec = MotionTokens.springSpec(),
+                                label = "queue_lift_scale"
+                            )
+                            val rowBg by animateColorAsState(
+                                targetValue = if (isLifted) tokens.surfaceRaised else tokens.transparent,
+                                animationSpec = MotionTokens.standardTween(MotionTokens.Fast),
+                                label = "queue_row_bg"
+                            )
+                            var swipeLeftX by remember(item.contentUri) { mutableFloatStateOf(0f) }
+                            val animSwipeX by animateFloatAsState(
+                                targetValue = swipeLeftX,
+                                animationSpec = MotionTokens.springSpec(),
+                                label = "queue_swipe_x"
+                            )
 
-            if (upNextItems.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = "No upcoming songs in queue.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = tokens.textSecondary
-                    )
-                }
-            } else {
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f)
-                        .testTag("queue_up_next_list"),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    itemsIndexed(
-                        items = upNextItems,
-                        key = { _, pair -> "${pair.first}_${pair.second.contentUri}" }
-                    ) { _, (queueIdx, item) ->
-                        val isLifted = draggingIndex == queueIdx
-                        val liftedScale by animateFloatAsState(
-                            targetValue = if (isLifted) 1.02f else 1f,
-                            animationSpec = MotionTokens.springSpec(),
-                            label = "queue_lift_scale"
-                        )
-                        val rowBg by animateColorAsState(
-                            targetValue = if (isLifted) tokens.surfaceRaised else tokens.transparent,
-                            animationSpec = MotionTokens.standardTween(MotionTokens.Fast),
-                            label = "queue_row_bg"
-                        )
-                        var swipeLeftX by remember(queueIdx, item.contentUri) { mutableFloatStateOf(0f) }
-                        val animSwipeX by animateFloatAsState(
-                            targetValue = swipeLeftX,
-                            animationSpec = MotionTokens.springSpec(),
-                            label = "queue_swipe_x"
-                        )
-
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .animateItem(
-                                    placementSpec = MotionTokens.springSpec()
-                                )
-                                .zIndex(if (isLifted) 2f else 0f)
-                        ) {
-                            // Swipe-left delete reveal background
-                            if (animSwipeX < -8f) {
-                                Box(
-                                    modifier = Modifier
-                                        .matchParentSize()
-                                        .clip(RoundedCornerShape(PulseRadius.ListRow))
-                                        .background(tokens.danger.copy(alpha = 0.16f))
-                                        .padding(end = 16.dp),
-                                    contentAlignment = Alignment.CenterEnd
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.DeleteOutline,
-                                        contentDescription = "Remove from queue",
-                                        tint = tokens.danger
-                                    )
-                                }
-                            }
-
-                            QueueUpNextRow(
-                                track = item,
-                                backgroundColor = rowBg,
-                                onTap = {
-                                    onSelectIndex(queueIdx)
-                                    onDismiss()
-                                },
-                                onDragStart = {
-                                    draggingIndex = queueIdx
-                                    dragAccumY = 0f
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                },
-                                onDragDeltaY = { dy ->
-                                    if (draggingIndex >= 0) {
-                                        dragAccumY += dy
-                                        val stepThreshold = rowHeightPx * 0.72f
-                                        if (dragAccumY > stepThreshold && draggingIndex < playerState.queue.lastIndex) {
-                                            val nextIdx = draggingIndex + 1
-                                            onMoveItem(draggingIndex, nextIdx)
-                                            draggingIndex = nextIdx
-                                            dragAccumY -= stepThreshold
-                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        } else if (dragAccumY < -stepThreshold && draggingIndex > playerState.currentIndex + 1) {
-                                            val prevIdx = draggingIndex - 1
-                                            onMoveItem(draggingIndex, prevIdx)
-                                            draggingIndex = prevIdx
-                                            dragAccumY += stepThreshold
-                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        }
-                                    }
-                                },
-                                onDragEnd = {
-                                    draggingIndex = -1
-                                    dragAccumY = 0f
-                                },
+                            Box(
                                 modifier = Modifier
-                                    .graphicsLayer {
-                                        scaleX = liftedScale
-                                        scaleY = liftedScale
-                                        translationY = if (isLifted) dragAccumY * 0.35f else 0f
-                                        translationX = animSwipeX
-                                    }
-                                    .pointerInput(queueIdx, item.contentUri) {
-                                        detectHorizontalDragGestures(
-                                            onHorizontalDrag = { change, amount ->
-                                                if (draggingIndex == -1 && (amount < 0f || swipeLeftX < 0f)) {
-                                                    change.consume()
-                                                    swipeLeftX = (swipeLeftX + amount).coerceIn(-180f, 0f)
-                                                }
-                                            },
-                                            onDragEnd = {
-                                                if (abs(swipeLeftX) > 96f) {
-                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                    onRemoveIndex(queueIdx)
-                                                }
-                                                swipeLeftX = 0f
-                                            },
-                                            onDragCancel = { swipeLeftX = 0f }
+                                    .fillMaxWidth()
+                                    .then(encordeAnimateItem())
+                                    .zIndex(if (isLifted) 2f else 0f)
+                            ) {
+                                // Swipe-left delete reveal background
+                                if (animSwipeX < -8f) {
+                                    Box(
+                                        modifier = Modifier
+                                            .matchParentSize()
+                                            .clip(RoundedCornerShape(PulseRadius.ListRow))
+                                            .background(tokens.danger.copy(alpha = 0.16f))
+                                            .padding(end = 16.dp),
+                                        contentAlignment = Alignment.CenterEnd
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.DeleteOutline,
+                                            contentDescription = "Remove from queue",
+                                            tint = tokens.danger
                                         )
                                     }
-                            )
+                                }
+
+                                QueueUpNextRow(
+                                    track = item,
+                                    backgroundColor = rowBg,
+                                    onTap = {
+                                        onSelectIndex(queueIdx)
+                                        onDismiss()
+                                    },
+                                    onDragStart = {
+                                        draggingVisibleIndex = visibleIdx
+                                        dragAccumY = 0f
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    },
+                                    onDragDeltaY = { dy ->
+                                        if (draggingVisibleIndex >= 0) {
+                                            dragAccumY += dy
+                                            val stepThreshold = rowHeightPx * 0.72f
+                                            if (dragAccumY > stepThreshold && draggingVisibleIndex < orderedUpNext.lastIndex) {
+                                                val nextVisibleIdx = draggingVisibleIndex + 1
+                                                onMoveItem(draggingVisibleIndex, nextVisibleIdx)
+                                                draggingVisibleIndex = nextVisibleIdx
+                                                dragAccumY -= stepThreshold
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            } else if (dragAccumY < -stepThreshold && draggingVisibleIndex > 0) {
+                                                val prevVisibleIdx = draggingVisibleIndex - 1
+                                                onMoveItem(draggingVisibleIndex, prevVisibleIdx)
+                                                draggingVisibleIndex = prevVisibleIdx
+                                                dragAccumY += stepThreshold
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            }
+                                        }
+                                    },
+                                    onDragEnd = {
+                                        draggingVisibleIndex = -1
+                                        dragAccumY = 0f
+                                    },
+                                    modifier = Modifier
+                                        .graphicsLayer {
+                                            scaleX = liftedScale
+                                            scaleY = liftedScale
+                                            translationY = if (isLifted) dragAccumY * 0.35f else 0f
+                                            translationX = animSwipeX
+                                        }
+                                        .pointerInput(queueIdx, item.contentUri) {
+                                            detectHorizontalDragGestures(
+                                                onHorizontalDrag = { change, amount ->
+                                                    if (draggingVisibleIndex == -1 && (amount < 0f || swipeLeftX < 0f)) {
+                                                        change.consume()
+                                                        swipeLeftX = (swipeLeftX + amount).coerceIn(-180f, 0f)
+                                                    }
+                                                },
+                                                onDragEnd = {
+                                                    if (abs(swipeLeftX) > 96f) {
+                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        onRemoveIndex(queueIdx)
+                                                    }
+                                                    swipeLeftX = 0f
+                                                },
+                                                onDragCancel = { swipeLeftX = 0f }
+                                            )
+                                        }
+                                )
+                            }
                         }
                     }
                 }
@@ -353,7 +399,7 @@ private fun QueueUpNextRow(
     onDragEnd: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val tokens = PulseThemeTokens
+    val tokens = EncordeThemeTokens
     Row(
         modifier = modifier
             .fillMaxWidth()

@@ -28,6 +28,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -39,6 +41,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FolderOff
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -50,6 +53,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -65,13 +69,21 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.BuildConfig
+import com.example.data.local.BeatVisualsMode
+import com.example.data.local.HiddenTrackEntity
 import com.example.data.local.PlayerPreferences
+import com.example.data.media.MessagingAudioFilter
+import com.example.ui.brand.EncordeWordmark
+import com.example.ui.components.PulseSwitch
+import com.example.ui.components.TopBarScrollBorder
+import com.example.ui.components.encordeAnimateItem
 import com.example.ui.theme.LocalReducedMotion
 import com.example.ui.theme.MotionTokens
 import com.example.ui.theme.PulseRadius
 import com.example.ui.theme.PulseSignatureGlowBackdrop
 import com.example.ui.theme.PulseSpace
-import com.example.ui.theme.PulseThemeTokens
+import com.example.ui.theme.EncordeThemeTokens
 import com.example.ui.theme.PulseType
 import com.example.ui.theme.pressScale
 
@@ -79,19 +91,29 @@ import com.example.ui.theme.pressScale
 fun SettingsScreen(
     preferences: PlayerPreferences,
     discoveredFolders: List<String>,
+    hiddenTracks: List<HiddenTrackEntity> = emptyList(),
     hasMiniPlayer: Boolean,
     onBack: () -> Unit,
     onCrossfadeChange: (Int) -> Unit,
     onEvenOutVolumeChange: (Boolean) -> Unit,
+    onBeatVisualsModeChange: (BeatVisualsMode) -> Unit = {},
     onHideShortAudioChange: (Boolean) -> Unit,
+    onHideMessagingAudioChange: (Boolean) -> Unit = {},
+    onShowDuplicatesOnceChange: (Boolean) -> Unit = {},
     onAddExcludedFolder: (String) -> Unit,
     onRemoveExcludedFolder: (String) -> Unit,
+    onRestoreDefaultExcludedFolders: () -> Unit = {},
+    onRestoreHiddenTrack: (String) -> Unit = {},
+    onRestoreAllHiddenTracks: () -> Unit = {},
     onRescanLibrary: () -> Unit
 ) {
     BackHandler(onBack = onBack)
-    val tokens = PulseThemeTokens
+    val tokens = EncordeThemeTokens
     val haptic = LocalHapticFeedback.current
+    val scrollState = rememberScrollState()
+    val isScrolled by remember { derivedStateOf { scrollState.value > 0 } }
     var showExcludedDialog by remember { mutableStateOf(false) }
+    var showHiddenSongsDialog by remember { mutableStateOf(false) }
 
     val bottomClearance = if (hasMiniPlayer) 96.dp else 24.dp
 
@@ -151,10 +173,12 @@ fun SettingsScreen(
                 )
             }
 
+            TopBarScrollBorder(isScrolled = isScrolled)
+
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(scrollState)
                     .padding(start = PulseSpace.Screen, end = PulseSpace.Screen, top = 8.dp, bottom = bottomClearance),
                 verticalArrangement = Arrangement.spacedBy(20.dp)
             ) {
@@ -238,6 +262,34 @@ fun SettingsScreen(
                             modifier = Modifier.testTag("switch_even_out_volume")
                         )
                     }
+
+                    HorizontalDivider(color = tokens.outline)
+
+                    // Beat visuals (Off / Subtle / Full)
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Column {
+                            Text(
+                                text = "Beat visuals",
+                                style = PulseType.bodyStrong,
+                                color = tokens.textPrimary
+                            )
+                            Text(
+                                text = "Frequency halo, encore rings, and splash particles",
+                                style = PulseType.caption,
+                                color = tokens.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        BeatVisualsSelector(
+                            selectedMode = preferences.beatVisualsMode,
+                            onSelect = { mode ->
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onBeatVisualsModeChange(mode)
+                            }
+                        )
+                    }
                 }
             }
 
@@ -259,6 +311,43 @@ fun SettingsScreen(
                         .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
+                    // Show duplicates once (Section 10)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onShowDuplicatesOnceChange(!preferences.showDuplicatesOnce)
+                            },
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Show duplicates once",
+                                style = PulseType.bodyStrong,
+                                color = tokens.textPrimary
+                            )
+                            Text(
+                                text = "Group identical and duplicate copies under the highest-quality file",
+                                style = PulseType.caption,
+                                color = tokens.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        PulseSwitch(
+                            checked = preferences.showDuplicatesOnce,
+                            onCheckedChange = { checked ->
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onShowDuplicatesOnceChange(checked)
+                            },
+                            modifier = Modifier.testTag("switch_show_duplicates_once")
+                        )
+                    }
+
+                    HorizontalDivider(color = tokens.outline)
+
                     // Hide short audio (< 30s)
                     Row(
                         modifier = Modifier
@@ -291,6 +380,43 @@ fun SettingsScreen(
                                 onHideShortAudioChange(checked)
                             },
                             modifier = Modifier.testTag("switch_hide_short_audio")
+                        )
+                    }
+
+                    HorizontalDivider(color = tokens.outline)
+
+                    // Hide audio from messaging apps
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onHideMessagingAudioChange(!preferences.hideMessagingAudio)
+                            },
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Hide audio from messaging apps",
+                                style = PulseType.bodyStrong,
+                                color = tokens.textPrimary
+                            )
+                            Text(
+                                text = "Hide WhatsApp, Telegram, voice notes, and system sounds",
+                                style = PulseType.caption,
+                                color = tokens.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        PulseSwitch(
+                            checked = preferences.hideMessagingAudio,
+                            onCheckedChange = { checked ->
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onHideMessagingAudioChange(checked)
+                            },
+                            modifier = Modifier.testTag("switch_hide_messaging_audio")
                         )
                     }
 
@@ -336,6 +462,89 @@ fun SettingsScreen(
                             modifier = Modifier.size(22.dp)
                         )
                     }
+
+                    HorizontalDivider(color = tokens.outline)
+
+                    // Hidden songs (Section 10a)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(PulseRadius.ListRow))
+                            .clickable {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                showHiddenSongsDialog = true
+                            }
+                            .padding(vertical = 2.dp)
+                            .testTag("settings_hidden_songs_row"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Hidden songs",
+                                style = PulseType.bodyStrong,
+                                color = tokens.textPrimary
+                            )
+                            val hiddenCount = hiddenTracks.size
+                            Text(
+                                text = if (hiddenCount == 0) {
+                                    "No songs hidden from library"
+                                } else {
+                                    "$hiddenCount ${if (hiddenCount == 1) "song" else "songs"} hidden · Tap to restore"
+                                },
+                                style = PulseType.caption,
+                                color = tokens.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Icon(
+                            imageVector = Icons.Rounded.VisibilityOff,
+                            contentDescription = "Manage hidden songs",
+                            tint = tokens.accent,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+            }
+
+            // Section 3: About
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "About",
+                    style = PulseType.heading,
+                    color = tokens.textPrimary,
+                    modifier = Modifier.padding(horizontal = 4.dp)
+                )
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(PulseRadius.Card))
+                        .background(tokens.surface)
+                        .border(1.dp, tokens.outline, RoundedCornerShape(PulseRadius.Card))
+                        .padding(16.dp)
+                        .testTag("settings_about_card"),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        EncordeWordmark(height = 24.dp)
+                        Text(
+                            text = "v${BuildConfig.VERSION_NAME}",
+                            style = PulseType.tabularCaption,
+                            color = tokens.textSecondary,
+                            modifier = Modifier.testTag("settings_about_version")
+                        )
+                    }
+                    Text(
+                        text = "Every chord played well earns an encore.",
+                        style = PulseType.body,
+                        color = tokens.textSecondary
+                    )
                 }
             }
         }
@@ -349,12 +558,124 @@ fun SettingsScreen(
             onDismiss = { showExcludedDialog = false },
             onAddFolder = onAddExcludedFolder,
             onRemoveFolder = onRemoveExcludedFolder,
+            onRestoreDefaults = onRestoreDefaultExcludedFolders,
             onRescan = {
                 showExcludedDialog = false
                 onRescanLibrary()
             }
         )
     }
+
+    if (showHiddenSongsDialog) {
+        HiddenSongsDialog(
+            hiddenTracks = hiddenTracks,
+            onDismiss = { showHiddenSongsDialog = false },
+            onRestoreTrack = onRestoreHiddenTrack,
+            onRestoreAll = {
+                onRestoreAllHiddenTracks()
+                showHiddenSongsDialog = false
+            }
+        )
+    }
+}
+
+@Composable
+private fun HiddenSongsDialog(
+    hiddenTracks: List<HiddenTrackEntity>,
+    onDismiss: () -> Unit,
+    onRestoreTrack: (String) -> Unit,
+    onRestoreAll: () -> Unit
+) {
+    val tokens = EncordeThemeTokens
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = tokens.menuSurface,
+        title = {
+            Text(
+                text = "Hidden songs",
+                style = PulseType.heading,
+                color = tokens.textPrimary
+            )
+        },
+        text = {
+            if (hiddenTracks.isEmpty()) {
+                Text(
+                    text = "Songs you remove from your library stay on your device and appear here so you can restore them anytime.",
+                    style = PulseType.body,
+                    color = tokens.textSecondary
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(260.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(
+                        items = hiddenTracks,
+                        key = { it.trackUri },
+                        contentType = { "hidden_song_row" }
+                    ) { item ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .then(encordeAnimateItem())
+                                .clip(RoundedCornerShape(PulseRadius.Row))
+                                .background(tokens.surfaceRaised)
+                                .border(1.dp, tokens.outline, RoundedCornerShape(PulseRadius.Row))
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = item.title,
+                                    style = PulseType.bodyStrong,
+                                    color = tokens.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = item.artist,
+                                    style = PulseType.caption,
+                                    color = tokens.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            TextButton(
+                                onClick = { onRestoreTrack(item.trackUri) },
+                                modifier = Modifier.testTag("restore_hidden_${item.trackUri.hashCode()}")
+                            ) {
+                                Text("Restore", style = PulseType.label, color = tokens.accent)
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (hiddenTracks.isNotEmpty()) {
+                TextButton(
+                    onClick = onRestoreAll,
+                    modifier = Modifier.testTag("restore_all_hidden_button")
+                ) {
+                    Text("Restore all", style = PulseType.label, color = tokens.accent)
+                }
+            } else {
+                TextButton(onClick = onDismiss) {
+                    Text("Done", style = PulseType.label, color = tokens.accent)
+                }
+            }
+        },
+        dismissButton = if (hiddenTracks.isNotEmpty()) {
+            {
+                TextButton(onClick = onDismiss) {
+                    Text("Close", style = PulseType.label, color = tokens.textSecondary)
+                }
+            }
+        } else null
+    )
 }
 
 @Composable
@@ -362,7 +683,7 @@ private fun CrossfadeSelector(
     selectedSeconds: Int,
     onSelect: (Int) -> Unit
 ) {
-    val tokens = PulseThemeTokens
+    val tokens = EncordeThemeTokens
     val reducedMotion = LocalReducedMotion.current
     val density = LocalDensity.current
     val options = listOf(0, 2, 4, 6, 8)
@@ -426,64 +747,72 @@ private fun CrossfadeSelector(
     }
 }
 
-/**
- * Custom PulseSwitch: thumb slides with MotionTokens.springSpec(),
- * track color crossfades to accent with MotionTokens.Fast (180ms).
- */
 @Composable
-fun PulseSwitch(
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
-    modifier: Modifier = Modifier
+private fun BeatVisualsSelector(
+    selectedMode: BeatVisualsMode,
+    onSelect: (BeatVisualsMode) -> Unit
 ) {
-    val tokens = PulseThemeTokens
+    val tokens = EncordeThemeTokens
     val reducedMotion = LocalReducedMotion.current
     val density = LocalDensity.current
+    val options = BeatVisualsMode.entries
+    val selectedIdx = options.indexOf(selectedMode).coerceAtLeast(0)
 
-    val trackColor by animateColorAsState(
-        targetValue = if (checked) tokens.accent else tokens.surfaceRaised,
-        animationSpec = MotionTokens.standardTween(MotionTokens.Fast),
-        label = "pulse_switch_track"
-    )
-    val borderColor by animateColorAsState(
-        targetValue = if (checked) tokens.accent else tokens.outline,
-        animationSpec = MotionTokens.standardTween(MotionTokens.Fast),
-        label = "pulse_switch_border"
-    )
-    val thumbOffset by animateDpAsState(
-        targetValue = if (checked) 22.dp else 0.dp,
-        animationSpec = if (reducedMotion) tween(MotionTokens.ReducedFade) else MotionTokens.springSpec(),
-        label = "pulse_switch_thumb"
-    )
-
-    Box(
-        modifier = modifier
-            .minimumInteractiveComponentSize()
-            .clickable(
-                role = Role.Switch,
-                onClick = { onCheckedChange(!checked) }
-            ),
-        contentAlignment = Alignment.Center
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(44.dp)
+            .clip(RoundedCornerShape(PulseRadius.Field))
+            .background(tokens.surfaceRaised)
+            .padding(4.dp)
+            .testTag("settings_beat_visuals_selector")
     ) {
+        val segWidth = maxWidth / options.size.toFloat()
+        val thumbOffset by animateDpAsState(
+            targetValue = segWidth * selectedIdx,
+            animationSpec = if (reducedMotion) tween(MotionTokens.ReducedFade) else MotionTokens.springSpec(),
+            label = "beat_visuals_thumb"
+        )
+
         Box(
             modifier = Modifier
-                .width(50.dp)
-                .height(28.dp)
-                .clip(RoundedCornerShape(14.dp))
-                .background(trackColor)
-                .border(1.dp, borderColor, RoundedCornerShape(14.dp))
-                .padding(3.dp),
-            contentAlignment = Alignment.CenterStart
+                .width(segWidth)
+                .fillMaxHeight()
+                .graphicsLayer {
+                    translationX = with(density) { thumbOffset.toPx() }
+                }
+                .clip(RoundedCornerShape(PulseRadius.Badge))
+                .background(tokens.accent)
+        )
+
+        Row(
+            modifier = Modifier.fillMaxSize(),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(
-                modifier = Modifier
-                    .size(22.dp)
-                    .graphicsLayer {
-                        translationX = with(density) { thumbOffset.toPx() }
-                    }
-                    .clip(CircleShape)
-                    .background(if (checked) tokens.onAccent else tokens.textSecondary)
-            )
+            options.forEach { mode ->
+                val active = mode == selectedMode
+                val labelColor by animateColorAsState(
+                    targetValue = if (active) tokens.onAccent else tokens.textSecondary,
+                    animationSpec = MotionTokens.standardTween(MotionTokens.Fast),
+                    label = "beat_visuals_label"
+                )
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(PulseRadius.Chip))
+                        .clickable(role = Role.RadioButton) { onSelect(mode) }
+                        .testTag("beat_visuals_${mode.name.lowercase()}"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = mode.label,
+                        style = PulseType.label,
+                        color = labelColor,
+                        maxLines = 1
+                    )
+                }
+            }
         }
     }
 }
@@ -496,9 +825,10 @@ private fun ExcludedFoldersDialog(
     onDismiss: () -> Unit,
     onAddFolder: (String) -> Unit,
     onRemoveFolder: (String) -> Unit,
+    onRestoreDefaults: () -> Unit,
     onRescan: () -> Unit
 ) {
-    val tokens = PulseThemeTokens
+    val tokens = EncordeThemeTokens
     var folderInput by remember { mutableStateOf("") }
 
     val folderPickerLauncher = rememberLauncherForActivityResult(
@@ -604,22 +934,50 @@ private fun ExcludedFoldersDialog(
                 }
 
                 if (excludedFolders.isNotEmpty()) {
-                    Text(
-                        text = "Ignored on rescan",
-                        style = PulseType.label,
-                        color = tokens.textSecondary
-                    )
+                    val hasMissingDefault = remember(excludedFolders) {
+                        MessagingAudioFilter.DEFAULT_EXCLUDED_FOLDERS.any { def ->
+                            excludedFolders.none { it.equals(def, ignoreCase = true) }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Ignored on rescan",
+                            style = PulseType.label,
+                            color = tokens.textSecondary
+                        )
+                        if (hasMissingDefault) {
+                            TextButton(
+                                onClick = onRestoreDefaults,
+                                modifier = Modifier.testTag("excluded_restore_defaults")
+                            ) {
+                                Text("Restore defaults", style = PulseType.caption, color = tokens.accent)
+                            }
+                        }
+                    }
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         excludedFolders.sortedBy { it.lowercase() }.forEach { folder ->
+                            val isDefault = MessagingAudioFilter.isDefaultExcludedFolder(folder)
                             Row(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(PulseRadius.Chip))
-                                    .background(tokens.danger.copy(alpha = 0.14f))
+                                    .background(if (isDefault) tokens.surface else tokens.danger.copy(alpha = 0.14f))
+                                    .then(
+                                        if (isDefault) {
+                                            Modifier.border(1.dp, tokens.outline, RoundedCornerShape(PulseRadius.Chip))
+                                        } else {
+                                            Modifier
+                                        }
+                                    )
                                     .clickable { onRemoveFolder(folder) }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                                    .testTag("excluded_folder_chip_${folder.lowercase()}"),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
@@ -628,15 +986,38 @@ private fun ExcludedFoldersDialog(
                                     color = tokens.textPrimary,
                                     maxLines = 1
                                 )
+                                if (isDefault) {
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(PulseRadius.Badge))
+                                            .background(tokens.accent.copy(alpha = 0.14f))
+                                            .padding(horizontal = 5.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(
+                                            text = "Default",
+                                            style = PulseType.caption,
+                                            color = if (tokens.isDark) tokens.accent else tokens.ink,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Icon(
                                     imageVector = Icons.Rounded.Close,
                                     contentDescription = "Remove $folder",
-                                    tint = tokens.danger,
+                                    tint = if (isDefault) tokens.textSecondary else tokens.danger,
                                     modifier = Modifier.size(14.dp)
                                 )
                             }
                         }
+                    }
+                } else {
+                    TextButton(
+                        onClick = onRestoreDefaults,
+                        modifier = Modifier.testTag("excluded_restore_defaults")
+                    ) {
+                        Text("Restore default excluded folders", style = PulseType.label, color = tokens.accent)
                     }
                 }
 

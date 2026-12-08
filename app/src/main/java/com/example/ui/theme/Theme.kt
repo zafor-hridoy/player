@@ -40,6 +40,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.ImageShader
 import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.TileMode
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
@@ -80,6 +81,12 @@ object MotionTokens {
 
     fun <T> emphasizedTween(durationMillis: Int = Slow): TweenSpec<T> =
         tween(durationMillis = durationMillis, easing = EmphasizedEasing)
+
+    fun listPlacementSpec(): SpringSpec<androidx.compose.ui.unit.IntOffset> =
+        spring(dampingRatio = 0.9f, stiffness = 500f)
+
+    fun listFadeSpec(): TweenSpec<Float> =
+        tween(durationMillis = 150, easing = StandardEasing)
 }
 
 /** Exact Material 3 ColorScheme mapping from designer Paper Light tokens. */
@@ -122,7 +129,7 @@ val PulseDarkColorScheme: ColorScheme = darkColorScheme(
     onPrimaryContainer = DarkTokens.textPrimary,
     secondary = DarkTokens.accentCool,
     onSecondary = DarkTokens.onAccent,
-    secondaryContainer = DarkTokens.glassStrong,
+    secondaryContainer = DarkTokens.glassStrong.compositeOver(DarkTokens.canvas),
     onSecondaryContainer = DarkTokens.textPrimary,
     tertiary = DarkTokens.success,
     onTertiary = DarkTokens.onAccent,
@@ -146,15 +153,12 @@ val PulseDarkColorScheme: ColorScheme = darkColorScheme(
     scrim = DarkTokens.scrim
 )
 
-val LocalPulseTokens = staticCompositionLocalOf { DarkPulseTokens }
+val LocalEncordeTokens = staticCompositionLocalOf { DarkEncordeTokens }
 val LocalReducedMotion = staticCompositionLocalOf { false }
 
-/** Backwards-compatible alias referencing the single source of truth [LocalPulseTokens]. */
-val PulseThemeTokens: PulseTokens
-    @Composable get() = LocalPulseTokens.current
-
-val NowPlayingThemeTokens: PulseTokens
-    @Composable get() = LocalPulseTokens.current
+/** Single source of truth accessor referencing [LocalEncordeTokens]. */
+val EncordeThemeTokens: EncordeTokens
+    @Composable get() = LocalEncordeTokens.current
 
 val PulseShapes = Shapes(
     extraSmall = RoundedCornerShape(PulseRadius.Chip),
@@ -164,7 +168,7 @@ val PulseShapes = Shapes(
     extraLarge = RoundedCornerShape(PulseRadius.SheetTop)
 )
 
-fun PulseTokens.ribbonBrush(
+fun EncordeTokens.ribbonBrush(
     startX: Float,
     endX: Float,
     songAccent: Color = accent
@@ -174,7 +178,7 @@ fun PulseTokens.ribbonBrush(
     endX = endX.coerceAtLeast(startX + 1f)
 )
 
-fun PulseTokens.placeholderBrush(): Brush =
+fun EncordeTokens.placeholderBrush(): Brush =
     Brush.linearGradient(
         colors = if (isDark) {
             listOf(glowPrimary, glowDeep, accentCool.copy(alpha = 0.55f))
@@ -193,7 +197,7 @@ fun PulseSignatureGlowBackdrop(
     crossfadeMs: Int = 0,
     modifier: Modifier = Modifier
 ) {
-    val tokens = PulseThemeTokens
+    val tokens = EncordeThemeTokens
     if (!tokens.isDark) return
 
     val density = LocalDensity.current
@@ -340,7 +344,7 @@ fun PulseWaveTheme(
         AppThemeMode.LIGHT -> false
         AppThemeMode.SYSTEM -> isSystemInDarkTheme()
     }
-    val tokens = if (isDark) DarkPulseTokens else LightPulseTokens
+    val tokens = if (isDark) DarkEncordeTokens else LightEncordeTokens
     val colorScheme = if (isDark) PulseDarkColorScheme else PulseLightColorScheme
     val reducedMotion = rememberSystemReducedMotion()
 
@@ -357,7 +361,7 @@ fun PulseWaveTheme(
     }
 
     CompositionLocalProvider(
-        LocalPulseTokens provides tokens,
+        LocalEncordeTokens provides tokens,
         LocalReducedMotion provides reducedMotion
     ) {
         MaterialTheme(

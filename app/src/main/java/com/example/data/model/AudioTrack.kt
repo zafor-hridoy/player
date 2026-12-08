@@ -13,7 +13,11 @@ data class AudioTrack(
     val albumArtUri: String?,
     val dateAddedSec: Long,
     val isFavorite: Boolean = false,
-    val relativePath: String = ""
+    val relativePath: String = "",
+    val displayTitle: String = title,
+    val displayArtist: String = artist,
+    val groupId: String = contentUri,
+    val bitrateKbps: Int = 0
 )
 
 enum class AutoPlaylistKind(val title: String, val subtitle: String) {
@@ -32,6 +36,11 @@ data class AlbumGroup(
     val name: String,
     val artist: String,
     val albumArtUri: String?,
+    val tracks: List<AudioTrack>
+)
+
+data class ArtistGroup(
+    val name: String,
     val tracks: List<AudioTrack>
 )
 
