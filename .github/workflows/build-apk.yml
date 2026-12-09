@@ -46,14 +46,33 @@ jobs:
         with:
           gradle-version: "9.3.1"
 
-      - name: Verify signing key
+      - name: Restore signing key
         run: |
           set -euo pipefail
+          if [[ ! -f "./debug.keystore" ]]; then
+            if [[ -f "./debug.keystore.base64" ]]; then
+              tr -d '[:space:]' < ./debug.keystore.base64 | base64 -d > ./debug.keystore
+            else
+              echo "::error::Neither ./debug.keystore nor ./debug.keystore.base64 exists in the repository."
+              exit 1
+            fi
+          fi
           if [[ ! -f "./debug.keystore" || ! -s "./debug.keystore" ]]; then
-            echo "::error::debug.keystore is missing from the repository — updates would not install over the existing app."
+            echo "::error::./debug.keystore is missing or empty after restore."
             exit 1
           fi
-          echo "Verified permanent signing key is present."
+          EXPECTED_FP="9D:AB:A2:52:98:B0:3C:0A:42:39:37:C1:E1:56:3D:6E:B0:2B:65:05:2F:6E:D9:E5:B9:6B:9D:B9:79:F3:90:5B"
+          KEYTOOL_BIN="keytool"
+          if [[ -n "${JAVA_HOME:-}" && -x "${JAVA_HOME}/bin/keytool" ]]; then
+            KEYTOOL_BIN="${JAVA_HOME}/bin/keytool"
+          fi
+          KEYTOOL_OUT="$("$KEYTOOL_BIN" -list -keystore debug.keystore -storepass android -alias androiddebugkey)"
+          ACTUAL_FP="$(printf '%s\n' "$KEYTOOL_OUT" | sed -nE 's/.*SHA-256\):[[:space:]]*([0-9A-Fa-f:]+).*/\1/p' | head -n 1 | tr '[:lower:]' '[:upper:]')"
+          if [[ "$ACTUAL_FP" != "$EXPECTED_FP" ]]; then
+            echo "::error::Signing key fingerprint mismatch — this build would not install over the existing app."
+            exit 1
+          fi
+          echo "Signing key SHA-256 fingerprint verified: $ACTUAL_FP"
 
       - name: Build Encorde benchmark APK
         run: gradle :app:assembleBenchmark --stacktrace --no-daemon
