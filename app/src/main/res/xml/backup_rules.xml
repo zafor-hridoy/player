@@ -1,13 +1,16 @@
-<?xml version="1.0" encoding="utf-8"?><!--
-   Sample backup rules file; uncomment and customize as necessary.
-   See https://developer.android.com/guide/topics/data/autobackup
-   for details.
-   Note: This file is ignored for devices older than API 31
-   See https://developer.android.com/about/versions/12/backup-restore
--->
+<?xml version="1.0" encoding="utf-8"?>
 <full-backup-content>
-    <!--
-   <include domain="sharedpref" path="."/>
-   <exclude domain="sharedpref" path="device.xml"/>
--->
+    <!-- Exclude artwork, audio analysis, and temporary download caches from backups -->
+    <exclude domain="file" path="covers_v4" />
+    <exclude domain="file" path="covers_thumb_v4" />
+    <exclude domain="file" path="np_cropped_v4" />
+    <exclude domain="file" path="np_blurred_v4" />
+    <exclude domain="file" path="covers_notif_v4" />
+    <exclude domain="file" path="covers_gen_v4" />
+    <exclude domain="file" path="np_glow" />
+    <exclude domain="file" path="spectrum_v1" />
+    <exclude domain="file" path="beats_v1" />
+    <exclude domain="file" path="waveforms" />
+    <exclude domain="file" path="envelopes" />
+    <exclude domain="file" path="dl_tmp" />
 </full-backup-content>

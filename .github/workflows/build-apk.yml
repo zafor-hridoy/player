@@ -1,4 +1,4 @@
-name: Build and Release Debug APK
+name: Build and Release Encorde APK
 
 on:
   push:
@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 jobs:
-  build-debug-apk:
+  build-encorde-apk:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -30,14 +30,14 @@ jobs:
           java -version
           echo "JAVA_HOME=${JAVA_HOME:-}"
           JAVA_VER_OUTPUT="$(java -version 2>&1 | head -n 1)"
-          JAVA_MAJOR="$(echo "$JAVA_VER_OUTPUT" | sed -E 's/.*version "([0-9]+)(\.[0-9]+.*)?".*/\1/')"
+          JAVA_MAJOR="$(echo "$JAVA_VER_OUTPUT" | sed -nE 's/.*version "([0-9]+)(\.[0-9]+.*)?".*/\1/p')"
           if [[ -z "$JAVA_MAJOR" || ! "$JAVA_MAJOR" =~ ^[0-9]+$ ]]; then
             echo "::error::Failed to detect active Java major version from: $JAVA_VER_OUTPUT"
             exit 1
           fi
-          echo "Detected active Java major version: $JAVA_MAJOR"
+          echo "Detected Java major version: $JAVA_MAJOR"
           if (( JAVA_MAJOR < 17 )); then
-            echo "::error::Active Java major version ($JAVA_MAJOR) is lower than required Java 17."
+            echo "::error::Java major version ($JAVA_MAJOR) is below required Java 17."
             exit 1
           fi
 
@@ -46,62 +46,27 @@ jobs:
         with:
           gradle-version: "9.3.1"
 
-      - name: Create temporary debug keystore
+      - name: Verify signing key
         run: |
           set -euo pipefail
-          KEYSTORE_PATH="./debug.keystore"
-          if [[ -f "$KEYSTORE_PATH" ]]; then
-            echo "Temporary debug keystore already exists at $KEYSTORE_PATH."
-          else
-            echo "Generating temporary debug keystore at $KEYSTORE_PATH..."
-            KEYTOOL_BIN="keytool"
-            if [[ -n "${JAVA_HOME:-}" && -x "${JAVA_HOME}/bin/keytool" ]]; then
-              KEYTOOL_BIN="${JAVA_HOME}/bin/keytool"
-            fi
-            "$KEYTOOL_BIN" -genkeypair -v \
-              -keystore "$KEYSTORE_PATH" \
-              -storepass android \
-              -alias androiddebugkey \
-              -keypass android \
-              -dname "CN=Android Debug,O=Android,C=US" \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000
-          fi
-          if [[ ! -f "$KEYSTORE_PATH" || ! -s "$KEYSTORE_PATH" ]]; then
-            echo "::error::Failed to create temporary debug keystore at $KEYSTORE_PATH."
+          if [[ ! -f "./debug.keystore" || ! -s "./debug.keystore" ]]; then
+            echo "::error::debug.keystore is missing from the repository — updates would not install over the existing app."
             exit 1
           fi
-          echo "Confirmed ./debug.keystore exists."
+          echo "Verified permanent signing key is present."
 
-          FONT_PATH="app/src/main/res/font/inter.ttf"
-          if [[ ! -s "$FONT_PATH" ]]; then
-            echo "Restoring missing font resource at $FONT_PATH..."
-            mkdir -p "app/src/main/res/font"
-            if ! curl -fsSL --retry 3 "https://raw.githubusercontent.com/google/fonts/main/ofl/inter/Inter%5Bopsz%2Cwght%5D.ttf" -o "$FONT_PATH"; then
-              FALLBACK_TTF="$(find /usr/share/fonts -type f -name '*.ttf' 2>/dev/null | head -n 1 || true)"
-              if [[ -n "$FALLBACK_TTF" && -f "$FALLBACK_TTF" ]]; then
-                cp -f "$FALLBACK_TTF" "$FONT_PATH"
-              fi
-            fi
-          fi
-          if [[ ! -s "$FONT_PATH" ]]; then
-            echo "::error::Required font resource $FONT_PATH is missing."
-            exit 1
-          fi
+      - name: Build Encorde benchmark APK
+        run: gradle :app:assembleBenchmark --stacktrace --no-daemon
 
-      - name: Build debug APK
-        run: gradle :app:assembleDebug --stacktrace --no-daemon
-
-      - name: Verify debug APK
+      - name: Verify Encorde APK
         run: |
           set -euo pipefail
-          EXPECTED_APK="app/build/outputs/apk/debug/app-debug.apk"
+          EXPECTED_APK="app/build/outputs/apk/benchmark/app-benchmark.apk"
           if [[ ! -e "$EXPECTED_APK" ]]; then
-            echo "::error::Expected debug APK not found at $EXPECTED_APK"
+            echo "::error::Expected APK not found at $EXPECTED_APK"
             if [[ -d "app/build/outputs/apk" ]]; then
-              echo "Discovered APK paths inside app/build/outputs/apk:"
-              find "app/build/outputs/apk" -type f -name "*.apk" -print || true
+              echo "Files found inside app/build/outputs/apk:"
+              find "app/build/outputs/apk" -type f -print || true
             else
               echo "Directory app/build/outputs/apk does not exist."
             fi
@@ -119,38 +84,29 @@ jobs:
             echo "::error::$EXPECTED_APK does not have the .apk extension."
             exit 1
           fi
-          if [[ "$EXPECTED_APK" != "app/build/outputs/apk/debug/app-debug.apk" ]]; then
-            echo "::error::Selected APK path does not match app/build/outputs/apk/debug/app-debug.apk."
-            exit 1
-          fi
-          echo "Verified debug APK at $EXPECTED_APK ($(wc -c < "$EXPECTED_APK") bytes)."
+          echo "Verified APK at $EXPECTED_APK ($(wc -c < "$EXPECTED_APK") bytes)."
 
-      - name: Upload debug APK artifact
+      - name: Upload Encorde APK artifact
+        id: upload_artifact
         uses: actions/upload-artifact@v4
         with:
-          name: app-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: Encorde-apk
+          path: app/build/outputs/apk/benchmark/app-benchmark.apk
           if-no-files-found: error
 
-      - name: Prepare APK release asset
+      - name: Prepare Encorde release asset
         id: prepare_asset
         run: |
           set -euo pipefail
-          SOURCE_APK="app/build/outputs/apk/debug/app-debug.apk"
-          if [[ ! -f "$SOURCE_APK" || ! -s "$SOURCE_APK" ]]; then
-            echo "::error::Verified debug APK is missing or empty at $SOURCE_APK"
+          SOURCE_APK="app/build/outputs/apk/benchmark/app-benchmark.apk"
+          if [[ ! -f "$SOURCE_APK" || ! -s "$SOURCE_APK" || "$SOURCE_APK" != *.apk ]]; then
+            echo "::error::Verified APK is missing or invalid at $SOURCE_APK"
             exit 1
           fi
-          RAW_REPO_NAME="${GITHUB_REPOSITORY##*/}"
-          SAFE_REPO_NAME="$(echo "$RAW_REPO_NAME" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9._-]+/-/g; s/^-+//; s/-+$//')"
-          if [[ -z "$SAFE_REPO_NAME" ]]; then
-            SAFE_REPO_NAME="android-app"
-          fi
-          ASSET_FILENAME="${SAFE_REPO_NAME}-debug-build-${GITHUB_RUN_NUMBER}.apk"
-          RELEASE_ASSET_DIR="${RUNNER_TEMP}/apk-release-asset-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
-          mkdir -p "$RELEASE_ASSET_DIR"
-          ASSET_PATH="${RELEASE_ASSET_DIR}/${ASSET_FILENAME}"
-          cp -f "$SOURCE_APK" "$ASSET_PATH"
+          ASSET_DIR="$(mktemp -d "${RUNNER_TEMP}/encorde-release-XXXXXX")"
+          ASSET_FILENAME="Encorde-build-${GITHUB_RUN_NUMBER}.apk"
+          ASSET_PATH="${ASSET_DIR}/${ASSET_FILENAME}"
+          cp -- "$SOURCE_APK" "$ASSET_PATH"
           if [[ ! -f "$ASSET_PATH" || ! -s "$ASSET_PATH" || "$ASSET_PATH" != *.apk ]]; then
             echo "::error::Failed to prepare valid APK release asset at $ASSET_PATH"
             exit 1
@@ -159,8 +115,8 @@ jobs:
           echo "asset_filename=$ASSET_FILENAME" >> "$GITHUB_OUTPUT"
           echo "Prepared release asset: $ASSET_FILENAME"
 
-      - name: Publish APK to GitHub Releases
-        id: publish_release
+      - name: Publish Encorde to GitHub Releases
+        id: release
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -168,81 +124,65 @@ jobs:
           ASSET_FILENAME: ${{ steps.prepare_asset.outputs.asset_filename }}
         run: |
           set -euo pipefail
-          if ! command -v gh >/dev/null 2>&1; then
-            echo "::warning::GitHub CLI (gh) is not available on this runner."
-            exit 1
-          fi
           gh --version
           if [[ -z "${ASSET_PATH:-}" || ! -f "$ASSET_PATH" || ! -s "$ASSET_PATH" || "$ASSET_PATH" != *.apk ]]; then
-            echo "::warning::Prepared release asset is missing, empty, or not a .apk file: ${ASSET_PATH:-<empty>}"
+            echo "::warning::Prepared release asset is missing, empty, or not a .apk file."
             exit 1
           fi
-          RELEASE_TAG="debug-apk-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
-          RELEASE_TITLE="Debug APK Build #${GITHUB_RUN_NUMBER}"
-          NOTES_FILE="${RUNNER_TEMP}/release-notes-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}.md"
+          RELEASE_TAG="encorde-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          RELEASE_TITLE="Encorde · Build #${GITHUB_RUN_NUMBER}"
+          NOTES_FILE="$(mktemp "${RUNNER_TEMP}/encorde-release-notes-XXXXXX.md")"
           cat <<EOF > "$NOTES_FILE"
-          This is an automatically generated debug APK built by GitHub Actions.
+          Encorde — optimized build (minified, resource-shrunk, with baseline profile) built automatically by GitHub Actions. For personal use, not a Play Store release. Signed with the project's permanent debug key, so it installs as an update over the previous Encorde build and keeps your library, playlists and history.
 
-          - **Built by:** GitHub Actions
-          - **Workflow run number:** ${GITHUB_RUN_NUMBER}
-          - **Workflow run attempt:** ${GITHUB_RUN_ATTEMPT}
-          - **Source commit SHA:** ${GITHUB_SHA}
-          - **Intended use:** Testing only (not a Google Play Store production release)
-          - **Signing:** Signed only with a temporary debug keystore
+          - **Run number:** ${GITHUB_RUN_NUMBER}
+          - **Run attempt:** ${GITHUB_RUN_ATTEMPT}
+          - **Commit SHA:** ${GITHUB_SHA}
           EOF
           echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
           echo "release_title=$RELEASE_TITLE" >> "$GITHUB_OUTPUT"
-          if ! gh release create "$RELEASE_TAG" "${ASSET_PATH}#${ASSET_FILENAME}" \
+          gh release create "$RELEASE_TAG" "${ASSET_PATH}#${ASSET_FILENAME}" \
             --title "$RELEASE_TITLE" \
             --notes-file "$NOTES_FILE" \
             --target "$GITHUB_SHA" \
-            --latest; then
-            echo "::warning::GitHub Release publishing failed for tag $RELEASE_TAG. The app-debug-apk Actions artifact remains available."
-            exit 1
-          fi
+            --latest
 
-      - name: Report APK download result
+      - name: Report download result
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
-          PUBLISH_OUTCOME: ${{ steps.publish_release.outcome }}
+          UPLOAD_OUTCOME: ${{ steps.upload_artifact.outcome }}
+          RELEASE_OUTCOME: ${{ steps.release.outcome }}
           ASSET_FILENAME: ${{ steps.prepare_asset.outputs.asset_filename }}
         run: |
           set -euo pipefail
-          RELEASE_TAG="debug-apk-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
-          RELEASE_TITLE="Debug APK Build #${GITHUB_RUN_NUMBER}"
-          if [[ "${PUBLISH_OUTCOME:-}" == "success" ]] && gh release view "$RELEASE_TAG" --json url,tagName,name,assets >/dev/null 2>&1; then
+          RELEASE_TAG="encorde-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          if [[ "${RELEASE_OUTCOME:-}" == "success" ]] && gh release view "$RELEASE_TAG" --json url,tagName,name,assets >/dev/null 2>&1; then
             RELEASE_URL="$(gh release view "$RELEASE_TAG" --json url --jq '.url')"
             CONFIRMED_TAG="$(gh release view "$RELEASE_TAG" --json tagName --jq '.tagName')"
             CONFIRMED_TITLE="$(gh release view "$RELEASE_TAG" --json name --jq '.name')"
             CONFIRMED_ASSET="$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[0].name')"
             echo "GitHub Release published successfully."
-            echo "Release tag: $CONFIRMED_TAG"
-            echo "Release title: $CONFIRMED_TITLE"
-            echo "Release page URL: $RELEASE_URL"
-            echo "APK asset filename: $CONFIRMED_ASSET"
+            echo "Tag: $CONFIRMED_TAG"
+            echo "Title: $CONFIRMED_TITLE"
+            echo "Release URL: $RELEASE_URL"
+            echo "APK filename: $CONFIRMED_ASSET"
             {
-              echo "## Debug APK Build & Release Summary"
-              echo "- **APK build & Actions artifact upload:** Succeeded"
-              echo "- **GitHub Release publishing:** Succeeded"
-              echo "- **Release title:** ${CONFIRMED_TITLE}"
-              echo "- **Release tag:** \`${CONFIRMED_TAG}\`"
-              echo "- **Direct GitHub Release page URL:** ${RELEASE_URL}"
-              echo "- **APK asset filename:** \`${CONFIRMED_ASSET}\`"
+              echo "## Encorde Build & Release Summary"
+              echo "- **Tag:** \`${CONFIRMED_TAG}\`"
+              echo "- **Title:** ${CONFIRMED_TITLE}"
+              echo "- **Release URL:** ${RELEASE_URL}"
+              echo "- **APK filename:** \`${CONFIRMED_ASSET}\`"
               echo ""
-              echo "You can download the APK directly on your phone from the **Assets** section of the [GitHub Release page](${RELEASE_URL})."
-              echo "The normal GitHub Actions artifact named \`app-debug-apk\` is also available on this workflow run as a backup."
+              echo "Download Encorde from the release Assets section. The Actions artifact Encorde-apk is also available as a backup."
+            } >> "$GITHUB_STEP_SUMMARY"
+          elif [[ "${UPLOAD_OUTCOME:-}" == "success" ]]; then
+            echo "::warning::Publishing to GitHub Releases failed, but the build succeeded and the Actions artifact Encorde-apk is available."
+            {
+              echo "## Encorde Build & Release Summary"
+              echo ""
+              echo "> **Warning:** Publishing to GitHub Releases failed, but the build succeeded and the Actions artifact \`Encorde-apk\` is available."
             } >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "::warning::GitHub Release publishing did not succeed. The debug APK build succeeded and the Actions artifact named app-debug-apk remains available."
-            echo "APK build succeeded."
-            echo "Actions artifact available: app-debug-apk"
-            {
-              echo "## Debug APK Build & Release Summary"
-              echo "- **APK build & Actions artifact upload:** Succeeded"
-              echo "- **GitHub Release publishing:** Failed (warning)"
-              echo ""
-              echo "> **Warning:** Publishing the APK to GitHub Releases failed, but the debug APK build succeeded."
-              echo "> Download your APK from the **Artifacts** section of this workflow run using the artifact named \`app-debug-apk\`."
-            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::Build or artifact upload did not complete; GitHub Release was not published."
           fi

@@ -303,32 +303,32 @@ fun fastScrollMonthYear(epochSeconds: Long): String {
 }
 
 fun fastScrollTrackKey(track: AudioTrack, sortOrder: TabSortOrder): String = when (sortOrder.field) {
-    SortField.TITLE -> fastScrollInitial(track.title)
-    SortField.ARTIST -> fastScrollInitial(track.artist)
-    SortField.ALBUM -> fastScrollInitial(track.album)
-    SortField.DATE_ADDED -> fastScrollMonthYear(track.dateAddedSec)
-    SortField.DURATION -> formatDuration(track.durationMs)
+    SortField.TITLE -> track.titleInitial
+    SortField.ARTIST -> track.artistInitial
+    SortField.ALBUM -> track.albumInitial
+    SortField.DATE_ADDED -> track.addedMonthYear
+    SortField.DURATION -> track.formattedDuration
 }
 
 fun fastScrollAlbumKey(album: AlbumGroup, sortOrder: TabSortOrder): String = when (sortOrder.field) {
-    SortField.TITLE, SortField.ALBUM -> fastScrollInitial(album.name)
-    SortField.ARTIST -> fastScrollInitial(album.artist)
-    SortField.DATE_ADDED -> fastScrollMonthYear(album.tracks.maxOfOrNull { it.dateAddedSec } ?: 0L)
-    SortField.DURATION -> formatDuration(album.tracks.sumOf { it.durationMs })
+    SortField.TITLE, SortField.ALBUM -> album.nameInitial
+    SortField.ARTIST -> album.artistInitial
+    SortField.DATE_ADDED -> album.addedMonthYear
+    SortField.DURATION -> album.formattedTotalDuration
 }
 
 fun fastScrollFolderKey(folder: FolderGroup, sortOrder: TabSortOrder): String = when (sortOrder.field) {
-    SortField.TITLE -> fastScrollInitial(folder.folderName)
-    SortField.ARTIST -> fastScrollInitial(folder.tracks.firstOrNull()?.artist ?: folder.folderName)
-    SortField.ALBUM -> fastScrollInitial(folder.tracks.firstOrNull()?.album ?: folder.folderName)
-    SortField.DATE_ADDED -> fastScrollMonthYear(folder.tracks.maxOfOrNull { it.dateAddedSec } ?: 0L)
-    SortField.DURATION -> formatDuration(folder.tracks.sumOf { it.durationMs })
+    SortField.TITLE -> folder.nameInitial
+    SortField.ARTIST -> folder.tracks.firstOrNull()?.artistInitial ?: folder.nameInitial
+    SortField.ALBUM -> folder.tracks.firstOrNull()?.albumInitial ?: folder.nameInitial
+    SortField.DATE_ADDED -> folder.addedMonthYear
+    SortField.DURATION -> folder.formattedTotalDuration
 }
 
 fun fastScrollPlaylistKey(playlist: PlaylistWithTracks, sortOrder: TabSortOrder): String = when (sortOrder.field) {
-    SortField.TITLE -> fastScrollInitial(playlist.name)
-    SortField.ARTIST -> fastScrollInitial(playlist.tracks.firstOrNull()?.artist ?: playlist.name)
-    SortField.ALBUM -> fastScrollInitial(playlist.tracks.firstOrNull()?.album ?: playlist.name)
-    SortField.DATE_ADDED -> fastScrollMonthYear(playlist.createdAt / 1000L)
-    SortField.DURATION -> formatDuration(playlist.tracks.sumOf { it.durationMs })
+    SortField.TITLE -> playlist.nameInitial
+    SortField.ARTIST -> playlist.tracks.firstOrNull()?.artistInitial ?: playlist.nameInitial
+    SortField.ALBUM -> playlist.tracks.firstOrNull()?.albumInitial ?: playlist.nameInitial
+    SortField.DATE_ADDED -> playlist.createdMonthYear
+    SortField.DURATION -> playlist.formattedTotalDuration
 }

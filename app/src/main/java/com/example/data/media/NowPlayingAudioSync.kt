@@ -1,5 +1,6 @@
 package com.example.data.media
 
+import androidx.compose.runtime.Stable
 import kotlin.math.abs
 import kotlin.math.exp
 
@@ -14,6 +15,7 @@ import kotlin.math.exp
  *   burst of past beats never fires.
  * - Suppresses beat firing while paused, while scrubbing, or while the screen is not visible.
  */
+@Stable
 class NowPlayingAudioSync(
     initialTrackKey: String = ""
 ) {
@@ -75,7 +77,7 @@ class NowPlayingAudioSync(
         private set
 
     val isUsingOfflineAnalysis: Boolean
-        get() = currentAnalysis != null && currentAnalysis!!.spectrum.frameCount > 0
+        get() = (currentAnalysis?.spectrum?.frameCount ?: 0) > 0
 
     /**
      * Called when the active song changes; resets smoothing, fallback buffers, and beat indexes via binary search.

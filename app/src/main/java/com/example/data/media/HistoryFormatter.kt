@@ -1,5 +1,6 @@
 package com.example.data.media
 
+import androidx.compose.runtime.Immutable
 import com.example.data.local.PlayEventEntity
 import com.example.data.local.PlayEventHistoryRow
 import com.example.data.model.AudioTrack
@@ -9,12 +10,14 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 
+@Immutable
 data class HistoryDayGroup<T>(
     val dayKey: String,
     val label: String,
     val events: List<T>
 )
 
+@Immutable
 data class WeeklyHistorySummary(
     val playCount: Int = 0,
     val totalListenedMs: Long = 0L,
@@ -25,12 +28,15 @@ data class WeeklyHistorySummary(
     val topSongPlaysThisWeek: Int = 0
 )
 
+@Immutable
 sealed interface HistoryPagingItem {
+    @Immutable
     data class Header(
         val dayKey: String,
         val label: String
     ) : HistoryPagingItem
 
+    @Immutable
     data class Event(
         val row: PlayEventHistoryRow,
         val dayKey: String,
@@ -62,7 +68,10 @@ object HistoryFormatter {
         timeZone: TimeZone = TimeZone.getDefault()
     ): String {
         val today = startOfDayCalendar(nowMs, timeZone)
-        val yesterday = (today.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -1) }
+        val yesterday = Calendar.getInstance(timeZone).apply {
+            timeInMillis = today.timeInMillis
+            add(Calendar.DAY_OF_YEAR, -1)
+        }
         val target = startOfDayCalendar(playedAtMs, timeZone)
 
         return when {
@@ -118,7 +127,10 @@ object HistoryFormatter {
     ): String {
         if (lastPlayedAtMs <= 0L) return "Not played yet"
         val today = startOfDayCalendar(nowMs, timeZone)
-        val yesterday = (today.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -1) }
+        val yesterday = Calendar.getInstance(timeZone).apply {
+            timeInMillis = today.timeInMillis
+            add(Calendar.DAY_OF_YEAR, -1)
+        }
         val target = startOfDayCalendar(lastPlayedAtMs, timeZone)
         val timeText = formatPlayTime(lastPlayedAtMs, timeZone)
         return when {
@@ -170,8 +182,9 @@ object HistoryFormatter {
             val ts = timestampProvider(item)
             val key = dayKey(ts, timeZone)
             if (key != currentKey) {
-                if (currentKey != null && bucket.isNotEmpty()) {
-                    groups.add(HistoryDayGroup(currentKey!!, currentLabel, bucket))
+                val prevKey = currentKey
+                if (prevKey != null && bucket.isNotEmpty()) {
+                    groups.add(HistoryDayGroup(prevKey, currentLabel, bucket))
                 }
                 currentKey = key
                 currentLabel = formatDayHeader(ts, nowMs, timeZone)
@@ -179,8 +192,9 @@ object HistoryFormatter {
             }
             bucket.add(item)
         }
-        if (currentKey != null && bucket.isNotEmpty()) {
-            groups.add(HistoryDayGroup(currentKey!!, currentLabel, bucket))
+        val finalKey = currentKey
+        if (finalKey != null && bucket.isNotEmpty()) {
+            groups.add(HistoryDayGroup(finalKey, currentLabel, bucket))
         }
         return groups
     }
@@ -272,7 +286,8 @@ object HistoryFormatter {
             isFavorite = songId in favoriteUris,
             relativePath = relativePath.orEmpty(),
             displayTitle = resolvedTitle,
-            displayArtist = resolvedArtist
+            displayArtist = resolvedArtist,
+            useOriginalTitle = useOriginalTitle == true
         )
     }
 

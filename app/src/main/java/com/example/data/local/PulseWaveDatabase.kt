@@ -21,7 +21,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         SearchIndexEntity::class,
         SearchIndexFtsEntity::class
     ],
-    version = 6,
+    version = 8,
     exportSchema = false
 )
 abstract class PulseWaveDatabase : RoomDatabase() {
@@ -180,6 +180,42 @@ abstract class PulseWaveDatabase : RoomDatabase() {
             }
         }
 
+        internal val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `songs` ADD COLUMN `useOriginalTitle` INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        internal val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_songs_displayTitle` ON `songs` (`displayTitle`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_songs_displayArtist` ON `songs` (`displayArtist`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_songs_groupId` ON `songs` (`groupId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_songs_folderName` ON `songs` (`folderName`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_songs_lastPlayedAt` ON `songs` (`lastPlayedAt`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_songs_playCount` ON `songs` (`playCount`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_songs_dateAddedSec` ON `songs` (`dateAddedSec`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_play_events_songId` ON `play_events` (`songId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_play_events_playedAt` ON `play_events` (`playedAt`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_playlist_tracks_playlistId` ON `playlist_tracks` (`playlistId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_playlist_tracks_trackUri` ON `playlist_tracks` (`trackUri`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_playlist_tracks_playlistId_position` ON `playlist_tracks` (`playlistId`, `position`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_hidden_tracks_trackUri` ON `hidden_tracks` (`trackUri`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_hidden_tracks_hiddenAt` ON `hidden_tracks` (`hiddenAt`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_download_records_savedUri` ON `download_records` (`savedUri`)")
+            }
+        }
+
+        val ALL_MIGRATIONS: Array<Migration> = arrayOf(
+            MIGRATION_1_2,
+            MIGRATION_2_3,
+            MIGRATION_3_4,
+            MIGRATION_4_5,
+            MIGRATION_5_6,
+            MIGRATION_6_7,
+            MIGRATION_7_8
+        )
+
         fun getInstance(context: Context): PulseWaveDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -188,7 +224,7 @@ abstract class PulseWaveDatabase : RoomDatabase() {
                     "pulsewave_db"
                 )
                     .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
-                    .addMigrations(MIGRATION_4_5, MIGRATION_5_6)
+                    .addMigrations(MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
                     .build()
                     .also { INSTANCE = it }
             }

@@ -7,12 +7,12 @@ import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Shader
 import android.graphics.Typeface
+import android.util.LruCache
 import androidx.compose.ui.graphics.toArgb
 import androidx.core.content.res.ResourcesCompat
 import com.example.R
 import com.example.ui.theme.DarkTokens
 import com.example.ui.theme.LightTokens
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Generated fallback cover renderer (theme disc colors + large first letter in Inter).
@@ -20,7 +20,7 @@ import java.util.concurrent.ConcurrentHashMap
  */
 object ArtworkPaletteCache {
 
-    private val generatedCoverCache = ConcurrentHashMap<String, Bitmap>()
+    private val generatedCoverCache = object : LruCache<String, Bitmap>(16) {}
 
     fun renderGeneratedCoverBitmap(
         context: Context,
@@ -30,7 +30,7 @@ object ArtworkPaletteCache {
     ): Bitmap {
         val initial = firstTitleGlyph(title)
         val cacheKey = "${initial}_${sizePx}_${if (isDark) "dark" else "light"}"
-        generatedCoverCache[cacheKey]?.let { if (!it.isRecycled) return it }
+        generatedCoverCache.get(cacheKey)?.let { if (!it.isRecycled) return it }
 
         val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
@@ -82,7 +82,7 @@ object ArtworkPaletteCache {
         val baseline = (sizePx / 2f) - (fm.ascent + fm.descent) / 2f
         canvas.drawText(initial, sizePx / 2f, baseline, textPaint)
 
-        generatedCoverCache[cacheKey] = bmp
+        generatedCoverCache.put(cacheKey, bmp)
         return bmp
     }
 

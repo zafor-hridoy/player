@@ -4,6 +4,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -303,10 +305,52 @@ class OrbitProgressTest {
 
     @Test
     fun `comet tail fades from normal trace opacity to full opacity at the dot and path rebuild throttles to 30Hz`() {
-        val firstSliceAlpha = computeCometTailSliceAlpha(0, ORBIT_COMET_STEPS)
-        val lastSliceAlpha = computeCometTailSliceAlpha(ORBIT_COMET_STEPS - 1, ORBIT_COMET_STEPS)
-        assertTrue(firstSliceAlpha > ORBIT_TRACE_NORMAL_ALPHA)
-        assertEquals(1.0f, lastSliceAlpha, 1e-4f)
+        // Light mode: normal opacity = 0.75 at tail start, 1.0 at the dot
+        val lightTailStartAlpha = computeCometTailSliceAlpha(
+            stepIndex = 0,
+            stepCount = ORBIT_COMET_STEPS,
+            normalAlpha = ORBIT_TRACE_LIGHT_NORMAL_ALPHA
+        )
+        val lightDotAlpha = computeCometTailSliceAlpha(
+            stepIndex = ORBIT_COMET_STEPS - 1,
+            stepCount = ORBIT_COMET_STEPS,
+            normalAlpha = ORBIT_TRACE_LIGHT_NORMAL_ALPHA
+        )
+        assertEquals(0.75f, lightTailStartAlpha, 1e-4f)
+        assertEquals(1.0f, lightDotAlpha, 1e-4f)
+
+        // Dark mode: normal opacity = 0.70 at tail start, 1.0 at the dot, with >= 3:1 contrast against canvas
+        val darkTailStartAlpha = computeCometTailSliceAlpha(
+            stepIndex = 0,
+            stepCount = ORBIT_COMET_STEPS,
+            normalAlpha = ORBIT_TRACE_DARK_NORMAL_ALPHA
+        )
+        val darkDotAlpha = computeCometTailSliceAlpha(
+            stepIndex = ORBIT_COMET_STEPS - 1,
+            stepCount = ORBIT_COMET_STEPS,
+            normalAlpha = ORBIT_TRACE_DARK_NORMAL_ALPHA
+        )
+        assertEquals(0.70f, darkTailStartAlpha, 1e-4f)
+        assertEquals(1.0f, darkDotAlpha, 1e-4f)
+
+        val darkStyle = com.example.ui.theme.BeatVisualColorMath.resolveThemeStyle(
+            isDark = true,
+            songAccent = com.example.ui.theme.DarkTokens.accent
+        )
+        val darkResolved = resolveOrbitRingColors(darkStyle)
+        assertEquals(0.70f, darkResolved.normalTraceAlpha, 1e-4f)
+        val darkTraceOnCanvas = Color(
+            darkResolved.traceColor.red,
+            darkResolved.traceColor.green,
+            darkResolved.traceColor.blue,
+            darkResolved.normalTraceAlpha
+        ).compositeOver(com.example.ui.theme.DarkTokens.canvas)
+        assertTrue(
+            com.example.ui.theme.NowPlayingColorMath.contrastRatio(
+                darkTraceOnCanvas,
+                com.example.ui.theme.DarkTokens.canvas
+            ) >= 3.0f
+        )
 
         // Bass beat pulse: 1.0 -> 1.5 -> 1.0 over 280ms
         assertEquals(1.0f, computeBassBeatPulseScale(0f, reducedMotion = false), 1e-3f)

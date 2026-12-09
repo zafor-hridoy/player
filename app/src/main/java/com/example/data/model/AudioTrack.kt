@@ -1,5 +1,13 @@
 package com.example.data.model
 
+import androidx.compose.runtime.Immutable
+import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.toImmutableList
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+@Immutable
 data class AudioTrack(
     val id: Long,
     val contentUri: String,
@@ -17,8 +25,42 @@ data class AudioTrack(
     val displayTitle: String = title,
     val displayArtist: String = artist,
     val groupId: String = contentUri,
-    val bitrateKbps: Int = 0
-)
+    val bitrateKbps: Int = 0,
+    val useOriginalTitle: Boolean = false
+) {
+    val formattedDuration: String = formatTrackDuration(durationMs)
+    val titleInitial: String = extractInitial(title)
+    val artistInitial: String = extractInitial(artist)
+    val albumInitial: String = extractInitial(album)
+    val addedMonthYear: String = formatEpochMonthYear(dateAddedSec)
+}
+
+internal fun formatTrackDuration(durationMs: Long): String {
+    val totalSeconds = (durationMs.coerceAtLeast(0L)) / 1000L
+    val hours = totalSeconds / 3600L
+    val minutes = (totalSeconds % 3600L) / 60L
+    val seconds = totalSeconds % 60L
+    return if (hours > 0L) {
+        String.format(Locale.US, "%d:%02d:%02d", hours, minutes, seconds)
+    } else {
+        String.format(Locale.US, "%d:%02d", minutes, seconds)
+    }
+}
+
+internal fun extractInitial(value: String): String {
+    val first = value.trim().firstOrNull { it.isLetterOrDigit() } ?: return "#"
+    return if (first.isLetter()) first.uppercaseChar().toString() else "#"
+}
+
+private val monthYearThreadLocal = object : ThreadLocal<SimpleDateFormat>() {
+    override fun initialValue(): SimpleDateFormat = SimpleDateFormat("MMM ''yy", Locale.US)
+}
+
+internal fun formatEpochMonthYear(epochSeconds: Long): String {
+    if (epochSeconds <= 0L) return "#"
+    val fmt = monthYearThreadLocal.get() ?: SimpleDateFormat("MMM ''yy", Locale.US)
+    return fmt.format(Date(epochSeconds * 1000L))
+}
 
 enum class AutoPlaylistKind(val title: String, val subtitle: String) {
     FAVORITES("Favorites", "Liked songs"),
@@ -27,34 +69,106 @@ enum class AutoPlaylistKind(val title: String, val subtitle: String) {
     MOST_PLAYED("Most played", "Top tracks on device")
 }
 
+@Immutable
 data class AutoPlaylist(
     val kind: AutoPlaylistKind,
-    val tracks: List<AudioTrack>
-)
+    val tracks: ImmutableList<AudioTrack>
+) {
+    constructor(
+        kind: AutoPlaylistKind,
+        tracks: List<AudioTrack>
+    ) : this(
+        kind = kind,
+        tracks = tracks.toImmutableList()
+    )
+}
 
+@Immutable
 data class AlbumGroup(
     val name: String,
     val artist: String,
     val albumArtUri: String?,
-    val tracks: List<AudioTrack>
-)
+    val tracks: ImmutableList<AudioTrack>
+) {
+    val nameInitial: String = extractInitial(name)
+    val artistInitial: String = extractInitial(artist)
+    val totalDurationFormatted: String = formatTrackDuration(tracks.sumOf { it.durationMs })
+    val formattedTotalDuration: String = totalDurationFormatted
+    val latestAddedMonthYear: String = formatEpochMonthYear(tracks.maxOfOrNull { it.dateAddedSec } ?: 0L)
+    val addedMonthYear: String = latestAddedMonthYear
 
+    constructor(
+        name: String,
+        artist: String,
+        albumArtUri: String?,
+        tracks: List<AudioTrack>
+    ) : this(
+        name = name,
+        artist = artist,
+        albumArtUri = albumArtUri,
+        tracks = tracks.toImmutableList()
+    )
+}
+
+@Immutable
 data class ArtistGroup(
     val name: String,
-    val tracks: List<AudioTrack>
-)
+    val tracks: ImmutableList<AudioTrack>
+) {
+    constructor(
+        name: String,
+        tracks: List<AudioTrack>
+    ) : this(
+        name = name,
+        tracks = tracks.toImmutableList()
+    )
+}
 
+@Immutable
 data class FolderGroup(
     val folderName: String,
-    val tracks: List<AudioTrack>
-)
+    val tracks: ImmutableList<AudioTrack>
+) {
+    val nameInitial: String = extractInitial(folderName)
+    val totalDurationFormatted: String = formatTrackDuration(tracks.sumOf { it.durationMs })
+    val formattedTotalDuration: String = totalDurationFormatted
+    val latestAddedMonthYear: String = formatEpochMonthYear(tracks.maxOfOrNull { it.dateAddedSec } ?: 0L)
+    val addedMonthYear: String = latestAddedMonthYear
 
+    constructor(
+        folderName: String,
+        tracks: List<AudioTrack>
+    ) : this(
+        folderName = folderName,
+        tracks = tracks.toImmutableList()
+    )
+}
+
+@Immutable
 data class PlaylistWithTracks(
     val id: Long,
     val name: String,
     val createdAt: Long,
-    val tracks: List<AudioTrack>
-)
+    val tracks: ImmutableList<AudioTrack>
+) {
+    val nameInitial: String = extractInitial(name)
+    val totalDurationMs: Long = tracks.sumOf { it.durationMs }
+    val totalDurationFormatted: String = formatTrackDuration(totalDurationMs)
+    val formattedTotalDuration: String = totalDurationFormatted
+    val createdMonthYear: String = formatEpochMonthYear(createdAt / 1000L)
+
+    constructor(
+        id: Long,
+        name: String,
+        createdAt: Long,
+        tracks: List<AudioTrack>
+    ) : this(
+        id = id,
+        name = name,
+        createdAt = createdAt,
+        tracks = tracks.toImmutableList()
+    )
+}
 
 enum class DownloadStatus {
     DOWNLOADING,
@@ -62,6 +176,7 @@ enum class DownloadStatus {
     FAILED
 }
 
+@Immutable
 data class DownloadTask(
     val id: String,
     val fileName: String,

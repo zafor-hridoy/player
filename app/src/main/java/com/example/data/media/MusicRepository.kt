@@ -1,6 +1,8 @@
 package com.example.data.media
 
 import android.net.Uri
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.Stable
 import androidx.paging.PagingSource
 import com.example.data.local.DownloadRecordEntity
 import com.example.data.local.FavoriteTrackEntity
@@ -13,25 +15,31 @@ import com.example.data.local.PlaylistTrackEntity
 import com.example.data.local.SearchIndexEntity
 import com.example.data.local.SongEntity
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 
+@Immutable
 data class DeletedPlaylistSnapshot(
     val playlist: PlaylistEntity,
     val tracks: List<PlaylistTrackEntity>
 )
 
+@Stable
 class MusicRepository(
     private val dao: MusicDao,
     private val scanner: MediaStoreScanner
 ) {
-    val songsFlow: Flow<List<SongEntity>> = dao.observeSongs()
-    val playlistsFlow: Flow<List<PlaylistEntity>> = dao.observePlaylists()
-    val playlistTracksFlow: Flow<List<PlaylistTrackEntity>> = dao.observeAllPlaylistTracks()
-    val favoriteUrisFlow: Flow<List<String>> = dao.observeFavoriteUris()
-    val importedTracksFlow = dao.observeImportedTracks()
-    val downloadRecordsFlow: Flow<List<DownloadRecordEntity>> = dao.observeDownloadRecords()
-    val visiblePlayEventsFlow: Flow<List<PlayEventEntity>> = dao.observeVisiblePlayEvents()
-    val hiddenTracksFlow: Flow<List<HiddenTrackEntity>> = dao.observeHiddenTracks()
+    val songsFlow: Flow<List<SongEntity>> = dao.observeSongs().distinctUntilChanged()
+    val playlistsFlow: Flow<List<PlaylistEntity>> = dao.observePlaylists().distinctUntilChanged()
+    val playlistTracksFlow: Flow<List<PlaylistTrackEntity>> = dao.observeAllPlaylistTracks().distinctUntilChanged()
+    val favoriteUrisFlow: Flow<List<String>> = dao.observeFavoriteUris().distinctUntilChanged()
+    val importedTracksFlow = dao.observeImportedTracks().distinctUntilChanged()
+    val downloadRecordsFlow: Flow<List<DownloadRecordEntity>> = dao.observeDownloadRecords().distinctUntilChanged()
+    val visiblePlayEventsFlow: Flow<List<PlayEventEntity>> = dao.observeVisiblePlayEvents().distinctUntilChanged()
+    val hiddenTracksFlow: Flow<List<HiddenTrackEntity>> = dao.observeHiddenTracks().distinctUntilChanged()
+
+    @Volatile
+    private var cachedKnownArtists: Set<String>? = null
 
     fun historyPagingSource(): PagingSource<Int, PlayEventHistoryRow> = dao.pagingSourceHistory()
 
@@ -61,34 +69,66 @@ class MusicRepository(
         excludedUris: Set<String> = emptySet(),
         hasAudioPermission: Boolean = true
     ) {
-        if (songs.isNotEmpty()) {
-            val grouped = DuplicateSongGrouper.assignSongEntityGroupIds(songs)
-            dao.upsertSongsPreservingStats(grouped)
-        }
-        if (excludedUris.isNotEmpty()) {
-            excludedUris.chunked(500).forEach { chunk ->
-                dao.deleteSongsByUris(chunk)
-            }
-        }
-        if (hasAudioPermission) {
-            val importedUris = dao.observeImportedTracks().first().mapTo(HashSet()) { it.trackUri }
-            val activeScannedUris = songs.mapTo(HashSet(songs.size)) { it.contentUri }
-            val staleUris = dao.getAllSongsSync()
-                .asSequence()
-                .map { it.contentUri }
-                .filter { uri -> uri !in activeScannedUris && uri !in importedUris }
-                .toList()
-            if (staleUris.isNotEmpty()) {
-                staleUris.chunked(500).forEach { chunk ->
-                    dao.deleteSongsByUris(chunk)
+        val existingSongs = dao.getAllSongsSync()
+        val existingByUri = existingSongs.associateBy { it.contentUri }
+        val grouped = if (songs.isNotEmpty()) {
+            val knownArtists = buildSet {
+                songs.forEach { song ->
+                    if (!TrackMetadataParser.isMissingArtist(song.rawArtist)) add(song.rawArtist)
                 }
             }
+            cachedKnownArtists = knownArtists
+            val reconciled = songs.map { song ->
+                val prev = existingByUri[song.contentUri]
+                val effectiveUseOriginal = song.useOriginalTitle || (prev?.useOriginalTitle == true)
+                if (effectiveUseOriginal) {
+                    val parsed = TrackMetadataParser.parse(
+                        rawTitle = song.rawTitle.ifBlank { song.displayTitle },
+                        rawArtist = song.rawArtist,
+                        album = song.album,
+                        folderName = song.folderName,
+                        knownArtists = knownArtists,
+                        useOriginalTitle = true
+                    )
+                    song.copy(
+                        useOriginalTitle = true,
+                        displayTitle = parsed.title,
+                        displayArtist = parsed.artist,
+                        metadataVersion = TrackMetadataParser.METADATA_VERSION
+                    )
+                } else {
+                    song
+                }
+            }
+            DuplicateSongGrouper.assignSongEntityGroupIds(reconciled)
+        } else {
+            emptyList()
         }
+
+        val urisToDelete = buildSet {
+            addAll(excludedUris)
+            if (hasAudioPermission) {
+                val importedUris = dao.getAllImportedTrackUrisSync().toHashSet()
+                val activeScannedUris = songs.mapTo(HashSet(songs.size)) { it.contentUri }
+                existingSongs.forEach { existing ->
+                    val uri = existing.contentUri
+                    if (uri !in activeScannedUris && uri !in importedUris) {
+                        add(uri)
+                    }
+                }
+            }
+        }.toList()
+
+        dao.syncScannedSongsTransaction(
+            groupedSongs = grouped,
+            urisToDelete = urisToDelete
+        )
     }
 
     /**
      * Backfills displayTitle and displayArtist in Room for any existing songs or imported tracks
-     * whose stored metadata is missing, uses old casing, or was parsed with an older parser version.
+     * whose stored metadata is missing, uses old casing, or was parsed with an older parser version,
+     * while respecting each song's [SongEntity.useOriginalTitle] flag.
      */
     suspend fun backfillSongMetadata() {
         val existingSongs = dao.getAllSongsSync()
@@ -103,23 +143,24 @@ class MusicRepository(
                 if (!TrackMetadataParser.isMissingArtist(imp.artist)) add(imp.artist)
             }
         }
+        cachedKnownArtists = knownArtists
 
         val toUpsert = mutableListOf<SongEntity>()
 
         existingSongs.forEach { song ->
-            val needsParse = song.displayTitle.isBlank() ||
-                song.displayArtist.isBlank() ||
-                song.displayArtist == "Unknown Artist" ||
+            val parsed = TrackMetadataParser.parse(
+                rawTitle = song.rawTitle.ifBlank { song.displayTitle },
+                rawArtist = song.rawArtist,
+                album = song.album,
+                folderName = song.folderName,
+                knownArtists = knownArtists,
+                useOriginalTitle = song.useOriginalTitle
+            )
+            val needsUpdate = song.displayTitle != parsed.title ||
+                song.displayArtist != parsed.artist ||
                 song.metadataVersion < TrackMetadataParser.METADATA_VERSION ||
                 song.groupId.isBlank()
-            if (needsParse) {
-                val parsed = TrackMetadataParser.parse(
-                    rawTitle = song.rawTitle.ifBlank { song.displayTitle },
-                    rawArtist = song.rawArtist,
-                    album = song.album,
-                    folderName = song.folderName,
-                    knownArtists = knownArtists
-                )
+            if (needsUpdate) {
                 val updated = song.copy(
                     displayTitle = parsed.title,
                     displayArtist = parsed.artist,
@@ -163,9 +204,9 @@ class MusicRepository(
 
         if (byUri.isNotEmpty()) {
             val allRegrouped = DuplicateSongGrouper.assignSongEntityGroupIds(byUri.values.toList())
+            val existingByUri = existingSongs.associateBy { it.contentUri }
             val needsSave = allRegrouped.filter { regrouped ->
-                val orig = existingSongs.firstOrNull { it.contentUri == regrouped.contentUri }
-                orig != regrouped
+                existingByUri[regrouped.contentUri] != regrouped
             }
             if (needsSave.isNotEmpty()) {
                 dao.upsertSongsPreservingStats(needsSave)
@@ -175,10 +216,86 @@ class MusicRepository(
         }
     }
 
+    private suspend fun getOrLoadKnownArtists(): Set<String> {
+        cachedKnownArtists?.let { return it }
+        val loaded = dao.getDistinctRawArtistsSync()
+            .filterNot { TrackMetadataParser.isMissingArtist(it) }
+            .toSet()
+        cachedKnownArtists = loaded
+        return loaded
+    }
+
+    /**
+     * Sets the per-song [useOriginalTitle] flag in Room and recomputes [SongEntity.displayTitle]
+     * and [SongEntity.displayArtist] immediately using a targeted single-row lookup
+     * (`dao.getSongByUriSync`) rather than loading the entire songs table.
+     */
+    suspend fun setUseOriginalTitle(
+        contentUri: String,
+        useOriginalTitle: Boolean,
+        fallbackTrack: com.example.data.model.AudioTrack? = null
+    ): SongEntity? {
+        val knownArtists = getOrLoadKnownArtists()
+        val existing = dao.getSongByUriSync(contentUri)
+        if (existing != null) {
+            val parsed = TrackMetadataParser.parse(
+                rawTitle = existing.rawTitle.ifBlank { existing.displayTitle },
+                rawArtist = existing.rawArtist,
+                album = existing.album,
+                folderName = existing.folderName,
+                knownArtists = knownArtists,
+                useOriginalTitle = useOriginalTitle
+            )
+            dao.updateSongOriginalTitlePreference(
+                contentUri = contentUri,
+                useOriginalTitle = useOriginalTitle,
+                displayTitle = parsed.title,
+                displayArtist = parsed.artist,
+                metadataVersion = TrackMetadataParser.METADATA_VERSION
+            )
+            return existing.copy(
+                useOriginalTitle = useOriginalTitle,
+                displayTitle = parsed.title,
+                displayArtist = parsed.artist,
+                metadataVersion = TrackMetadataParser.METADATA_VERSION
+            )
+        } else if (fallbackTrack != null) {
+            val parsed = TrackMetadataParser.parse(
+                rawTitle = fallbackTrack.title,
+                rawArtist = fallbackTrack.artist,
+                album = fallbackTrack.album,
+                folderName = fallbackTrack.folderName,
+                knownArtists = knownArtists,
+                useOriginalTitle = useOriginalTitle
+            )
+            val created = SongEntity(
+                contentUri = fallbackTrack.contentUri,
+                mediaStoreId = fallbackTrack.id.coerceAtLeast(0L),
+                rawTitle = fallbackTrack.title,
+                rawArtist = fallbackTrack.artist,
+                displayTitle = parsed.title,
+                displayArtist = parsed.artist,
+                album = fallbackTrack.album,
+                folderName = fallbackTrack.folderName,
+                mimeType = fallbackTrack.mimeType,
+                durationMs = fallbackTrack.durationMs,
+                sizeBytes = fallbackTrack.sizeBytes,
+                albumArtUri = fallbackTrack.albumArtUri,
+                dateAddedSec = fallbackTrack.dateAddedSec,
+                relativePath = fallbackTrack.relativePath,
+                metadataVersion = TrackMetadataParser.METADATA_VERSION,
+                groupId = fallbackTrack.groupId.ifBlank { fallbackTrack.contentUri },
+                useOriginalTitle = useOriginalTitle
+            )
+            dao.upsertSong(created)
+            return created
+        }
+        return null
+    }
+
     suspend fun importAudioFile(uri: Uri): Boolean {
         val extracted = scanner.extractSafTrack(uri) ?: return false
-        dao.insertImportedTrack(extracted.first)
-        dao.upsertSongsPreservingStats(listOf(extracted.second))
+        dao.insertImportedTrackAndSong(extracted.first, extracted.second)
         return true
     }
 
@@ -207,17 +324,11 @@ class MusicRepository(
     }
 
     suspend fun addTrackToPlaylist(playlistId: Long, trackUri: String): Boolean {
-        val exists = dao.countTrackInPlaylist(playlistId, trackUri) > 0
-        if (exists) return false
-        val nextPos = dao.getMaxPlaylistPosition(playlistId) + 1
-        dao.insertPlaylistTrack(
-            PlaylistTrackEntity(
-                playlistId = playlistId,
-                trackUri = trackUri,
-                position = nextPos
-            )
-        )
-        return true
+        return dao.addTracksToPlaylistBatch(playlistId, listOf(trackUri)) > 0
+    }
+
+    suspend fun addTracksToPlaylist(playlistId: Long, trackUris: List<String>): Int {
+        return dao.addTracksToPlaylistBatch(playlistId, trackUris)
     }
 
     suspend fun removeTrackFromPlaylist(playlistId: Long, trackUri: String) {
@@ -234,6 +345,10 @@ class MusicRepository(
         } else {
             dao.addFavorite(FavoriteTrackEntity(trackUri = trackUri))
         }
+    }
+
+    suspend fun setFavoritesBatch(trackUris: List<String>, makeFavorite: Boolean) {
+        dao.setFavoritesBatch(trackUris, makeFavorite)
     }
 
     suspend fun recordDownload(id: String, fileName: String, savedUri: String, sourceUrl: String) {
@@ -254,7 +369,9 @@ class MusicRepository(
 
     suspend fun unhideTracks(trackUris: List<String>) {
         if (trackUris.isEmpty()) return
-        dao.deleteHiddenTracks(trackUris)
+        trackUris.chunked(500).forEach { chunk ->
+            dao.deleteHiddenTracks(chunk)
+        }
     }
 
     suspend fun restoreAllHiddenTracks() {
@@ -269,8 +386,11 @@ class MusicRepository(
         dao.replaceSearchIndex(entries)
     }
 
-    suspend fun searchIndexFts(ftsQuery: String): List<SearchIndexEntity> =
-        dao.searchIndexFts(ftsQuery)
+    suspend fun searchIndexFts(ftsQuery: String): List<SearchIndexEntity> {
+        val trimmed = ftsQuery.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        return runCatching { dao.searchIndexFts(trimmed) }.getOrDefault(emptyList())
+    }
 
     suspend fun getAllSearchIndexEntries(): List<SearchIndexEntity> =
         dao.getAllSearchIndexEntries()

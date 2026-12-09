@@ -1,6 +1,8 @@
 package com.example.data.local
 
 import android.content.Context
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.Stable
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -12,6 +14,11 @@ import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.media.MessagingAudioFilter
 import com.example.ui.theme.AppThemeMode
+import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.ImmutableSet
+import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.toImmutableList
+import kotlinx.collections.immutable.toImmutableSet
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -50,20 +57,39 @@ enum class SortTabKey {
     FOLDERS
 }
 
+@Immutable
 data class TabSortOrder(
     val field: SortField = SortField.DATE_ADDED,
     val direction: SortDirection = SortDirection.DESC
 )
 
+@Immutable
 data class SavedPlaybackSession(
-    val queueUris: List<String> = emptyList(),
+    val queueUris: ImmutableList<String> = persistentListOf(),
     val currentIndex: Int = 0,
     val positionMs: Long = 0L,
     val sourceLabel: String = "Songs",
     val shuffleEnabled: Boolean = false,
     val repeatMode: Int = 0
-)
+) {
+    constructor(
+        queueUris: List<String>,
+        currentIndex: Int = 0,
+        positionMs: Long = 0L,
+        sourceLabel: String = "Songs",
+        shuffleEnabled: Boolean = false,
+        repeatMode: Int = 0
+    ) : this(
+        queueUris = queueUris.toImmutableList(),
+        currentIndex = currentIndex,
+        positionMs = positionMs,
+        sourceLabel = sourceLabel,
+        shuffleEnabled = shuffleEnabled,
+        repeatMode = repeatMode
+    )
+}
 
+@Immutable
 data class PlayerPreferences(
     val themeMode: AppThemeMode = AppThemeMode.DARK,
     val animationStyle: PlayerAnimationStyle = PlayerAnimationStyle.LIQUID_WAVE,
@@ -82,14 +108,66 @@ data class PlayerPreferences(
     val hideShortAudio: Boolean = true,
     val hideMessagingAudio: Boolean = true,
     val showDuplicatesOnce: Boolean = true,
-    val excludedFolders: Set<String> = MessagingAudioFilter.DEFAULT_EXCLUDED_FOLDERS_SET,
+    val excludedFolders: ImmutableSet<String> = MessagingAudioFilter.DEFAULT_EXCLUDED_FOLDERS_SET.toImmutableSet(),
     val songsSort: TabSortOrder = TabSortOrder(SortField.DATE_ADDED, SortDirection.DESC),
     val playlistsSort: TabSortOrder = TabSortOrder(SortField.DATE_ADDED, SortDirection.DESC),
     val albumsSort: TabSortOrder = TabSortOrder(SortField.ALBUM, SortDirection.ASC),
     val foldersSort: TabSortOrder = TabSortOrder(SortField.TITLE, SortDirection.ASC),
-    val recentSearches: List<String> = emptyList(),
+    val recentSearches: ImmutableList<String> = persistentListOf(),
     val savedSession: SavedPlaybackSession = SavedPlaybackSession()
 ) {
+    constructor(
+        themeMode: AppThemeMode = AppThemeMode.DARK,
+        animationStyle: PlayerAnimationStyle = PlayerAnimationStyle.LIQUID_WAVE,
+        beatVisualsMode: BeatVisualsMode = BeatVisualsMode.FULL,
+        eqEnabled: Boolean = false,
+        activePresetName: String = "Flat",
+        bandLevelsCsv: String = "",
+        bassBoostStrength: Int = 0,
+        virtualizerStrength: Int = 0,
+        loudnessGainMb: Int = 0,
+        shuffleEnabled: Boolean = false,
+        repeatMode: Int = 0,
+        hasPromptedPostNotifications: Boolean = false,
+        crossfadeSeconds: Int = 0,
+        evenOutVolume: Boolean = false,
+        hideShortAudio: Boolean = true,
+        hideMessagingAudio: Boolean = true,
+        showDuplicatesOnce: Boolean = true,
+        excludedFolders: Set<String>,
+        songsSort: TabSortOrder = TabSortOrder(SortField.DATE_ADDED, SortDirection.DESC),
+        playlistsSort: TabSortOrder = TabSortOrder(SortField.DATE_ADDED, SortDirection.DESC),
+        albumsSort: TabSortOrder = TabSortOrder(SortField.ALBUM, SortDirection.ASC),
+        foldersSort: TabSortOrder = TabSortOrder(SortField.TITLE, SortDirection.ASC),
+        recentSearches: List<String> = emptyList(),
+        savedSession: SavedPlaybackSession = SavedPlaybackSession()
+    ) : this(
+        themeMode = themeMode,
+        animationStyle = animationStyle,
+        beatVisualsMode = beatVisualsMode,
+        eqEnabled = eqEnabled,
+        activePresetName = activePresetName,
+        bandLevelsCsv = bandLevelsCsv,
+        bassBoostStrength = bassBoostStrength,
+        virtualizerStrength = virtualizerStrength,
+        loudnessGainMb = loudnessGainMb,
+        shuffleEnabled = shuffleEnabled,
+        repeatMode = repeatMode,
+        hasPromptedPostNotifications = hasPromptedPostNotifications,
+        crossfadeSeconds = crossfadeSeconds,
+        evenOutVolume = evenOutVolume,
+        hideShortAudio = hideShortAudio,
+        hideMessagingAudio = hideMessagingAudio,
+        showDuplicatesOnce = showDuplicatesOnce,
+        excludedFolders = excludedFolders.toImmutableSet(),
+        songsSort = songsSort,
+        playlistsSort = playlistsSort,
+        albumsSort = albumsSort,
+        foldersSort = foldersSort,
+        recentSearches = recentSearches.toImmutableList(),
+        savedSession = savedSession
+    )
+
     fun sortForTab(tab: SortTabKey): TabSortOrder = when (tab) {
         SortTabKey.SONGS -> songsSort
         SortTabKey.PLAYLISTS -> playlistsSort
@@ -98,7 +176,10 @@ data class PlayerPreferences(
     }
 }
 
-class PreferencesRepository(private val context: Context) {
+@Stable
+class PreferencesRepository(context: Context) {
+
+    private val appContext: Context = context.applicationContext ?: context
 
     private object Keys {
         val THEME_MODE = stringPreferencesKey("theme_mode")
@@ -139,7 +220,7 @@ class PreferencesRepository(private val context: Context) {
         val RECENT_SEARCHES = stringPreferencesKey("recent_searches")
     }
 
-    val preferencesFlow: Flow<PlayerPreferences> = context.dataStore.data.map { prefs ->
+    val preferencesFlow: Flow<PlayerPreferences> = appContext.dataStore.data.map { prefs ->
         val themeName = prefs[Keys.THEME_MODE] ?: AppThemeMode.DARK.name
         val theme = runCatching { AppThemeMode.valueOf(themeName) }.getOrDefault(AppThemeMode.DARK)
         val animName = prefs[Keys.ANIMATION_STYLE] ?: PlayerAnimationStyle.LIQUID_WAVE.name
@@ -210,7 +291,7 @@ class PreferencesRepository(private val context: Context) {
     }
 
     suspend fun ensureCleanDspMigration() {
-        context.dataStore.edit { prefs ->
+        appContext.dataStore.edit { prefs ->
             if (prefs[Keys.DSP_CLEAN_V4] != true) {
                 prefs[Keys.DSP_CLEAN_V4] = true
                 prefs[Keys.EQ_ENABLED] = false
@@ -224,15 +305,15 @@ class PreferencesRepository(private val context: Context) {
     }
 
     suspend fun setThemeMode(mode: AppThemeMode) {
-        context.dataStore.edit { it[Keys.THEME_MODE] = mode.name }
+        appContext.dataStore.edit { it[Keys.THEME_MODE] = mode.name }
     }
 
     suspend fun setAnimationStyle(style: PlayerAnimationStyle) {
-        context.dataStore.edit { it[Keys.ANIMATION_STYLE] = style.name }
+        appContext.dataStore.edit { it[Keys.ANIMATION_STYLE] = style.name }
     }
 
     suspend fun setBeatVisualsMode(mode: BeatVisualsMode) {
-        context.dataStore.edit { it[Keys.BEAT_VISUALS_MODE] = mode.name }
+        appContext.dataStore.edit { it[Keys.BEAT_VISUALS_MODE] = mode.name }
     }
 
     suspend fun saveEqState(
@@ -243,7 +324,7 @@ class PreferencesRepository(private val context: Context) {
         virtualizer: Int,
         loudnessGainMb: Int = 0
     ) {
-        context.dataStore.edit {
+        appContext.dataStore.edit {
             it[Keys.DSP_CLEAN_V4] = true
             it[Keys.EQ_ENABLED] = enabled
             it[Keys.ACTIVE_PRESET] = presetName
@@ -255,7 +336,7 @@ class PreferencesRepository(private val context: Context) {
     }
 
     suspend fun setShuffleAndRepeat(shuffle: Boolean, repeatMode: Int) {
-        context.dataStore.edit {
+        appContext.dataStore.edit {
             it[Keys.SHUFFLE] = shuffle
             it[Keys.REPEAT_MODE] = repeatMode
             it[Keys.LAST_SHUFFLE] = shuffle
@@ -273,7 +354,7 @@ class PreferencesRepository(private val context: Context) {
     ) {
         val trimmed = queueUris.take(250)
         val safeIdx = currentIndex.coerceIn(0, (trimmed.size - 1).coerceAtLeast(0))
-        context.dataStore.edit {
+        appContext.dataStore.edit {
             it[Keys.LAST_QUEUE_URIS] = trimmed.joinToString("\n")
             it[Keys.LAST_INDEX] = safeIdx
             it[Keys.LAST_POSITION_MS] = positionMs.coerceAtLeast(0L)
@@ -286,7 +367,7 @@ class PreferencesRepository(private val context: Context) {
     }
 
     suspend fun clearPlaybackSession() {
-        context.dataStore.edit {
+        appContext.dataStore.edit {
             it.remove(Keys.LAST_QUEUE_URIS)
             it.remove(Keys.LAST_INDEX)
             it.remove(Keys.LAST_POSITION_MS)
@@ -298,7 +379,7 @@ class PreferencesRepository(private val context: Context) {
 
     suspend fun removeUrisFromSavedSession(removedUris: Set<String>) {
         if (removedUris.isEmpty()) return
-        context.dataStore.edit { prefs ->
+        appContext.dataStore.edit { prefs ->
             val raw = prefs[Keys.LAST_QUEUE_URIS].orEmpty()
             if (raw.isBlank()) return@edit
             val current = raw.split("\n").filter { it.isNotBlank() }
@@ -319,7 +400,7 @@ class PreferencesRepository(private val context: Context) {
     suspend fun addRecentSearch(query: String) {
         val clean = query.trim()
         if (clean.isEmpty()) return
-        context.dataStore.edit { prefs ->
+        appContext.dataStore.edit { prefs ->
             val existing = prefs[Keys.RECENT_SEARCHES]
                 .orEmpty()
                 .split("\u001F")
@@ -331,7 +412,7 @@ class PreferencesRepository(private val context: Context) {
     }
 
     suspend fun removeRecentSearch(query: String) {
-        context.dataStore.edit { prefs ->
+        appContext.dataStore.edit { prefs ->
             val existing = prefs[Keys.RECENT_SEARCHES]
                 .orEmpty()
                 .split("\u001F")
@@ -346,43 +427,43 @@ class PreferencesRepository(private val context: Context) {
     }
 
     suspend fun clearRecentSearches() {
-        context.dataStore.edit { it.remove(Keys.RECENT_SEARCHES) }
+        appContext.dataStore.edit { it.remove(Keys.RECENT_SEARCHES) }
     }
 
     suspend fun markPostNotificationsPrompted() {
-        context.dataStore.edit {
+        appContext.dataStore.edit {
             it[Keys.NOTIF_PERMISSION_PROMPTED] = true
         }
     }
 
     suspend fun setCrossfadeSeconds(seconds: Int) {
         val safe = if (seconds in listOf(0, 2, 4, 6, 8)) seconds else 0
-        context.dataStore.edit { it[Keys.CROSSFADE_SECONDS] = safe }
+        appContext.dataStore.edit { it[Keys.CROSSFADE_SECONDS] = safe }
     }
 
     suspend fun setEvenOutVolume(enabled: Boolean) {
-        context.dataStore.edit { it[Keys.EVEN_OUT_VOLUME] = enabled }
+        appContext.dataStore.edit { it[Keys.EVEN_OUT_VOLUME] = enabled }
     }
 
     suspend fun setHideShortAudio(enabled: Boolean) {
-        context.dataStore.edit { it[Keys.HIDE_SHORT_AUDIO] = enabled }
+        appContext.dataStore.edit { it[Keys.HIDE_SHORT_AUDIO] = enabled }
     }
 
     suspend fun setHideMessagingAudio(enabled: Boolean) {
-        context.dataStore.edit { it[Keys.HIDE_MESSAGING_AUDIO] = enabled }
+        appContext.dataStore.edit { it[Keys.HIDE_MESSAGING_AUDIO] = enabled }
     }
 
     suspend fun setShowDuplicatesOnce(enabled: Boolean) {
-        context.dataStore.edit { it[Keys.SHOW_DUPLICATES_ONCE] = enabled }
+        appContext.dataStore.edit { it[Keys.SHOW_DUPLICATES_ONCE] = enabled }
     }
 
     suspend fun setExcludedFolders(folders: Set<String>) {
         val cleaned = folders.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
-        context.dataStore.edit { it[Keys.EXCLUDED_FOLDERS] = cleaned }
+        appContext.dataStore.edit { it[Keys.EXCLUDED_FOLDERS] = cleaned }
     }
 
     suspend fun restoreDefaultExcludedFolders() {
-        context.dataStore.edit { prefs ->
+        appContext.dataStore.edit { prefs ->
             val current = prefs[Keys.EXCLUDED_FOLDERS] ?: emptySet()
             val merged = (current + MessagingAudioFilter.DEFAULT_EXCLUDED_FOLDERS_SET)
             prefs[Keys.EXCLUDED_FOLDERS] = merged
@@ -390,7 +471,7 @@ class PreferencesRepository(private val context: Context) {
     }
 
     suspend fun setSortForTab(tab: SortTabKey, order: TabSortOrder) {
-        context.dataStore.edit { prefs ->
+        appContext.dataStore.edit { prefs ->
             when (tab) {
                 SortTabKey.SONGS -> {
                     prefs[Keys.SONGS_SORT_FIELD] = order.field.name

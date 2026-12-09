@@ -8,6 +8,7 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.net.Uri
 import android.util.LruCache
+import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -28,6 +29,17 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
+@Immutable
+data class NowPlayingColors(
+    val dominant: Color,
+    val vibrant: Color,
+    val darkMuted: Color,
+    val muted: Color,
+    val hasCoverArt: Boolean,
+    val hasVibrantSwatch: Boolean
+)
+
+@Immutable
 data class NowPlayingArtworkBundle(
     val trackKey: String,
     val croppedBitmap: ImageBitmap?,
@@ -38,7 +50,16 @@ data class NowPlayingArtworkBundle(
     val muted: Color,
     val hasCoverArt: Boolean,
     val hasVibrantSwatch: Boolean = false
-)
+) {
+    fun toColors(): NowPlayingColors = NowPlayingColors(
+        dominant = dominant,
+        vibrant = vibrant,
+        darkMuted = darkMuted,
+        muted = muted,
+        hasCoverArt = hasCoverArt,
+        hasVibrantSwatch = hasVibrantSwatch
+    )
+}
 
 /**
  * Background processor & persistent cache exclusively for Now Playing artwork:
@@ -50,6 +71,7 @@ data class NowPlayingArtworkBundle(
 object NowPlayingArtworkProcessor {
 
     internal const val CACHE_VERSION = "v4"
+    private const val ARTWORK_CACHE_ROOT = "artwork_cache"
     private const val CROPPED_CACHE_FOLDER = "np_cropped_$CACHE_VERSION"
     private const val BLURRED_CACHE_FOLDER = "np_blurred_$CACHE_VERSION"
     private const val NOTIF_CACHE_FOLDER = "covers_notif_$CACHE_VERSION"
@@ -65,8 +87,15 @@ object NowPlayingArtworkProcessor {
     private const val BORDER_EXTRA_TRIM_PX = 3
 
     private val memoryCache = object : LruCache<String, NowPlayingArtworkBundle>(16) {}
+    private val colorCache = object : LruCache<String, NowPlayingColors>(128) {}
     private val rawBitmapCache = object : LruCache<String, Bitmap>(12) {}
     private val origMinDimCache = object : LruCache<String, Int>(64) {}
+
+    @Volatile
+    private var lastOpenedTrackKey: String? = null
+
+    @Volatile
+    private var lastOpenedColors: NowPlayingColors? = null
 
     @Volatile
     private var cachedGlowMask: ImageBitmap? = null
@@ -78,12 +107,48 @@ object NowPlayingArtworkProcessor {
 
     fun getCachedPlayheadGlowBitmap(): ImageBitmap? = cachedPlayheadGlowMask
 
+    private val croppedUriMemoryCache = object : LruCache<String, String>(256) {}
+    private val notifUriMemoryCache = object : LruCache<String, String>(256) {}
+
     fun getCached(trackKey: String): NowPlayingArtworkBundle? = memoryCache.get(normalizeKey(trackKey))
+
+    fun getCachedColors(trackKey: String): NowPlayingColors? {
+        if (trackKey.isBlank()) return null
+        val norm = normalizeKey(trackKey)
+        memoryCache.get(norm)?.let { return it.toColors() }
+        colorCache.get(norm)?.let { return it }
+        if (lastOpenedTrackKey == norm) return lastOpenedColors
+        return null
+    }
+
+    fun rememberLastOpenedColors(trackKey: String, colors: NowPlayingColors) {
+        if (trackKey.isBlank()) return
+        val norm = normalizeKey(trackKey)
+        colorCache.put(norm, colors)
+        lastOpenedTrackKey = norm
+        lastOpenedColors = colors
+    }
+
+    fun getCroppedCachedFileUriMemoryOnly(trackKey: String): String? {
+        if (trackKey.isBlank()) return null
+        return croppedUriMemoryCache.get(normalizeKey(trackKey))
+    }
+
+    fun getOrigMinDimMemoryOnly(trackKey: String): Int? {
+        if (trackKey.isBlank()) return null
+        return origMinDimCache.get(normalizeKey(trackKey))
+    }
 
     fun getCroppedCachedFileUri(context: Context, trackKey: String): String? {
         if (trackKey.isBlank()) return null
-        val file = losslessCacheFile(context, CROPPED_CACHE_FOLDER, normalizeKey(trackKey))
-        return if (file.exists() && file.length() > 0L) Uri.fromFile(file).toString() else null
+        val norm = normalizeKey(trackKey)
+        val file = losslessCacheFile(context, CROPPED_CACHE_FOLDER, norm)
+        return if (file.exists() && file.length() > 0L) {
+            Uri.fromFile(file).toString().also { croppedUriMemoryCache.put(norm, it) }
+        } else {
+            croppedUriMemoryCache.remove(norm)
+            null
+        }
     }
 
     fun getCachedCroppedFile(context: Context, trackKey: String): File? {
@@ -111,15 +176,14 @@ object NowPlayingArtworkProcessor {
         return try {
             FileProvider.getUriForFile(context, authority, file).toString()
         } catch (e: IllegalArgumentException) {
-            // Under Robolectric, each test method uses a distinct temp filesDir while
+            // Under Robolectric, each test method uses a distinct temp cacheDir while
             // FileProvider.sCache statically caches the first test's PathStrategy.
-            val canonicalFilesDir = context.filesDir.canonicalPath
+            // Confine strictly to cacheDir/artwork_cache/ read-only notification & generated covers.
+            val canonicalArtworkCacheRoot = File(context.cacheDir, ARTWORK_CACHE_ROOT).canonicalPath
             val canonicalFile = file.canonicalPath
             val relativeFolder = file.parentFile?.name
             val rootAlias = when {
-                !canonicalFile.startsWith(canonicalFilesDir) -> throw e
-                relativeFolder == CROPPED_CACHE_FOLDER -> "covers_cropped"
-                relativeFolder == AlbumArtCache.COVERS_FOLDER -> "covers_raw"
+                !canonicalFile.startsWith(canonicalArtworkCacheRoot + File.separator) -> throw e
                 relativeFolder == NOTIF_CACHE_FOLDER -> "covers_notif"
                 relativeFolder == GENERATED_CACHE_FOLDER -> "covers_generated"
                 else -> throw e
@@ -134,10 +198,43 @@ object NowPlayingArtworkProcessor {
         }
     }
 
+    /**
+     * Pure memory lookup for a verified notification cover FileProvider URI.
+     * Performs ZERO disk I/O — safe to call on the main thread.
+     */
+    fun getNotificationFileProviderUriMemoryOnly(trackKey: String): String? {
+        if (trackKey.isBlank()) return null
+        return notifUriMemoryCache.get(normalizeKey(trackKey))
+    }
+
+    /**
+     * Computes a deterministic FileProvider content:// URI for this track's notification cover
+     * derived solely from [packageName], [trackKey], and the current [CACHE_VERSION] without
+     * touching disk. Matches `res/xml/file_paths.xml` (`covers_notif` -> `covers_notif_v4/`).
+     */
+    fun deterministicNotificationCoverUri(packageName: String, trackKey: String): String {
+        val norm = normalizeKey(trackKey.ifBlank { "empty" })
+        val hex = hashKey(norm)
+        val fileName = "$hex.${AlbumArtCache.losslessFileExtension()}"
+        return Uri.Builder()
+            .scheme("content")
+            .authority("$packageName.fileprovider")
+            .appendPath("covers_notif")
+            .appendPath(fileName)
+            .build()
+            .toString()
+    }
+
     fun getNotificationFileProviderUri(context: Context, trackKey: String): String? {
         if (trackKey.isBlank()) return null
-        val file = losslessCacheFile(context, NOTIF_CACHE_FOLDER, normalizeKey(trackKey))
-        return if (file.exists() && file.length() > 0L) toFileProviderUri(context, file) else null
+        val norm = normalizeKey(trackKey)
+        val file = artworkCacheFile(context, NOTIF_CACHE_FOLDER, norm)
+        return if (file.exists() && file.length() > 0L) {
+            toFileProviderUri(context, file).also { notifUriMemoryCache.put(norm, it) }
+        } else {
+            notifUriMemoryCache.remove(norm)
+            null
+        }
     }
 
     fun getOrCreateGeneratedFileProviderUri(
@@ -147,7 +244,7 @@ object NowPlayingArtworkProcessor {
     ): String {
         val glyph = ArtworkPaletteCache.firstTitleGlyph(title)
         val key = "gen_${if (isDark) "dark" else "light"}_$glyph"
-        val file = losslessCacheFile(context, GENERATED_CACHE_FOLDER, key)
+        val file = artworkCacheFile(context, GENERATED_CACHE_FOLDER, key)
         if (!file.exists() || file.length() == 0L) {
             val bmp = ArtworkPaletteCache.renderGeneratedCoverBitmap(
                 context = context,
@@ -178,6 +275,7 @@ object NowPlayingArtworkProcessor {
      * Resolves and caches this song's lossless 1024px (or source size if >= 500px and < 1024px;
      * bicubic-upscaled + unsharp-masked if shorter side < 500px) notification cover file,
      * exposed via FileProvider content:// URI. Falls back to the song's generated cover if no art exists.
+     * All disk stats, decoding, encoding, and atomic writes happen strictly off the main thread.
      */
     suspend fun resolveNotificationCoverUri(
         context: Context,
@@ -185,14 +283,35 @@ object NowPlayingArtworkProcessor {
         fallbackArtUri: String?,
         title: String,
         isDark: Boolean
-    ): String {
+    ): String = resolveNotificationCoverUriCheckingRegen(
+        context = context,
+        trackUri = trackUri,
+        fallbackArtUri = fallbackArtUri,
+        title = title,
+        isDark = isDark
+    ).first
+
+    internal suspend fun resolveNotificationCoverUriCheckingRegen(
+        context: Context,
+        trackUri: String?,
+        fallbackArtUri: String?,
+        title: String,
+        isDark: Boolean
+    ): Pair<String, Boolean> {
         val rawKey = trackUri?.ifBlank { null } ?: fallbackArtUri?.ifBlank { null }
         if (rawKey != null) {
             val normKey = normalizeKey(rawKey)
-            val notifFile = losslessCacheFile(context, NOTIF_CACHE_FOLDER, normKey)
-            if (notifFile.exists() && notifFile.length() > 0L) {
-                return toFileProviderUri(context, notifFile)
+            val existingUri = withContext(Dispatchers.IO) {
+                val notifFile = artworkCacheFile(context, NOTIF_CACHE_FOLDER, normKey)
+                if (notifFile.exists() && notifFile.length() > 0L) {
+                    toFileProviderUri(context, notifFile).also { notifUriMemoryCache.put(normKey, it) }
+                } else {
+                    notifUriMemoryCache.remove(normKey)
+                    null
+                }
             }
+            if (existingUri != null) return existingUri to false
+
             val bundle = loadOrProcess(
                 context = context,
                 trackUri = trackUri,
@@ -204,21 +323,29 @@ object NowPlayingArtworkProcessor {
                         decodeFileBitmap(losslessCacheFile(context, CROPPED_CACHE_FOLDER, normKey))
                     }
                 if (croppedBmp != null && !croppedBmp.isRecycled) {
-                    val origMin = getOrigMinDim(context, normKey) ?: croppedBmp.width
+                    val origMin = withContext(Dispatchers.IO) {
+                        getOrigMinDim(context, normKey)
+                    } ?: croppedBmp.width
                     val notifBmp = withContext(Dispatchers.Default) {
                         buildNotificationBitmap(croppedBmp, origMin)
                     }
-                    withContext(Dispatchers.IO) {
+                    val savedUri = withContext(Dispatchers.IO) {
+                        val notifFile = artworkCacheFile(context, NOTIF_CACHE_FOLDER, normKey)
                         saveLosslessAtomic(notifBmp, notifFile)
+                        if (notifFile.exists() && notifFile.length() > 0L) {
+                            toFileProviderUri(context, notifFile).also { notifUriMemoryCache.put(normKey, it) }
+                        } else {
+                            null
+                        }
                     }
                     if (notifBmp !== croppedBmp) notifBmp.recycle()
-                    if (notifFile.exists() && notifFile.length() > 0L) {
-                        return toFileProviderUri(context, notifFile)
-                    }
+                    if (savedUri != null) return savedUri to true
                 }
             }
         }
-        return getOrCreateGeneratedFileProviderUri(context, title, isDark)
+        return withContext(Dispatchers.IO) {
+            getOrCreateGeneratedFileProviderUri(context, title, isDark) to true
+        }
     }
 
     internal fun buildNotificationBitmap(croppedSquare: Bitmap, origShorterSide: Int): Bitmap {
@@ -241,8 +368,15 @@ object NowPlayingArtworkProcessor {
         if (trackUri.isBlank()) return
         val norm = normalizeKey(trackUri)
         memoryCache.remove(norm)
+        colorCache.remove(norm)
         rawBitmapCache.remove(norm)
         origMinDimCache.remove(norm)
+        croppedUriMemoryCache.remove(norm)
+        notifUriMemoryCache.remove(norm)
+        if (lastOpenedTrackKey == norm) {
+            lastOpenedTrackKey = null
+            lastOpenedColors = null
+        }
         runCatching {
             val cropped = losslessCacheFile(context, CROPPED_CACHE_FOLDER, norm)
             if (cropped.exists()) cropped.delete()
@@ -254,8 +388,10 @@ object NowPlayingArtworkProcessor {
             if (blurred.exists()) blurred.delete()
         }
         runCatching {
-            val notif = losslessCacheFile(context, NOTIF_CACHE_FOLDER, norm)
+            val notif = artworkCacheFile(context, NOTIF_CACHE_FOLDER, norm)
             if (notif.exists()) notif.delete()
+            val legacyNotif = losslessCacheFile(context, NOTIF_CACHE_FOLDER, norm)
+            if (legacyNotif.exists()) legacyNotif.delete()
         }
     }
 
@@ -404,6 +540,7 @@ object NowPlayingArtworkProcessor {
             val blurredFile = losslessCacheFile(context, BLURRED_CACHE_FOLDER, normKey)
 
             coroutineContext.ensureActive()
+            TrackAnalysisCoordinator.checkpoint()
             val croppedBmp: Bitmap? = decodeFileBitmap(croppedFile) ?: run {
                 val resolvedUri = AlbumArtCache.resolveCoverForTrack(context, trackUri, fallbackArtUri)
                 if (resolvedUri.isNullOrBlank()) {
@@ -430,6 +567,7 @@ object NowPlayingArtworkProcessor {
             }
 
             coroutineContext.ensureActive()
+            TrackAnalysisCoordinator.checkpoint()
             val blurredBmp: Bitmap = decodeFileBitmap(blurredFile) ?: run {
                 val generated = renderStaticBlurredBitmap(croppedBmp)
                 saveLosslessAtomic(generated, blurredFile)
@@ -446,6 +584,97 @@ object NowPlayingArtworkProcessor {
 
         val resolvedBundle = processed ?: fallbackBundle(normKey, fallbackAccent)
         return maybeUpscaleBundleForDisplay(context, normKey, resolvedBundle, targetDisplayPx)
+    }
+
+    /**
+     * Low-priority background preload for the NEXT song while [expectedCurrentTrackUri] is playing.
+     * Prepares cropped cover, blurred backdrop, extracted colors, and notification cover so skipping
+     * to the next song feels instant. Runs serialized via [TrackAnalysisCoordinator.runPreloadSerialized].
+     */
+    suspend fun preloadTrack(
+        context: Context,
+        expectedCurrentTrackUri: String,
+        nextTrackUri: String?,
+        nextFallbackArtUri: String?,
+        fallbackAccent: Color = DarkTokens.noArtFallbackAccent,
+        isStillNeeded: () -> Boolean = { true }
+    ) {
+        val rawKey = nextTrackUri?.ifBlank { null } ?: nextFallbackArtUri?.ifBlank { null } ?: return
+        val normKey = normalizeKey(rawKey)
+        val alreadyReady = memoryCache.get(normKey) != null && notifUriMemoryCache.get(normKey) != null
+        if (alreadyReady) return
+
+        TrackAnalysisCoordinator.runPreloadSerialized(
+            expectedCurrentTrackUri = expectedCurrentTrackUri,
+            isStillNeeded = isStillNeeded
+        ) {
+            coroutineContext.ensureActive()
+            TrackAnalysisCoordinator.checkpoint()
+            var bundle = memoryCache.get(normKey)
+            if (bundle == null) {
+                val croppedFile = losslessCacheFile(context, CROPPED_CACHE_FOLDER, normKey)
+                val blurredFile = losslessCacheFile(context, BLURRED_CACHE_FOLDER, normKey)
+                val croppedBmp: Bitmap? = decodeFileBitmap(croppedFile) ?: run {
+                    val resolvedUri = AlbumArtCache.resolveCoverForTrack(context, nextTrackUri, nextFallbackArtUri)
+                    if (resolvedUri.isNullOrBlank()) {
+                        null
+                    } else {
+                        val rawBmp = decodeBoundedSource(context, Uri.parse(resolvedUri), MAX_CROPPED_DIM)
+                        if (rawBmp != null) {
+                            val origMin = min(rawBmp.width, rawBmp.height)
+                            saveOrigMinDim(context, normKey, origMin)
+                            val stripped = stripLetterboxAndCenterSquare(rawBmp)
+                            if (stripped !== rawBmp) rawBmp.recycle()
+                            saveLosslessAtomic(stripped, croppedFile)
+                            stripped
+                        } else {
+                            null
+                        }
+                    }
+                }
+                coroutineContext.ensureActive()
+                TrackAnalysisCoordinator.checkpoint()
+                if (croppedBmp == null) {
+                    val empty = fallbackBundle(normKey, fallbackAccent)
+                    memoryCache.put(normKey, empty)
+                    colorCache.put(normKey, empty.toColors())
+                    bundle = empty
+                } else {
+                    val blurredBmp = decodeFileBitmap(blurredFile) ?: run {
+                        val generated = renderStaticBlurredBitmap(croppedBmp)
+                        saveLosslessAtomic(generated, blurredFile)
+                        generated
+                    }
+                    bundle = buildAndCacheBundle(
+                        normKey = normKey,
+                        croppedBmp = croppedBmp,
+                        blurredBmp = blurredBmp,
+                        fallbackAccent = fallbackAccent
+                    )
+                }
+            }
+
+            if (bundle?.hasCoverArt == true && notifUriMemoryCache.get(normKey) == null) {
+                coroutineContext.ensureActive()
+                TrackAnalysisCoordinator.checkpoint()
+                val notifFile = artworkCacheFile(context, NOTIF_CACHE_FOLDER, normKey)
+                if (notifFile.exists() && notifFile.length() > 0L) {
+                    notifUriMemoryCache.put(normKey, toFileProviderUri(context, notifFile))
+                } else {
+                    val croppedBmp = rawBitmapCache.get(normKey)
+                        ?: decodeFileBitmap(losslessCacheFile(context, CROPPED_CACHE_FOLDER, normKey))
+                    if (croppedBmp != null && !croppedBmp.isRecycled) {
+                        val origMin = getOrigMinDim(context, normKey) ?: croppedBmp.width
+                        val notifBmp = buildNotificationBitmap(croppedBmp, origMin)
+                        saveLosslessAtomic(notifBmp, notifFile)
+                        if (notifBmp !== croppedBmp) notifBmp.recycle()
+                        if (notifFile.exists() && notifFile.length() > 0L) {
+                            notifUriMemoryCache.put(normKey, toFileProviderUri(context, notifFile))
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private suspend fun maybeUpscaleBundleForDisplay(
@@ -507,6 +736,7 @@ object NowPlayingArtworkProcessor {
             hasVibrantSwatch = rawVibrantInt != null
         )
         memoryCache.put(normKey, bundle)
+        colorCache.put(normKey, bundle.toColors())
         return bundle
     }
 
@@ -1341,5 +1571,13 @@ object NowPlayingArtworkProcessor {
     private fun losslessCacheFile(context: Context, folder: String, key: String): File {
         val hex = hashKey(key)
         return File(File(context.filesDir, folder), "$hex.${AlbumArtCache.losslessFileExtension()}")
+    }
+
+    private fun artworkCacheFile(context: Context, folder: String, key: String): File {
+        val hex = hashKey(key)
+        return File(
+            File(File(context.cacheDir, ARTWORK_CACHE_ROOT), folder),
+            "$hex.${AlbumArtCache.losslessFileExtension()}"
+        )
     }
 }

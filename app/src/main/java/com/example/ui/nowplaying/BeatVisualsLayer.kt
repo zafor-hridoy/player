@@ -15,6 +15,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -22,6 +24,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
@@ -35,6 +38,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathMeasure
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
@@ -50,6 +54,7 @@ import com.example.data.media.NowPlayingAudioSync
 import com.example.ui.theme.BeatVisualThemeStyle
 import com.example.ui.theme.DarkTokens
 import com.example.ui.theme.LightTokens
+import com.example.ui.theme.NowPlayingColorMath
 import kotlinx.coroutines.isActive
 import kotlin.math.PI
 import kotlin.math.abs
@@ -67,8 +72,11 @@ const val ORBIT_DARK_GLOW_STROKE_DP = 8.0f
 const val ORBIT_DARK_GLOW_ALPHA = 0.20f
 const val ORBIT_DOT_DIAMETER_DP = 10.0f
 const val ORBIT_COMET_TAIL_FRACTION = 0.08f
-const val ORBIT_TRACE_NORMAL_ALPHA = 0.72f
+const val ORBIT_TRACE_LIGHT_NORMAL_ALPHA = 0.75f
+const val ORBIT_TRACE_DARK_NORMAL_ALPHA = 0.70f
+const val ORBIT_TRACE_NORMAL_ALPHA = ORBIT_TRACE_LIGHT_NORMAL_ALPHA
 const val ORBIT_TRACE_DOT_ALPHA = 1.0f
+const val ORBIT_DARK_MIN_CONTRAST_RATIO = 3.0f
 const val ORBIT_COMET_STEPS = 8
 const val ORBIT_BASS_PULSE_DURATION_MS = 280
 const val ORBIT_PAUSE_BREATH_LOOP_MS = 1800
@@ -160,8 +168,8 @@ fun PathMeasure.getPosTan(
 
 /**
  * Resolved per-theme colors for the Orbit Progress ring.
- * - Light: track = outline, trace = ink, dot = ink, no glows, no accent color.
- * - Dark: track = glassBorder, trace = visual color (+ 8dp 20% glow), dot = textPrimary (+ additive visual-color glow).
+ * - Light: track = outline, trace = ink (normal opacity 0.75, ramping to 1.0 at dot), dot = ink, no glows, no accent color.
+ * - Dark: track = glassBorder, trace = visual color (normal opacity 0.70 with >= 3:1 contrast against canvas, ramping to 1.0 at dot, + 8dp 20% glow), dot = textPrimary (+ additive visual-color glow).
  */
 @Immutable
 data class OrbitRingResolvedColors(
@@ -170,10 +178,34 @@ data class OrbitRingResolvedColors(
     val traceGlowColor: Color?,
     val dotColor: Color,
     val dotGlowColor: Color?,
-    val dotGlowBlendMode: BlendMode
+    val dotGlowBlendMode: BlendMode,
+    val normalTraceAlpha: Float = ORBIT_TRACE_LIGHT_NORMAL_ALPHA
 )
 
+/**
+ * Resolves the normal played-trace opacity for [style]:
+ * - Light: `0.75f`
+ * - Dark: `0.70f`, raised if necessary so the trace composited at that opacity over [canvasColor]
+ *   maintains `>= 3:1` contrast against [canvasColor].
+ */
+fun resolveOrbitTraceNormalAlpha(
+    style: BeatVisualThemeStyle,
+    canvasColor: Color = DarkTokens.canvas
+): Float {
+    if (!style.isDark) return ORBIT_TRACE_LIGHT_NORMAL_ALPHA
+    var alpha = ORBIT_TRACE_DARK_NORMAL_ALPHA
+    while (alpha < ORBIT_TRACE_DOT_ALPHA) {
+        val composited = style.primaryColor.copy(alpha = alpha).compositeOver(canvasColor)
+        if (NowPlayingColorMath.contrastRatio(composited, canvasColor) >= ORBIT_DARK_MIN_CONTRAST_RATIO) {
+            break
+        }
+        alpha = (alpha + 0.01f).coerceAtMost(ORBIT_TRACE_DOT_ALPHA)
+    }
+    return alpha
+}
+
 fun resolveOrbitRingColors(style: BeatVisualThemeStyle): OrbitRingResolvedColors {
+    val normalAlpha = resolveOrbitTraceNormalAlpha(style)
     return if (!style.isDark) {
         OrbitRingResolvedColors(
             trackColor = LightTokens.outline,
@@ -181,7 +213,8 @@ fun resolveOrbitRingColors(style: BeatVisualThemeStyle): OrbitRingResolvedColors
             traceGlowColor = null,
             dotColor = LightTokens.ink,
             dotGlowColor = null,
-            dotGlowBlendMode = BlendMode.SrcOver
+            dotGlowBlendMode = BlendMode.SrcOver,
+            normalTraceAlpha = normalAlpha
         )
     } else {
         OrbitRingResolvedColors(
@@ -190,7 +223,8 @@ fun resolveOrbitRingColors(style: BeatVisualThemeStyle): OrbitRingResolvedColors
             traceGlowColor = if (style.allowGlow) style.primaryColor else null,
             dotColor = DarkTokens.textPrimary,
             dotGlowColor = if (style.allowGlow) style.primaryColor else null,
-            dotGlowBlendMode = BlendMode.Plus
+            dotGlowBlendMode = BlendMode.Plus,
+            normalTraceAlpha = normalAlpha
         )
     }
 }
@@ -248,7 +282,7 @@ fun resolveSplashParticleBlendMode(style: BeatVisualThemeStyle): BlendMode =
 
 /**
  * Computes the opacity of sub-segment [stepIndex] (`0 until stepCount`) along the last 8% comet tail,
- * fading from [normalAlpha] (8% behind the dot) up to [dotAlpha] (`1.0f` full opacity at the dot).
+ * ramping from [normalAlpha] at the tail start (`stepIndex = 0`) up to [dotAlpha] (`1.0f` at the dot, `stepIndex = stepCount - 1`).
  */
 fun computeCometTailSliceAlpha(
     stepIndex: Int,
@@ -256,10 +290,21 @@ fun computeCometTailSliceAlpha(
     normalAlpha: Float = ORBIT_TRACE_NORMAL_ALPHA,
     dotAlpha: Float = ORBIT_TRACE_DOT_ALPHA
 ): Float {
-    if (stepCount <= 0) return dotAlpha
-    val t = ((stepIndex + 1).toFloat() / stepCount.toFloat()).coerceIn(0f, 1f)
+    if (stepCount <= 1) return dotAlpha
+    val t = (stepIndex.toFloat() / (stepCount - 1).toFloat()).coerceIn(0f, 1f)
     return (normalAlpha + (dotAlpha - normalAlpha) * t).coerceIn(0f, 1f)
 }
+
+fun computeCometTailSliceAlpha(
+    stepIndex: Int,
+    stepCount: Int = ORBIT_COMET_STEPS,
+    isDark: Boolean
+): Float = computeCometTailSliceAlpha(
+    stepIndex = stepIndex,
+    stepCount = stepCount,
+    normalAlpha = if (isDark) ORBIT_TRACE_DARK_NORMAL_ALPHA else ORBIT_TRACE_LIGHT_NORMAL_ALPHA,
+    dotAlpha = ORBIT_TRACE_DOT_ALPHA
+)
 
 /**
  * Bass beat pulse scale: `1.0 -> 1.5 -> 1.0` over `280ms` (`1.0` when [reducedMotion] is true).
@@ -489,6 +534,7 @@ fun computeEncoreRingEdgeFadeFactor(
 /**
  * Represents a single active Encore Ring spawned on a bass beat (`strength >= 0.6`).
  */
+@Stable
 data class EncoreRingInstance(
     val id: Long,
     val spawnStrength: Float,
@@ -521,6 +567,7 @@ data class EncoreRingInstance(
 /**
  * Pool managing up to [ENCORE_RING_MAX_CONCURRENT] (3) active Encore Rings.
  */
+@Stable
 class EncoreRingPool {
     private val rings = ArrayList<EncoreRingInstance>(ENCORE_RING_MAX_CONCURRENT + 1)
     private var nextId: Long = 1L
@@ -651,6 +698,7 @@ fun computeSplashParticleEdgeFade(
  * - If a frame exceeds the 2ms budget ([PARTICLE_FRAME_BUDGET_NS]), subsequent frames skip
  *   physics updates for particles past 80% of their life ([PARTICLE_LATE_LIFE_SKIP_THRESHOLD]).
  */
+@Stable
 class SplashParticlePool(
     val capacity: Int = SPLASH_PARTICLE_POOL_CAPACITY
 ) {
@@ -1076,6 +1124,7 @@ object OrbitDebugProbe {
  * The orbit ring path is rebuilt ONLY when depth changes (throttled to at most 30 times per second)
  * or when canvas dimensions change.
  */
+@Stable
 class BeatVisualCachedGeometry {
     val orbitRingPath: Path = Path()
     val orbitPathMeasure: PathMeasure = PathMeasure()
@@ -1286,6 +1335,7 @@ fun computeOrbitDotPositionOnRing(
 /**
  * Holds animated orbit progress & dot scale states read strictly inside the draw lambda.
  */
+@Stable
 class OrbitProgressVisualState(
     val traceProgressProvider: () -> Float,
     val dotProgressProvider: () -> Float,
@@ -1303,7 +1353,8 @@ fun rememberOrbitProgressVisualState(
     scrubReleaseSequence: Int,
     scrubReleaseTargetProvider: () -> Float,
     latestBeatEvent: BeatEvent?,
-    reducedMotion: Boolean
+    reducedMotion: Boolean,
+    bassBeatSignal: State<Int>? = null
 ): OrbitProgressVisualState {
     val latestPlaybackProgressProvider by rememberUpdatedState(playbackProgressProvider)
     val latestIsPlaying by rememberUpdatedState(isPlaying)
@@ -1392,6 +1443,26 @@ fun rememberOrbitProgressVisualState(
             bassPulseAnim.snapTo(1.0f)
         }
     }
+    LaunchedEffect(bassBeatSignal, reducedMotion) {
+        if (bassBeatSignal != null && !reducedMotion) {
+            var lastSeenSignal = bassBeatSignal.value
+            snapshotFlow { bassBeatSignal.value }.collect { currentSignal ->
+                if (currentSignal != lastSeenSignal && currentSignal > 0 && !latestReducedMotion) {
+                    lastSeenSignal = currentSignal
+                    bassPulseAnim.snapTo(1.0f)
+                    bassPulseAnim.animateTo(
+                        targetValue = 1.0f,
+                        animationSpec = keyframes {
+                            durationMillis = ORBIT_BASS_PULSE_DURATION_MS
+                            1.0f at 0 using FastOutSlowInEasing
+                            1.5f at (ORBIT_BASS_PULSE_DURATION_MS / 2) using FastOutSlowInEasing
+                            1.0f at ORBIT_BASS_PULSE_DURATION_MS
+                        }
+                    )
+                }
+            }
+        }
+    }
 
     val shouldBreathe = !isPlaying && !reducedMotion && isForeground
     val breathTransition = if (shouldBreathe) {
@@ -1436,7 +1507,7 @@ fun rememberOrbitProgressVisualState(
                     isRewindingTrack -> rewindAnim.value.coerceIn(0f, 1f)
                     scrubbingNow -> preScrubTraceProgress.coerceIn(0f, 1f)
                     isReleaseAnimating -> releaseTraceAnim.value.coerceIn(0f, 1f)
-                    heldReleaseDotProgress != null -> heldReleaseDotProgress!!.coerceIn(0f, 1f)
+                    held != null -> held.coerceIn(0f, 1f)
                     else -> live
                 }
                 lastRenderedTraceProgress = traceProg
@@ -1445,11 +1516,12 @@ fun rememberOrbitProgressVisualState(
             dotProgressProvider = {
                 val live = latestPlaybackProgressProvider().coerceIn(0f, 1f)
                 val scrubbingNow = latestIsScrubbingProvider()
+                val heldDot = heldReleaseDotProgress
                 when {
                     isRewindingTrack -> rewindAnim.value.coerceIn(0f, 1f)
                     scrubbingNow -> latestScrubProgressProvider().coerceIn(0f, 1f)
                     isReleaseAnimating -> latestScrubReleaseTargetProvider().coerceIn(0f, 1f)
-                    heldReleaseDotProgress != null -> heldReleaseDotProgress!!.coerceIn(0f, 1f)
+                    heldDot != null -> heldDot.coerceIn(0f, 1f)
                     else -> live
                 }
             },
@@ -1469,6 +1541,7 @@ fun rememberOrbitProgressVisualState(
 /**
  * Per-frame read-only context passed into the 4 visual layer draw slots inside `onDrawBehind`.
  */
+@Stable
 data class BeatVisualDrawFrame(
     val center: Offset,
     val canvasWidthPx: Float,
@@ -1661,9 +1734,11 @@ fun NowPlayingBeatVisualsCanvas(
         }
     }
 
-    val currentBeat = latestBeatProvider()
-    LaunchedEffect(currentBeat) {
-        tryHandleBeat(currentBeat)
+    val latestBeatProviderUpdated by rememberUpdatedState(latestBeatProvider)
+    LaunchedEffect(Unit) {
+        snapshotFlow { latestBeatProviderUpdated() }.collect { beat ->
+            tryHandleBeat(beat)
+        }
     }
 
     // Frame loop advances halo counter-rotation (only while playing) and active encore rings + splash particles (until they finish).
@@ -1684,6 +1759,8 @@ fun NowPlayingBeatVisualsCanvas(
                 val prevNs = lastLoopFrameNsHolder[0]
                 val rawDtSec = if (prevNs == 0L || nowNs <= prevNs) 0f else ((nowNs - prevNs) / 1_000_000_000f)
                 lastLoopFrameNsHolder[0] = nowNs
+
+                tryHandleBeat(latestBeatProviderUpdated())
 
                 if (latestIsPlaying && latestIsScreenVisible && !latestReducedMotion && rawDtSec > 0f) {
                     val rotDtSec = rawDtSec.coerceAtMost(0.25f)
@@ -1713,6 +1790,7 @@ fun NowPlayingBeatVisualsCanvas(
 
     SideEffect {
         OrbitDebugProbe.activeEvaluator = {
+            tryHandleBeat(latestBeatProviderUpdated())
             val trackStrokePx = with(density) { ORBIT_TRACK_STROKE_DP.dp.toPx() }
             val ringInsetPx = with(density) { 1.dp.toPx() }
             val baseDotRadiusPx = with(density) { (ORBIT_DOT_DIAMETER_DP.dp.toPx() * 0.5f).coerceAtLeast(1f) }
@@ -1941,7 +2019,7 @@ internal fun DrawScope.drawOrbitRingSlot(
                 drawPath(
                     path = geometry.orbitSegmentPath,
                     color = colors.traceColor,
-                    alpha = ORBIT_TRACE_NORMAL_ALPHA * layerAlpha,
+                    alpha = colors.normalTraceAlpha * layerAlpha,
                     style = frame.traceStroke,
                     blendMode = frame.style.haloAndRingBlendMode
                 )
@@ -1956,7 +2034,7 @@ internal fun DrawScope.drawOrbitRingSlot(
                 val sliceAlpha = computeCometTailSliceAlpha(
                     stepIndex = step,
                     stepCount = ORBIT_COMET_STEPS,
-                    normalAlpha = ORBIT_TRACE_NORMAL_ALPHA,
+                    normalAlpha = colors.normalTraceAlpha,
                     dotAlpha = ORBIT_TRACE_DOT_ALPHA
                 ) * layerAlpha
                 if (geometry.getOrbitSegment(segStart, segEnd, geometry.orbitCometSegmentPath)) {

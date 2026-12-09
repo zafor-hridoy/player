@@ -2,10 +2,10 @@ package com.example.data.media
 
 import android.content.Context
 import android.net.Uri
+import android.util.LruCache
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.nio.charset.StandardCharsets
-import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.ln
 import kotlin.math.pow
 
@@ -17,8 +17,8 @@ import kotlin.math.pow
  */
 object ReplayGainReader {
 
-    private val gainDbCache = ConcurrentHashMap<String, Float>()
-    private val noTagSet = ConcurrentHashMap.newKeySet<String>()
+    private val gainDbCache = object : LruCache<String, Float>(256) {}
+    private val noTagCache = object : LruCache<String, Boolean>(512) {}
 
     /**
      * Returns linear volume scale in [0.08f, 1.0f].
@@ -26,23 +26,23 @@ object ReplayGainReader {
      * - Never boosts above 0 dB.
      */
     suspend fun getVolumeScale(context: Context, trackUri: String): Float = withContext(Dispatchers.IO) {
-        if (noTagSet.contains(trackUri)) return@withContext 1.0f
-        val cached = gainDbCache[trackUri]
+        if (noTagCache.get(trackUri) == true) return@withContext 1.0f
+        val cached = gainDbCache.get(trackUri)
         if (cached != null) return@withContext dbToSafeScale(cached)
 
         val parsedDb = runCatching { readGainDbFromUri(context, trackUri) }.getOrNull()
         if (parsedDb != null) {
-            gainDbCache[trackUri] = parsedDb
+            gainDbCache.put(trackUri, parsedDb)
             dbToSafeScale(parsedDb)
         } else {
-            noTagSet.add(trackUri)
+            noTagCache.put(trackUri, true)
             1.0f
         }
     }
 
     fun cacheParsedGainDb(trackUri: String, gainDb: Float) {
-        gainDbCache[trackUri] = gainDb
-        noTagSet.remove(trackUri)
+        gainDbCache.put(trackUri, gainDb)
+        noTagCache.remove(trackUri)
     }
 
     fun dbToSafeScale(gainDb: Float): Float {

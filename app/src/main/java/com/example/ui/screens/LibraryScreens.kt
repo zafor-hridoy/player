@@ -231,7 +231,9 @@ fun SongsTabContent(
     Box(modifier = Modifier.fillMaxSize()) {
         LazyColumn(
             state = listState,
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .testTag("songs_list"),
             contentPadding = PaddingValues(top = 12.dp, bottom = bottomPad)
         ) {
             if (hasHeaderActionCard) {

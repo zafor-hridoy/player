@@ -194,6 +194,7 @@ fun PulseSignatureGlowBackdrop(
     secondaryColor: Color = DarkTokens.glowSecondary,
     deepColor: Color = DarkTokens.glowDeep,
     alpha: Float = 1f,
+    alphaProvider: () -> Float = { alpha },
     crossfadeMs: Int = 0,
     modifier: Modifier = Modifier
 ) {
@@ -223,7 +224,7 @@ fun PulseSignatureGlowBackdrop(
                     contentScale = ContentScale.FillBounds,
                     modifier = Modifier
                         .fillMaxSize()
-                        .graphicsLayer { this.alpha = alpha }
+                        .graphicsLayer { this.alpha = alphaProvider().coerceIn(0f, 1f) }
                 )
             }
         } else {
@@ -245,16 +246,16 @@ fun PulseSignatureGlowBackdrop(
 
             Box(modifier = Modifier.fillMaxSize()) {
                 previousBmp?.let { prev ->
-                    if (blend.value < 1f) {
-                        Image(
-                            bitmap = prev,
-                            contentDescription = null,
-                            contentScale = ContentScale.FillBounds,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .graphicsLayer { this.alpha = alpha * (1f - blend.value) }
-                        )
-                    }
+                    Image(
+                        bitmap = prev,
+                        contentDescription = null,
+                        contentScale = ContentScale.FillBounds,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                this.alpha = (alphaProvider() * (1f - blend.value)).coerceIn(0f, 1f)
+                            }
+                    )
                 }
                 currentBmp?.let { cur ->
                     Image(
@@ -263,7 +264,9 @@ fun PulseSignatureGlowBackdrop(
                         contentScale = ContentScale.FillBounds,
                         modifier = Modifier
                             .fillMaxSize()
-                            .graphicsLayer { this.alpha = alpha * blend.value }
+                            .graphicsLayer {
+                                this.alpha = (alphaProvider() * blend.value).coerceIn(0f, 1f)
+                            }
                     )
                 }
             }

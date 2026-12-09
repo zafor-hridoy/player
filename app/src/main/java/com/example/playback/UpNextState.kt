@@ -1,25 +1,46 @@
 package com.example.playback
 
 import androidx.annotation.OptIn
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.Stable
 import androidx.media3.common.C
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.source.ShuffleOrder
 import com.example.data.model.AudioTrack
+import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.toImmutableList
 
+@Immutable
 data class UpNextEntry(
     val queueIndex: Int,
     val track: AudioTrack
 )
 
+@Immutable
 data class UpNextState(
     val nextTrack: AudioTrack? = null,
     val nextQueueIndex: Int = C.INDEX_UNSET,
     val isRepeatingCurrent: Boolean = false,
     val isEndOfQueue: Boolean = true,
-    val orderedUpNext: List<UpNextEntry> = emptyList()
-)
+    val orderedUpNext: ImmutableList<UpNextEntry> = persistentListOf()
+) {
+    constructor(
+        nextTrack: AudioTrack? = null,
+        nextQueueIndex: Int = C.INDEX_UNSET,
+        isRepeatingCurrent: Boolean = false,
+        isEndOfQueue: Boolean = true,
+        orderedUpNext: List<UpNextEntry>
+    ) : this(
+        nextTrack = nextTrack,
+        nextQueueIndex = nextQueueIndex,
+        isRepeatingCurrent = isRepeatingCurrent,
+        isEndOfQueue = isEndOfQueue,
+        orderedUpNext = orderedUpNext.toImmutableList()
+    )
+}
 
 object UpNextCalculator {
 
@@ -133,6 +154,7 @@ object UpNextCalculator {
     }
 }
 
+@Stable
 @OptIn(UnstableApi::class)
 class ExplicitShuffleOrder(order: IntArray) : ShuffleOrder {
 

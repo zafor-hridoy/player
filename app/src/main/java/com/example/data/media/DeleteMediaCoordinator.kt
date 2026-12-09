@@ -218,14 +218,15 @@ class DeleteFlowCoordinator(
 }
 
 class AndroidDeviceDeleteGateway(
-    private val context: Context
+    context: Context
 ) : DeviceDeleteGateway {
+    private val appContext: Context = context.applicationContext ?: context
     override val sdkInt: Int get() = Build.VERSION.SDK_INT
 
     override fun hasLegacyWritePermission(): Boolean {
         if (Build.VERSION.SDK_INT > Build.VERSION_CODES.P) return true
         return ContextCompat.checkSelfPermission(
-            context,
+            appContext,
             android.Manifest.permission.WRITE_EXTERNAL_STORAGE
         ) == PackageManager.PERMISSION_GRANTED
     }
@@ -235,7 +236,7 @@ class AndroidDeviceDeleteGateway(
         val parsed = uris.mapNotNull { runCatching { Uri.parse(it) }.getOrNull() }
         if (parsed.isEmpty()) return null
         return runCatching {
-            MediaStore.createTrashRequest(context.contentResolver, parsed, isTrashed).intentSender
+            MediaStore.createTrashRequest(appContext.contentResolver, parsed, isTrashed).intentSender
         }.getOrNull()
     }
 
@@ -251,7 +252,7 @@ class AndroidDeviceDeleteGateway(
                     DirectDeleteOutcome.Failed("File delete failed")
                 }
             }
-            val resolver: ContentResolver = context.contentResolver
+            val resolver: ContentResolver = appContext.contentResolver
             val rows = resolver.delete(parsed, null, null)
             if (rows > 0) {
                 DirectDeleteOutcome.Deleted

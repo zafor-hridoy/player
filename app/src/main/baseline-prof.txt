@@ -1,37 +1,95 @@
-# Baseline Profile for PulseWave (startup, library scroll, Now Playing, drawer navigation, search)
-HSPLcom/example/MainActivity;->onCreate(Landroid/os/Bundle;)V
-HSPLcom/example/MainActivityKt;->PulseWaveRoot(**)V
-HSPLcom/example/ui/MainViewModel;-><init>(Landroid/app/Application;)V
+# Hand-authored Baseline Profile for Encorde
+# Covers:
+#   1. Cold startup (Application, MainActivity, PulseWaveRoot, MainViewModel, Room cache, DataStore, Theme)
+#   2. Songs list scrolling (LibraryScreens, SharedComponents, FastScroller, artwork caches)
+#   3. Opening Now Playing & beat visuals (MiniPlayerBar, NowPlayingSheet, BeatVisualsLayer, CookieRing, RibbonTimeline)
+#   4. Drawer navigation to History (PulseSidebarDrawer, HistoryScreen, HistoryFormatter)
+#   5. Search (SearchScreen, SearchEngine)
+
+# --- 1. Cold Startup ---
+Lcom/example/EncordeApplication;
+HSPLcom/example/EncordeApplication;->**(**)**
+Lcom/example/MainActivity;
+HSPLcom/example/MainActivity;->**(**)**
+Lcom/example/MainActivityKt;
+HSPLcom/example/MainActivityKt;->**(**)**
+Lcom/example/ui/MainViewModel;
 HSPLcom/example/ui/MainViewModel;->**(**)**
-HSPLcom/example/ui/theme/ThemeKt;->PulseWaveTheme(**)V
-HSPLcom/example/ui/theme/EncordeTokensKt;->**(**)**
-HSPLcom/example/ui/components/PulseSidebarDrawerKt;->PulseSidebarDrawer(**)V
-HSPLcom/example/ui/components/MiniPlayerBarKt;->MiniPlayerBar(**)V
-HSPLcom/example/ui/components/SharedComponentsKt;->TrackListItem(**)V
-HSPLcom/example/ui/components/SharedComponentsKt;->AlbumArtThumb(**)V
-HSPLcom/example/ui/screens/LibraryScreensKt;->SongsTabContent(**)V
-HSPLcom/example/ui/screens/LibraryScreensKt;->PlaylistsTabContent(**)V
-HSPLcom/example/ui/screens/LibraryScreensKt;->AlbumsTabContent(**)V
-HSPLcom/example/ui/screens/LibraryScreensKt;->FoldersTabContent(**)V
-HSPLcom/example/ui/screens/NowPlayingSheetKt;->NowPlayingSheet(**)V
-HSPLcom/example/ui/screens/NowPlayingControlsKt;->**(**)**
-HSPLcom/example/ui/screens/QueueSheetKt;->QueueBottomSheet(**)V
-HSPLcom/example/ui/screens/SearchScreenKt;->SearchScreen(**)V
-HSPLcom/example/ui/screens/SearchScreenKt;->ArtistDetailScreen(**)V
-HSPLcom/example/ui/screens/SettingsScreenKt;->SettingsScreen(**)V
-HSPLcom/example/data/search/SearchEngine;->search(**)Lcom/example/data/search/SearchResults;
-HSPLcom/example/data/search/SearchEngine;->normalizeSearchText(Ljava/lang/String;)Ljava/lang/String;
-HSPLcom/example/data/search/SearchEngine;->scoreSong(**)I
-HSPLcom/example/data/media/TrackMetadataParser;->computeParsed(**)Lcom/example/data/media/ParsedTrackMetadata;
-HSPLcom/example/data/media/AlbumArtCache;->resolveCoverForTrack(**)Ljava/lang/Object;
-HSPLcom/example/data/media/NowPlayingArtworkProcessor;->loadOrProcess(**)Ljava/lang/Object;
-HSPLcom/example/data/local/PulseWaveDatabase;->**(**)**
+Lcom/example/ui/LibraryUiState;
+HSPLcom/example/ui/LibraryUiState;->**(**)**
+Lcom/example/data/local/PulseWaveDatabase;
+Lcom/example/data/local/PulseWaveDatabase$Companion;
+HSPLcom/example/data/local/PulseWaveDatabase**->**(**)**
+Lcom/example/data/local/MusicDao_Impl;
+HSPLcom/example/data/local/MusicDao_Impl;->**(**)**
+Lcom/example/data/local/SongEntity;
+Lcom/example/data/local/PreferencesRepository;
+Lcom/example/data/local/PlayerPreferences;
+HSPLcom/example/data/local/PreferencesRepository**->**(**)**
+Lcom/example/data/media/MusicRepository;
+HSPLcom/example/data/media/MusicRepository;->**(**)**
+Lcom/example/data/media/DuplicateSongGrouper;
+HSPLcom/example/data/media/DuplicateSongGrouper;->**(**)**
+Lcom/example/data/media/MessagingAudioFilter;
+HSPLcom/example/data/media/MessagingAudioFilter;->**(**)**
+Lcom/example/playback/PlaybackController;
 HSPLcom/example/playback/PlaybackController;->**(**)**
-HSPLcom/example/playback/PlaybackService;->**(**)**
-HSPLcom/example/playback/PlaybackModeStateHolder;->**(**)**
-HSPLcom/example/playback/PlayHistoryTracker;->**(**)**
-PLcom/example/data/model/AudioTrack;
-PLcom/example/data/search/SearchResults;
-PLcom/example/data/search/PreNormalizedSong;
-PLcom/example/playback/PlayerUiState;
-PLcom/example/ui/LibraryUiState;
+Lcom/example/playback/PlayerUiState;
+Lcom/example/ui/theme/EncordeTokens;
+Lcom/example/ui/theme/ThemeKt;
+HSPLcom/example/ui/theme/**->**(**)**
+Lcom/example/ui/brand/EncordeWordmarkKt;
+HSPLcom/example/ui/brand/**->**(**)**
+
+# --- 2. Songs List Scroll & Artwork ---
+Lcom/example/ui/screens/LibraryScreensKt;
+HSPLcom/example/ui/screens/LibraryScreensKt;->**(**)**
+Lcom/example/ui/components/SharedComponentsKt;
+HSPLcom/example/ui/components/SharedComponentsKt;->**(**)**
+Lcom/example/ui/components/FastScrollerKt;
+HSPLcom/example/ui/components/FastScrollerKt;->**(**)**
+Lcom/example/data/model/AudioTrack;
+HSPLcom/example/data/model/AudioTrack;->**(**)**
+Lcom/example/data/media/AlbumArtCache;
+HSPLcom/example/data/media/AlbumArtCache;->**(**)**
+Lcom/example/data/media/NowPlayingArtworkProcessor;
+HSPLcom/example/data/media/NowPlayingArtworkProcessor;->**(**)**
+
+# --- 3. Mini Player, Now Playing & Beat Visuals ---
+Lcom/example/ui/components/MiniPlayerBarKt;
+HSPLcom/example/ui/components/MiniPlayerBarKt;->**(**)**
+Lcom/example/ui/screens/NowPlayingSheetKt;
+HSPLcom/example/ui/screens/NowPlayingSheetKt;->**(**)**
+Lcom/example/ui/screens/NowPlayingControlsKt;
+HSPLcom/example/ui/screens/NowPlayingControlsKt;->**(**)**
+Lcom/example/ui/nowplaying/BeatVisualsLayerKt;
+HSPLcom/example/ui/nowplaying/BeatVisualsLayerKt;->**(**)**
+Lcom/example/ui/nowplaying/BeatVisualCachedGeometry;
+HSPLcom/example/ui/nowplaying/BeatVisualCachedGeometry;->**(**)**
+Lcom/example/ui/nowplaying/EncoreRingPool;
+HSPLcom/example/ui/nowplaying/EncoreRingPool;->**(**)**
+Lcom/example/ui/nowplaying/SplashParticlePool;
+HSPLcom/example/ui/nowplaying/SplashParticlePool;->**(**)**
+Lcom/example/ui/nowplaying/CookieRingKt;
+HSPLcom/example/ui/nowplaying/CookieRingKt;->**(**)**
+Lcom/example/ui/nowplaying/RibbonTimelineKt;
+HSPLcom/example/ui/nowplaying/RibbonTimelineKt;->**(**)**
+Lcom/example/data/media/NowPlayingAudioSync;
+HSPLcom/example/data/media/NowPlayingAudioSync;->**(**)**
+
+# --- 4. Drawer & History ---
+Lcom/example/ui/components/PulseSidebarDrawerKt;
+HSPLcom/example/ui/components/PulseSidebarDrawerKt;->**(**)**
+Lcom/example/ui/screens/HistoryScreenKt;
+HSPLcom/example/ui/screens/HistoryScreenKt;->**(**)**
+Lcom/example/data/media/HistoryFormatter;
+HSPLcom/example/data/media/HistoryFormatter;->**(**)**
+Lcom/example/data/local/PlayEventHistoryRow;
+
+# --- 5. Search ---
+Lcom/example/ui/screens/SearchScreenKt;
+HSPLcom/example/ui/screens/SearchScreenKt;->**(**)**
+Lcom/example/data/search/SearchEngine;
+HSPLcom/example/data/search/SearchEngine;->**(**)**
+Lcom/example/data/search/SearchResults;
+Lcom/example/data/search/PreNormalizedSong;

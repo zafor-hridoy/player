@@ -9,7 +9,10 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.Stable
 import androidx.core.content.ContextCompat
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
@@ -18,17 +21,25 @@ import androidx.media3.common.Timeline
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionToken
-import com.example.data.media.NowPlayingArtworkProcessor
 import com.example.data.media.TrackAnalysisCoordinator
 import com.example.data.model.AudioTrack
 import com.google.common.util.concurrent.ListenableFuture
+import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.toImmutableList
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -40,14 +51,16 @@ enum class OutputDeviceType {
     BLUETOOTH
 }
 
+@Immutable
 data class AudioOutputInfo(
     val type: OutputDeviceType = OutputDeviceType.PHONE,
     val label: String = "Phone speaker"
 )
 
+@Immutable
 data class PlayerUiState(
     val currentTrack: AudioTrack? = null,
-    val queue: List<AudioTrack> = emptyList(),
+    val queue: ImmutableList<AudioTrack> = persistentListOf(),
     val currentIndex: Int = -1,
     val isPlaying: Boolean = false,
     val positionMs: Long = 0L,
@@ -61,24 +74,129 @@ data class PlayerUiState(
     val lastSkipDirection: Int = 1, // +1 = next, -1 = previous
     val playbackError: String? = null,
     val nextIndex: Int = -1
-)
+) {
+    constructor(
+        currentTrack: AudioTrack? = null,
+        queue: List<AudioTrack>,
+        currentIndex: Int = -1,
+        isPlaying: Boolean = false,
+        positionMs: Long = 0L,
+        durationMs: Long = 0L,
+        shuffleEnabled: Boolean = false,
+        repeatMode: Int = Player.REPEAT_MODE_OFF,
+        sourceLabel: String = "Songs",
+        outputDevice: AudioOutputInfo = AudioOutputInfo(),
+        sleepTimerRemainingMs: Long? = null,
+        sleepAfterCurrentTrack: Boolean = false,
+        lastSkipDirection: Int = 1,
+        playbackError: String? = null,
+        nextIndex: Int = -1
+    ) : this(
+        currentTrack = currentTrack,
+        queue = queue.toImmutableList(),
+        currentIndex = currentIndex,
+        isPlaying = isPlaying,
+        positionMs = positionMs,
+        durationMs = durationMs,
+        shuffleEnabled = shuffleEnabled,
+        repeatMode = repeatMode,
+        sourceLabel = sourceLabel,
+        outputDevice = outputDevice,
+        sleepTimerRemainingMs = sleepTimerRemainingMs,
+        sleepAfterCurrentTrack = sleepAfterCurrentTrack,
+        lastSkipDirection = lastSkipDirection,
+        playbackError = playbackError,
+        nextIndex = nextIndex
+    )
 
+    fun copy(
+        currentTrack: AudioTrack? = this.currentTrack,
+        queue: List<AudioTrack>,
+        currentIndex: Int = this.currentIndex,
+        isPlaying: Boolean = this.isPlaying,
+        positionMs: Long = this.positionMs,
+        durationMs: Long = this.durationMs,
+        shuffleEnabled: Boolean = this.shuffleEnabled,
+        repeatMode: Int = this.repeatMode,
+        sourceLabel: String = this.sourceLabel,
+        outputDevice: AudioOutputInfo = this.outputDevice,
+        sleepTimerRemainingMs: Long? = this.sleepTimerRemainingMs,
+        sleepAfterCurrentTrack: Boolean = this.sleepAfterCurrentTrack,
+        lastSkipDirection: Int = this.lastSkipDirection,
+        playbackError: String? = this.playbackError,
+        nextIndex: Int = this.nextIndex
+    ): PlayerUiState = PlayerUiState(
+        currentTrack = currentTrack,
+        queue = queue.toImmutableList(),
+        currentIndex = currentIndex,
+        isPlaying = isPlaying,
+        positionMs = positionMs,
+        durationMs = durationMs,
+        shuffleEnabled = shuffleEnabled,
+        repeatMode = repeatMode,
+        sourceLabel = sourceLabel,
+        outputDevice = outputDevice,
+        sleepTimerRemainingMs = sleepTimerRemainingMs,
+        sleepAfterCurrentTrack = sleepAfterCurrentTrack,
+        lastSkipDirection = lastSkipDirection,
+        playbackError = playbackError,
+        nextIndex = nextIndex
+    )
+}
+
+@Immutable
 data class StoppedSessionSnapshot(
-    val queue: List<AudioTrack>,
+    val queue: ImmutableList<AudioTrack>,
     val currentIndex: Int,
     val positionMs: Long,
     val sourceLabel: String
-)
+) {
+    constructor(
+        queue: List<AudioTrack>,
+        currentIndex: Int,
+        positionMs: Long,
+        sourceLabel: String
+    ) : this(
+        queue = queue.toImmutableList(),
+        currentIndex = currentIndex,
+        positionMs = positionMs,
+        sourceLabel = sourceLabel
+    )
+}
 
-class PlaybackController(private val context: Context) {
+@Stable
+class PlaybackController(
+    context: Context,
+    queueFileLayer: QueueFileLayer? = null,
+    private val queueBuildDispatcher: CoroutineDispatcher = Dispatchers.Default
+) {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val appContext: Context = context.applicationContext ?: context
+    private val controllerExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        if (com.example.BuildConfig.DEBUG) {
+            android.util.Log.w("PlaybackController", "Unhandled coroutine exception", throwable)
+        } else {
+            android.util.Log.w("PlaybackController", "Unhandled coroutine exception: ${throwable.javaClass.simpleName}")
+        }
+    }
+    private val scope = CoroutineScope(
+        SupervisorJob() + Dispatchers.Main.immediate + controllerExceptionHandler
+    )
+    private val queueBuilder = QueueMediaItemBuilder(
+        packageName = appContext.packageName,
+        fileLayer = queueFileLayer
+    )
     private var mediaController: MediaController? = null
     private var boundPlayer: Player? = null
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var attachedListener: Player.Listener? = null
     private var tickerJob: Job? = null
     private var sleepTimerJob: Job? = null
+    private var queueBuildJob: Job? = null
+    private var persistSnapshotJob: Job? = null
+    private var queueBuildGeneration: Long = 0L
+    private var isSplicingQueue: Boolean = false
+    private var pendingReseedShuffleAfterSplice: Boolean = false
 
     private val modeStateHolder = PlaybackModeStateHolder()
     private var activeQueue: List<AudioTrack> = emptyList()
@@ -87,6 +205,22 @@ class PlaybackController(private val context: Context) {
     private var seekHoldUntilElapsedMs: Long = 0L
     private var lastFavoriteUris: Set<String> = emptySet()
     private var stoppedSnapshot: StoppedSessionSnapshot? = null
+
+    // Loop-proof error recovery tracking
+    private val failedUrisInErrorBurst = LinkedHashSet<String>()
+    private var consecutiveErrorCount: Int = 0
+
+    // Double-tap guards for rapid play/skip taps
+    private var lastPlayTapKey: String = ""
+    private var lastPlayTapElapsedMs: Long = 0L
+
+    private fun activePlayer(): Player? = mediaController ?: boundPlayer
+
+    internal suspend fun awaitQueueBuildForTest() {
+        queueBuildJob?.join()
+    }
+
+    internal fun isQueueBuildActiveForTest(): Boolean = queueBuildJob?.isActive == true
 
     fun setDarkTheme(isDark: Boolean) {
         isDarkTheme = isDark
@@ -107,30 +241,48 @@ class PlaybackController(private val context: Context) {
     private val _playbackPositionMs = MutableStateFlow(0L)
     val playbackPositionMs: StateFlow<Long> = _playbackPositionMs.asStateFlow()
 
-    private val audioManager: AudioManager? =
-        context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private val _playerErrorEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val playerErrorEvents: SharedFlow<String> = _playerErrorEvents.asSharedFlow()
+
+    private val audioManager: AudioManager? by lazy {
+        appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    }
+
+    @Volatile
+    private var audioDeviceMonitoringInitialized: Boolean = false
 
     private val audioDeviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
-            refreshOutputDevice()
+            refreshOutputDeviceAsync()
         }
 
         override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
-            refreshOutputDevice()
+            refreshOutputDeviceAsync()
         }
     }
 
-    init {
-        refreshOutputDevice()
-        runCatching {
-            audioManager?.registerAudioDeviceCallback(audioDeviceCallback, null)
+    fun initializeAudioDeviceMonitoring() {
+        if (audioDeviceMonitoringInitialized) return
+        audioDeviceMonitoringInitialized = true
+        scope.launch(Dispatchers.Default) {
+            refreshOutputDevice()
+            runCatching {
+                audioManager?.registerAudioDeviceCallback(audioDeviceCallback, null)
+            }
+        }
+    }
+
+    private fun refreshOutputDeviceAsync() {
+        scope.launch(Dispatchers.Default) {
+            refreshOutputDevice()
         }
     }
 
     fun connect() {
+        initializeAudioDeviceMonitoring()
         if (mediaController != null || controllerFuture != null) return
-        val sessionToken = SessionToken(context, ComponentName(context, PlaybackService::class.java))
-        val future = MediaController.Builder(context, sessionToken).buildAsync()
+        val sessionToken = SessionToken(appContext, ComponentName(appContext, PlaybackService::class.java))
+        val future = MediaController.Builder(appContext, sessionToken).buildAsync()
         controllerFuture = future
         future.addListener(
             {
@@ -145,7 +297,7 @@ class PlaybackController(private val context: Context) {
                 attachListener(controller)
                 syncFromPlayer(controller)
             },
-            ContextCompat.getMainExecutor(context)
+            ContextCompat.getMainExecutor(appContext)
         )
     }
 
@@ -203,11 +355,14 @@ class PlaybackController(private val context: Context) {
     }
 
     fun persistSnapshotNow() {
+        persistSnapshotJob?.cancel()
+        persistSnapshotJob = null
         if (activeQueue.isEmpty()) return
+        val player = activePlayer()
         val idx = _uiState.value.currentIndex.coerceIn(0, activeQueue.lastIndex)
-        val livePos = mediaController?.currentPosition?.takeIf { it >= 0L } ?: _playbackPositionMs.value
-        val shuffle = mediaController?.shuffleModeEnabled ?: shuffleEnabled.value
-        val repeat = mediaController?.repeatMode ?: repeatMode.value
+        val livePos = player?.currentPosition?.takeIf { it >= 0L } ?: _playbackPositionMs.value
+        val shuffle = player?.shuffleModeEnabled ?: shuffleEnabled.value
+        val repeat = player?.repeatMode ?: repeatMode.value
         onSessionPersist?.invoke(
             activeQueue.map { it.contentUri },
             idx,
@@ -218,15 +373,26 @@ class PlaybackController(private val context: Context) {
         )
     }
 
+    private fun schedulePersistSnapshot() {
+        persistSnapshotJob?.cancel()
+        persistSnapshotJob = scope.launch {
+            delay(300L)
+            persistSnapshotNow()
+        }
+    }
+
     private fun attachListener(exo: Player) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (isPlaying) {
+                    resetErrorBurstState()
+                }
                 _uiState.update { it.copy(isPlaying = isPlaying) }
                 if (isPlaying) {
                     startTicker()
                 } else {
                     stopTicker()
-                    persistSnapshotNow()
+                    schedulePersistSnapshot()
                 }
             }
 
@@ -239,7 +405,7 @@ class PlaybackController(private val context: Context) {
                     _uiState.update { it.copy(sleepAfterCurrentTrack = false) }
                 }
                 syncFromPlayer(exo)
-                persistSnapshotNow()
+                schedulePersistSnapshot()
             }
 
             override fun onTimelineChanged(timeline: Timeline, reason: Int) {
@@ -247,6 +413,9 @@ class PlaybackController(private val context: Context) {
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_READY && exo.playWhenReady && exo.playerError == null) {
+                    resetErrorBurstState()
+                }
                 syncFromPlayer(exo)
             }
 
@@ -258,7 +427,7 @@ class PlaybackController(private val context: Context) {
                         nextIndex = computed.nextQueueIndex
                     )
                 }
-                persistSnapshotNow()
+                schedulePersistSnapshot()
             }
 
             override fun onRepeatModeChanged(repeatMode: Int) {
@@ -269,7 +438,7 @@ class PlaybackController(private val context: Context) {
                         nextIndex = computed.nextQueueIndex
                     )
                 }
-                persistSnapshotNow()
+                schedulePersistSnapshot()
             }
 
             override fun onPositionDiscontinuity(
@@ -284,16 +453,111 @@ class PlaybackController(private val context: Context) {
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                _uiState.update {
-                    it.copy(
-                        isPlaying = false,
-                        playbackError = error.localizedMessage ?: "Playback failed for this file."
-                    )
-                }
+                handlePlayerError(exo, error)
             }
         }
         attachedListener = listener
         exo.addListener(listener)
+    }
+
+    private fun resetErrorBurstState() {
+        failedUrisInErrorBurst.clear()
+        consecutiveErrorCount = 0
+    }
+
+    private fun handlePlayerError(exo: Player, error: PlaybackException) {
+        stopTicker()
+        val currentIdx = exo.currentMediaItemIndex
+        val currentMediaId = exo.currentMediaItem?.mediaId
+        val failedTrack = activeQueue.firstOrNull { it.contentUri == currentMediaId }
+            ?: activeQueue.getOrNull(currentIdx)
+            ?: _uiState.value.currentTrack
+        val failedUri = failedTrack?.contentUri
+            ?: currentMediaId?.takeIf { it.isNotBlank() }
+            ?: "idx:$currentIdx"
+        val failedTitle = failedTrack?.displayTitle?.takeIf { it.isNotBlank() }
+            ?: failedTrack?.title?.takeIf { it.isNotBlank() }
+            ?: exo.currentMediaItem?.mediaMetadata?.title?.toString()?.takeIf { it.isNotBlank() }
+            ?: "this song"
+        val userMessage = "Couldn't play $failedTitle"
+
+        failedUrisInErrorBurst.add(failedUri)
+        consecutiveErrorCount++
+
+        _uiState.update {
+            it.copy(
+                isPlaying = false,
+                playbackError = userMessage
+            )
+        }
+        _playerErrorEvents.tryEmit(userMessage)
+
+        val itemCount = exo.mediaItemCount
+        val totalCount = maxOf(itemCount, activeQueue.size)
+        // Never retry the same broken track on REPEAT_MODE_ONE and never loop past the queue size
+        if (itemCount <= 1 || consecutiveErrorCount >= totalCount || failedUrisInErrorBurst.size >= totalCount) {
+            runCatching { exo.pause() }
+            return
+        }
+
+        val effectiveRepeat = if (exo.repeatMode == Player.REPEAT_MODE_ONE) {
+            Player.REPEAT_MODE_OFF
+        } else {
+            exo.repeatMode
+        }
+        val nextIndex = findNextUnfailedIndex(exo, currentIdx, effectiveRepeat)
+        if (nextIndex != C.INDEX_UNSET && nextIndex in 0 until itemCount) {
+            _uiState.update { it.copy(lastSkipDirection = 1) }
+            runCatching {
+                exo.seekToDefaultPosition(nextIndex)
+                exo.prepare()
+                exo.play()
+            }.onFailure {
+                runCatching { exo.pause() }
+            }
+        } else {
+            runCatching { exo.pause() }
+        }
+    }
+
+    private fun findNextUnfailedIndex(
+        exo: Player,
+        currentIndex: Int,
+        effectiveRepeatMode: Int
+    ): Int {
+        val count = exo.mediaItemCount
+        if (count <= 1) return C.INDEX_UNSET
+        val timeline = exo.currentTimeline
+        var cursor = currentIndex
+        var steps = 0
+        val visited = HashSet<Int>(count)
+        if (currentIndex in 0 until count) visited.add(currentIndex)
+
+        while (steps < count) {
+            val candidate = if (!timeline.isEmpty && cursor in 0 until timeline.windowCount) {
+                timeline.getNextWindowIndex(cursor, effectiveRepeatMode, exo.shuffleModeEnabled)
+            } else {
+                val nextSeq = cursor + 1
+                when {
+                    nextSeq < count -> nextSeq
+                    effectiveRepeatMode == Player.REPEAT_MODE_ALL -> 0
+                    else -> C.INDEX_UNSET
+                }
+            }
+            if (candidate == C.INDEX_UNSET || candidate !in 0 until count || !visited.add(candidate)) {
+                return C.INDEX_UNSET
+            }
+            val candidateUri = runCatching { exo.getMediaItemAt(candidate).mediaId }.getOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?: activeQueue.getOrNull(candidate)?.contentUri
+                ?: "idx:$candidate"
+            if (candidateUri !in failedUrisInErrorBurst) {
+                return candidate
+            }
+            cursor = candidate
+            steps++
+        }
+        return C.INDEX_UNSET
     }
 
     private fun rebuildQueueFromPlayer(exo: Player): List<AudioTrack> {
@@ -335,19 +599,32 @@ class PlaybackController(private val context: Context) {
         if (activeQueue.isEmpty() && exo.mediaItemCount > 0) {
             activeQueue = rebuildQueueFromPlayer(exo)
         }
-        val index = exo.currentMediaItemIndex
         val currentItemUri = exo.currentMediaItem?.mediaId
+        val resolvedIndex = if (isSplicingQueue && !currentItemUri.isNullOrBlank()) {
+            activeQueue.indexOfFirst { it.contentUri == currentItemUri }
+                .takeIf { it >= 0 }
+                ?: exo.currentMediaItemIndex
+        } else {
+            exo.currentMediaItemIndex
+        }
         val track = activeQueue.firstOrNull { it.contentUri == currentItemUri }
-            ?: activeQueue.getOrNull(index)
+            ?: activeQueue.getOrNull(resolvedIndex)
         val pos = exo.currentPosition.coerceAtLeast(0L)
         val duration = exo.duration.takeIf { it > 0L } ?: track?.durationMs ?: 0L
-        val nextState = recomputeUpNext(exo)
+        val nextState = if (isSplicingQueue && exo.mediaItemCount < activeQueue.size) {
+            buildOptimisticUpNext(activeQueue, resolvedIndex, exo.repeatMode)
+        } else {
+            recomputeUpNext(exo)
+        }
+        if (isSplicingQueue) {
+            _upNextState.value = nextState
+        }
         _playbackPositionMs.value = pos
         _uiState.update {
             it.copy(
                 currentTrack = track,
-                queue = activeQueue,
-                currentIndex = index,
+                queue = activeQueue.toImmutableList(),
+                currentIndex = resolvedIndex,
                 isPlaying = exo.isPlaying,
                 positionMs = pos,
                 durationMs = duration,
@@ -360,6 +637,40 @@ class PlaybackController(private val context: Context) {
         if (exo.isPlaying) startTicker()
     }
 
+    private fun buildOptimisticUpNext(
+        tracks: List<AudioTrack>,
+        currentIndex: Int,
+        repeatMode: Int
+    ): UpNextState {
+        if (tracks.isEmpty() || currentIndex !in tracks.indices) return UpNextState()
+        val after = ((currentIndex + 1) until tracks.size).map { i ->
+            UpNextEntry(queueIndex = i, track = tracks[i])
+        }
+        val wrapped = if (repeatMode == Player.REPEAT_MODE_ALL) {
+            (0 until currentIndex).map { i -> UpNextEntry(queueIndex = i, track = tracks[i]) }
+        } else {
+            emptyList()
+        }
+        val ordered = after + wrapped
+        val isRepeatingOne = repeatMode == Player.REPEAT_MODE_ONE
+        val nextIdx = when {
+            isRepeatingOne -> currentIndex
+            ordered.isNotEmpty() -> ordered.first().queueIndex
+            else -> androidx.media3.common.C.INDEX_UNSET
+        }
+        val nextTrack = when {
+            isRepeatingOne -> tracks[currentIndex]
+            ordered.isNotEmpty() -> ordered.first().track
+            else -> null
+        }
+        return UpNextState(
+            nextTrack = nextTrack,
+            nextQueueIndex = nextIdx,
+            orderedUpNext = ordered,
+            isRepeatingCurrent = isRepeatingOne
+        )
+    }
+
     fun playQueue(
         tracks: List<AudioTrack>,
         startIndex: Int = 0,
@@ -368,53 +679,137 @@ class PlaybackController(private val context: Context) {
     ) {
         if (tracks.isEmpty()) return
         val safeIndex = startIndex.coerceIn(0, tracks.lastIndex)
-        activeQueue = tracks
-        activeSourceLabel = sourceLabel.ifBlank { "Songs" }
-        val mediaItems = tracks.map { it.toMediaItem() }
-        TrackAnalysisCoordinator.onTrackStarted(tracks[safeIndex].contentUri)
+        val tappedTrack = tracks[safeIndex]
+        val resolvedLabel = sourceLabel.ifBlank { "Songs" }
 
-        val exo = mediaController
-        if (exo != null) {
+        // Guard against accidental rapid double-tap on the exact same song
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val tapKey = "${tappedTrack.contentUri}|$safeIndex|${tracks.size}|$resolvedLabel"
+        if (tapKey == lastPlayTapKey &&
+            (nowElapsed - lastPlayTapElapsedMs) in 0L..220L &&
+            _uiState.value.isPlaying &&
+            _uiState.value.currentTrack?.contentUri == tappedTrack.contentUri
+        ) {
+            return
+        }
+        lastPlayTapKey = tapKey
+        lastPlayTapElapsedMs = nowElapsed
+
+        resetErrorBurstState()
+        queueBuildJob?.cancel()
+        val gen = ++queueBuildGeneration
+        pendingReseedShuffleAfterSplice = false
+
+        activeQueue = tracks
+        activeSourceLabel = resolvedLabel
+        TrackAnalysisCoordinator.onTrackStarted(tappedTrack.contentUri)
+
+        // Optimistic UI update on frame 0 so mini player and active row respond immediately
+        val currentRepeat = activePlayer()?.repeatMode ?: repeatMode.value
+        val optimisticUpNext = buildOptimisticUpNext(tracks, safeIndex, currentRepeat)
+        _upNextState.value = optimisticUpNext
+        _playbackPositionMs.value = 0L
+        _uiState.update {
+            it.copy(
+                currentTrack = tappedTrack,
+                queue = tracks.toImmutableList(),
+                currentIndex = safeIndex,
+                isPlaying = true,
+                positionMs = 0L,
+                durationMs = tappedTrack.durationMs,
+                shuffleEnabled = if (disableShuffle) false else it.shuffleEnabled,
+                sourceLabel = resolvedLabel,
+                playbackError = null,
+                lastSkipDirection = 1,
+                nextIndex = optimisticUpNext.nextQueueIndex
+            )
+        }
+
+        // Start playback of the tapped song FIRST (single pure-memory MediaItem, zero disk I/O)
+        val tappedItem = queueBuilder.buildMediaItem(tappedTrack, resolvedLabel)
+        val immediatePlayer = activePlayer()
+        if (immediatePlayer != null) {
             if (disableShuffle) {
-                exo.shuffleModeEnabled = false
+                immediatePlayer.shuffleModeEnabled = false
             }
-            exo.setMediaItems(mediaItems, safeIndex, 0L)
-            exo.prepare()
-            exo.play()
+            isSplicingQueue = tracks.size > 1
+            immediatePlayer.setMediaItems(listOf(tappedItem), 0, 0L)
+            immediatePlayer.prepare()
+            immediatePlayer.play()
             ensureServiceStarted()
-            _playbackPositionMs.value = 0L
-            val nextState = recomputeUpNext(exo)
-            _uiState.update {
-                it.copy(
-                    currentTrack = tracks[safeIndex],
-                    queue = tracks,
-                    currentIndex = safeIndex,
-                    sourceLabel = activeSourceLabel,
-                    playbackError = null,
-                    durationMs = tracks[safeIndex].durationMs,
-                    lastSkipDirection = 1,
-                    nextIndex = nextState.nextQueueIndex
-                )
+            if (tracks.size <= 1) {
+                isSplicingQueue = false
+                syncFromPlayer(immediatePlayer)
+                schedulePersistSnapshot()
+            } else {
+                queueBuildJob = scope.launch {
+                    val surrounding = queueBuilder.buildSurroundingMediaItems(
+                        tracks = tracks,
+                        pivotIndex = safeIndex,
+                        sourceLabel = resolvedLabel,
+                        dispatcher = queueBuildDispatcher
+                    )
+                    if (gen != queueBuildGeneration) return@launch
+                    val player = activePlayer() ?: return@launch
+                    if (surrounding.before.isNotEmpty()) {
+                        player.addMediaItems(0, surrounding.before)
+                    }
+                    if (surrounding.after.isNotEmpty()) {
+                        player.addMediaItems(surrounding.after)
+                    }
+                    if (pendingReseedShuffleAfterSplice && player.shuffleModeEnabled && player.mediaItemCount > 1) {
+                        val args = Bundle().apply {
+                            putBoolean(PlaybackService.ARG_SEEK_TO_FIRST_SHUFFLED, false)
+                        }
+                        (player as? MediaController)?.sendCustomCommand(
+                            SessionCommand(PlaybackService.CMD_RESEED_SHUFFLE, Bundle.EMPTY),
+                            args
+                        )
+                    }
+                    pendingReseedShuffleAfterSplice = false
+                    isSplicingQueue = false
+                    syncFromPlayer(player)
+                    schedulePersistSnapshot()
+                }
             }
-            persistSnapshotNow()
         } else {
             connect()
-            scope.launch {
+            queueBuildJob = scope.launch {
+                val surrounding = if (tracks.size > 1) {
+                    queueBuilder.buildSurroundingMediaItems(
+                        tracks = tracks,
+                        pivotIndex = safeIndex,
+                        sourceLabel = resolvedLabel,
+                        dispatcher = queueBuildDispatcher
+                    )
+                } else {
+                    null
+                }
                 var attempts = 0
-                while (mediaController == null && attempts < 25) {
+                while (activePlayer() == null && attempts < 25) {
                     delay(80)
                     attempts++
                 }
-                mediaController?.let { readyPlayer ->
+                if (gen != queueBuildGeneration) return@launch
+                activePlayer()?.let { readyPlayer ->
                     if (disableShuffle) {
                         readyPlayer.shuffleModeEnabled = false
                     }
-                    readyPlayer.setMediaItems(mediaItems, safeIndex, 0L)
+                    if (surrounding == null) {
+                        readyPlayer.setMediaItems(listOf(tappedItem), 0, 0L)
+                    } else {
+                        val fullList = ArrayList<MediaItem>(tracks.size).apply {
+                            addAll(surrounding.before)
+                            add(tappedItem)
+                            addAll(surrounding.after)
+                        }
+                        readyPlayer.setMediaItems(fullList, safeIndex, 0L)
+                    }
                     readyPlayer.prepare()
                     readyPlayer.play()
                     ensureServiceStarted()
                     syncFromPlayer(readyPlayer)
-                    persistSnapshotNow()
+                    schedulePersistSnapshot()
                 }
             }
         }
@@ -425,47 +820,105 @@ class PlaybackController(private val context: Context) {
         sourceLabel: String = "Songs"
     ) {
         if (tracks.isEmpty()) return
-        activeQueue = tracks
-        activeSourceLabel = sourceLabel.ifBlank { "Songs" }
-        val mediaItems = tracks.map { it.toMediaItem() }
+        val resolvedLabel = sourceLabel.ifBlank { "Songs" }
+        val startIndex = if (tracks.size > 1) kotlin.random.Random.nextInt(tracks.size) else 0
+        val startTrack = tracks[startIndex]
 
-        val exo = mediaController
-        if (exo != null) {
-            exo.shuffleModeEnabled = true
-            exo.setMediaItems(mediaItems, 0, 0L)
-            val args = Bundle().apply {
-                putBoolean(PlaybackService.ARG_SEEK_TO_FIRST_SHUFFLED, true)
-            }
-            exo.sendCustomCommand(
-                SessionCommand(PlaybackService.CMD_RESEED_SHUFFLE, Bundle.EMPTY),
-                args
+        resetErrorBurstState()
+        queueBuildJob?.cancel()
+        val gen = ++queueBuildGeneration
+        pendingReseedShuffleAfterSplice = false
+
+        activeQueue = tracks
+        activeSourceLabel = resolvedLabel
+        TrackAnalysisCoordinator.onTrackStarted(startTrack.contentUri)
+
+        // Optimistic UI update immediately on tap
+        _playbackPositionMs.value = 0L
+        _uiState.update {
+            it.copy(
+                currentTrack = startTrack,
+                queue = tracks.toImmutableList(),
+                currentIndex = startIndex,
+                isPlaying = true,
+                positionMs = 0L,
+                durationMs = startTrack.durationMs,
+                shuffleEnabled = true,
+                sourceLabel = resolvedLabel,
+                playbackError = null,
+                lastSkipDirection = 1
             )
-            exo.prepare()
-            exo.play()
-            syncFromPlayer(exo)
-            persistSnapshotNow()
+        }
+
+        val startItem = queueBuilder.buildMediaItem(startTrack, resolvedLabel)
+        val immediatePlayer = activePlayer()
+        if (immediatePlayer != null) {
+            immediatePlayer.shuffleModeEnabled = true
+            isSplicingQueue = tracks.size > 1
+            immediatePlayer.setMediaItems(listOf(startItem), 0, 0L)
+            immediatePlayer.prepare()
+            immediatePlayer.play()
+            ensureServiceStarted()
+            if (tracks.size <= 1) {
+                isSplicingQueue = false
+                syncFromPlayer(immediatePlayer)
+                schedulePersistSnapshot()
+            } else {
+                queueBuildJob = scope.launch {
+                    val surrounding = queueBuilder.buildSurroundingMediaItems(
+                        tracks = tracks,
+                        pivotIndex = startIndex,
+                        sourceLabel = resolvedLabel,
+                        dispatcher = queueBuildDispatcher
+                    )
+                    if (gen != queueBuildGeneration) return@launch
+                    val player = activePlayer() ?: return@launch
+                    if (surrounding.before.isNotEmpty()) {
+                        player.addMediaItems(0, surrounding.before)
+                    }
+                    if (surrounding.after.isNotEmpty()) {
+                        player.addMediaItems(surrounding.after)
+                    }
+                    val args = Bundle().apply {
+                        putBoolean(PlaybackService.ARG_SEEK_TO_FIRST_SHUFFLED, false)
+                    }
+                    (player as? MediaController)?.sendCustomCommand(
+                        SessionCommand(PlaybackService.CMD_RESEED_SHUFFLE, Bundle.EMPTY),
+                        args
+                    )
+                    isSplicingQueue = false
+                    syncFromPlayer(player)
+                    schedulePersistSnapshot()
+                }
+            }
         } else {
             connect()
-            scope.launch {
+            queueBuildJob = scope.launch {
+                val mediaItems = queueBuilder.buildQueueMediaItems(
+                    tracks = tracks,
+                    sourceLabel = resolvedLabel,
+                    dispatcher = queueBuildDispatcher
+                )
                 var attempts = 0
-                while (mediaController == null && attempts < 25) {
+                while (activePlayer() == null && attempts < 25) {
                     delay(80)
                     attempts++
                 }
-                mediaController?.let { ready ->
+                if (gen != queueBuildGeneration) return@launch
+                activePlayer()?.let { ready ->
                     ready.shuffleModeEnabled = true
-                    ready.setMediaItems(mediaItems, 0, 0L)
+                    ready.setMediaItems(mediaItems, startIndex, 0L)
                     val args = Bundle().apply {
-                        putBoolean(PlaybackService.ARG_SEEK_TO_FIRST_SHUFFLED, true)
+                        putBoolean(PlaybackService.ARG_SEEK_TO_FIRST_SHUFFLED, false)
                     }
-                    ready.sendCustomCommand(
+                    (ready as? MediaController)?.sendCustomCommand(
                         SessionCommand(PlaybackService.CMD_RESEED_SHUFFLE, Bundle.EMPTY),
                         args
                     )
                     ready.prepare()
                     ready.play()
                     syncFromPlayer(ready)
-                    persistSnapshotNow()
+                    schedulePersistSnapshot()
                 }
             }
         }
@@ -481,30 +934,39 @@ class PlaybackController(private val context: Context) {
         if (tracks.isEmpty() || _uiState.value.currentTrack != null) return
         val safeIndex = startIndex.coerceIn(0, tracks.lastIndex)
         val safePos = positionMs.coerceAtLeast(0L)
+        val resolvedLabel = sourceLabel.ifBlank { "Songs" }
+        queueBuildJob?.cancel()
+        val gen = ++queueBuildGeneration
+
         activeQueue = tracks
-        activeSourceLabel = sourceLabel.ifBlank { "Songs" }
-        val mediaItems = tracks.map { it.toMediaItem() }
+        activeSourceLabel = resolvedLabel
 
         _playbackPositionMs.value = safePos
         _uiState.update {
             it.copy(
                 currentTrack = tracks[safeIndex],
-                queue = tracks,
+                queue = tracks.toImmutableList(),
                 currentIndex = safeIndex,
                 isPlaying = false,
                 positionMs = safePos,
                 durationMs = tracks[safeIndex].durationMs,
-                sourceLabel = activeSourceLabel
+                sourceLabel = resolvedLabel
             )
         }
 
-        scope.launch {
+        queueBuildJob = scope.launch {
+            val mediaItems = queueBuilder.buildQueueMediaItems(
+                tracks = tracks,
+                sourceLabel = resolvedLabel,
+                dispatcher = queueBuildDispatcher
+            )
             var attempts = 0
-            while (mediaController == null && attempts < 25) {
+            while (activePlayer() == null && attempts < 25) {
                 delay(80)
                 attempts++
             }
-            mediaController?.let { exo ->
+            if (gen != queueBuildGeneration) return@launch
+            activePlayer()?.let { exo ->
                 if (exo.mediaItemCount == 0 && activeQueue.isNotEmpty()) {
                     exo.setMediaItems(mediaItems, safeIndex, safePos)
                     exo.prepare()
@@ -516,7 +978,7 @@ class PlaybackController(private val context: Context) {
     }
 
     fun playNext(track: AudioTrack) {
-        val exo = mediaController
+        val exo = activePlayer()
         if (activeQueue.isEmpty() || exo == null || exo.mediaItemCount == 0) {
             playQueue(listOf(track), 0, activeSourceLabel)
             return
@@ -524,26 +986,27 @@ class PlaybackController(private val context: Context) {
         val insertIndex = (_uiState.value.currentIndex + 1).coerceIn(0, activeQueue.size)
         val updated = activeQueue.toMutableList().apply { add(insertIndex, track) }
         activeQueue = updated
-        exo.addMediaItem(insertIndex, track.toMediaItem())
+        exo.addMediaItem(insertIndex, queueBuilder.buildMediaItem(track, activeSourceLabel))
         val nextState = recomputeUpNext(exo)
-        _uiState.update { it.copy(queue = activeQueue, nextIndex = nextState.nextQueueIndex) }
-        persistSnapshotNow()
+        _uiState.update { it.copy(queue = activeQueue.toImmutableList(), nextIndex = nextState.nextQueueIndex) }
+        schedulePersistSnapshot()
     }
 
     fun addToQueue(track: AudioTrack) {
-        val exo = mediaController
+        val exo = activePlayer()
         if (activeQueue.isEmpty() || exo == null || exo.mediaItemCount == 0) {
             playQueue(listOf(track), 0, activeSourceLabel)
             return
         }
         val updated = activeQueue.toMutableList().apply { add(track) }
         activeQueue = updated
-        exo.addMediaItem(track.toMediaItem())
+        exo.addMediaItem(queueBuilder.buildMediaItem(track, activeSourceLabel))
         val nextState = recomputeUpNext(exo)
-        _uiState.update { it.copy(queue = activeQueue, nextIndex = nextState.nextQueueIndex) }
-        persistSnapshotNow()
+        _uiState.update { it.copy(queue = activeQueue.toImmutableList(), nextIndex = nextState.nextQueueIndex) }
+        schedulePersistSnapshot()
     }
 
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     fun moveUpNextItem(fromVisibleIndex: Int, toVisibleIndex: Int) {
         if (fromVisibleIndex == toVisibleIndex) return
         val visible = _upNextState.value.orderedUpNext
@@ -586,7 +1049,7 @@ class PlaybackController(private val context: Context) {
             cur.copy(
                 nextTrack = if (repeating) cur.nextTrack else nextEntry?.track ?: cur.nextTrack,
                 nextQueueIndex = if (repeating) currentIdx else nextEntry?.queueIndex ?: cur.nextQueueIndex,
-                orderedUpNext = mutableVisible
+                orderedUpNext = mutableVisible.toImmutableList()
             )
         }
     }
@@ -598,13 +1061,15 @@ class PlaybackController(private val context: Context) {
         val item = updated.removeAt(fromIndex)
         updated.add(toIndex, item)
         activeQueue = updated
-        val player = mediaController ?: boundPlayer
-        player?.moveMediaItem(fromIndex, toIndex)
+        val player = activePlayer()
+        if (player != null && fromIndex in 0 until player.mediaItemCount && toIndex in 0 until player.mediaItemCount) {
+            player.moveMediaItem(fromIndex, toIndex)
+        }
         val newCurrentIdx = player?.currentMediaItemIndex ?: _uiState.value.currentIndex
         val nextState = player?.let { recomputeUpNext(it) } ?: _upNextState.value
         _uiState.update {
             it.copy(
-                queue = activeQueue,
+                queue = activeQueue.toImmutableList(),
                 currentIndex = newCurrentIdx,
                 currentTrack = activeQueue.getOrNull(newCurrentIdx),
                 nextIndex = nextState.nextQueueIndex
@@ -618,8 +1083,10 @@ class PlaybackController(private val context: Context) {
         val removed = activeQueue[index]
         val updated = activeQueue.toMutableList().apply { removeAt(index) }
         activeQueue = updated
-        val player = mediaController ?: boundPlayer
-        player?.removeMediaItem(index)
+        val player = activePlayer()
+        if (player != null && index in 0 until player.mediaItemCount) {
+            player.removeMediaItem(index)
+        }
         if (activeQueue.isEmpty()) {
             stopAndHide()
         } else {
@@ -627,7 +1094,7 @@ class PlaybackController(private val context: Context) {
             val nextState = player?.let { recomputeUpNext(it) } ?: _upNextState.value
             _uiState.update {
                 it.copy(
-                    queue = activeQueue,
+                    queue = activeQueue.toImmutableList(),
                     currentIndex = newIdx,
                     currentTrack = activeQueue.getOrNull(newIdx),
                     nextIndex = nextState.nextQueueIndex
@@ -647,7 +1114,7 @@ class PlaybackController(private val context: Context) {
         if (indicesDesc.isEmpty()) return
 
         val updated = activeQueue.toMutableList()
-        val exo = mediaController
+        val exo = activePlayer()
         for (idx in indicesDesc) {
             if (idx in updated.indices) {
                 updated.removeAt(idx)
@@ -667,7 +1134,7 @@ class PlaybackController(private val context: Context) {
             val newIdx = _uiState.value.currentIndex.coerceIn(0, activeQueue.lastIndex)
             _uiState.update {
                 it.copy(
-                    queue = activeQueue,
+                    queue = activeQueue.toImmutableList(),
                     currentIndex = newIdx,
                     currentTrack = activeQueue.getOrNull(newIdx)
                 )
@@ -680,21 +1147,21 @@ class PlaybackController(private val context: Context) {
         val safeIndex = index.coerceIn(0, activeQueue.size)
         val updated = activeQueue.toMutableList().apply { add(safeIndex, track) }
         activeQueue = updated
-        val exo = mediaController ?: boundPlayer
+        val exo = activePlayer()
         if (exo != null) {
-            exo.addMediaItem(safeIndex, track.toMediaItem())
+            exo.addMediaItem(safeIndex, queueBuilder.buildMediaItem(track, activeSourceLabel))
             val newIdx = exo.currentMediaItemIndex
             val nextState = recomputeUpNext(exo)
             _uiState.update {
                 it.copy(
-                    queue = activeQueue,
+                    queue = activeQueue.toImmutableList(),
                     currentIndex = newIdx,
                     currentTrack = activeQueue.getOrNull(newIdx),
                     nextIndex = nextState.nextQueueIndex
                 )
             }
         }
-        persistSnapshotNow()
+        schedulePersistSnapshot()
     }
 
     fun stopAndHide(): Boolean {
@@ -707,6 +1174,10 @@ class PlaybackController(private val context: Context) {
         )
         stopTicker()
         cancelSleepTimer()
+        resetErrorBurstState()
+        queueBuildJob?.cancel()
+        isSplicingQueue = false
+        pendingReseedShuffleAfterSplice = false
         mediaController?.let { controller ->
             controller.pause()
             controller.clearMediaItems()
@@ -721,7 +1192,7 @@ class PlaybackController(private val context: Context) {
         _uiState.update {
             it.copy(
                 currentTrack = null,
-                queue = emptyList(),
+                queue = persistentListOf(),
                 currentIndex = -1,
                 isPlaying = false,
                 positionMs = 0L,
@@ -741,21 +1212,26 @@ class PlaybackController(private val context: Context) {
     }
 
     fun playIndex(index: Int) {
-        val exo = mediaController ?: return
+        val exo = activePlayer() ?: return
         if (index in 0 until exo.mediaItemCount) {
+            resetErrorBurstState()
             val dir = if (index >= _uiState.value.currentIndex) 1 else -1
-            _uiState.update { it.copy(lastSkipDirection = dir) }
+            _uiState.update { it.copy(lastSkipDirection = dir, playbackError = null) }
             exo.seekToDefaultPosition(index)
+            if (exo.playbackState == Player.STATE_IDLE || exo.playerError != null) {
+                exo.prepare()
+            }
             exo.play()
             ensureServiceStarted()
         }
     }
 
     fun togglePlayPause() {
-        val exo = mediaController ?: return
+        val exo = activePlayer() ?: return
         if (exo.isPlaying) {
             exo.pause()
         } else {
+            resetErrorBurstState()
             if (exo.playbackState == Player.STATE_IDLE && activeQueue.isNotEmpty()) {
                 exo.prepare()
             }
@@ -765,25 +1241,38 @@ class PlaybackController(private val context: Context) {
     }
 
     fun skipNext() {
-        val exo = mediaController ?: return
-        _uiState.update { it.copy(lastSkipDirection = 1) }
+        val exo = activePlayer() ?: return
+        if (exo.mediaItemCount <= 0) return
+        resetErrorBurstState()
+        _uiState.update { it.copy(lastSkipDirection = 1, playbackError = null) }
         if (exo.hasNextMediaItem()) {
             exo.seekToNextMediaItem()
+            if (exo.playbackState == Player.STATE_IDLE || exo.playerError != null) {
+                exo.prepare()
+            }
             exo.play()
-        } else if (activeQueue.isNotEmpty()) {
+        } else if (activeQueue.isNotEmpty() && exo.mediaItemCount > 0) {
             exo.seekToDefaultPosition(0)
+            if (exo.playbackState == Player.STATE_IDLE || exo.playerError != null) {
+                exo.prepare()
+            }
             exo.play()
         }
         ensureServiceStarted()
     }
 
     fun skipPrevious() {
-        val exo = mediaController ?: return
-        _uiState.update { it.copy(lastSkipDirection = -1) }
+        val exo = activePlayer() ?: return
+        if (exo.mediaItemCount <= 0) return
+        resetErrorBurstState()
+        _uiState.update { it.copy(lastSkipDirection = -1, playbackError = null) }
         if (exo.currentPosition > 3500L) {
             exo.seekTo(0L)
         } else if (exo.hasPreviousMediaItem()) {
             exo.seekToPreviousMediaItem()
+            if (exo.playbackState == Player.STATE_IDLE || exo.playerError != null) {
+                exo.prepare()
+            }
             exo.play()
         } else {
             exo.seekTo(0L)
@@ -797,27 +1286,31 @@ class PlaybackController(private val context: Context) {
         if (SystemClock.elapsedRealtime() < seekHoldUntilElapsedMs) {
             return _playbackPositionMs.value
         }
-        return mediaController?.currentPosition?.coerceAtLeast(0L) ?: _playbackPositionMs.value
+        return activePlayer()?.currentPosition?.coerceAtLeast(0L) ?: _playbackPositionMs.value
     }
 
     fun seekTo(positionMs: Long) {
-        val exo = mediaController ?: return
+        val exo = activePlayer() ?: return
         val clamped = positionMs.coerceIn(0L, _uiState.value.durationMs.coerceAtLeast(0L))
         seekHoldUntilElapsedMs = SystemClock.elapsedRealtime() + 380L
         _playbackPositionMs.value = clamped
         exo.seekTo(clamped)
-        persistSnapshotNow()
+        schedulePersistSnapshot()
     }
 
     fun toggleShuffle() {
-        val exo = mediaController ?: return
+        val exo = activePlayer() ?: return
         val next = !exo.shuffleModeEnabled
         modeStateHolder.sendToggleShuffle()
+        if (isSplicingQueue) {
+            pendingReseedShuffleAfterSplice = next
+            return
+        }
         if (next && exo.mediaItemCount > 1) {
             val args = Bundle().apply {
                 putBoolean(PlaybackService.ARG_SEEK_TO_FIRST_SHUFFLED, false)
             }
-            exo.sendCustomCommand(
+            (exo as? MediaController)?.sendCustomCommand(
                 SessionCommand(PlaybackService.CMD_RESEED_SHUFFLE, Bundle.EMPTY),
                 args
             )
@@ -825,7 +1318,7 @@ class PlaybackController(private val context: Context) {
     }
 
     fun cycleRepeatMode() {
-        if (mediaController == null) return
+        if (activePlayer() == null) return
         modeStateHolder.sendCycleRepeatMode()
     }
 
@@ -868,7 +1361,7 @@ class PlaybackController(private val context: Context) {
         activeQueue = activeQueue.map { it.copy(isFavorite = it.contentUri in favoriteUris) }
         _uiState.update { state ->
             state.copy(
-                queue = activeQueue,
+                queue = activeQueue.toImmutableList(),
                 currentTrack = state.currentTrack?.let { cur ->
                     cur.copy(isFavorite = cur.contentUri in favoriteUris)
                 }
@@ -879,17 +1372,22 @@ class PlaybackController(private val context: Context) {
     fun syncTrackMetadata(tracksByUri: Map<String, AudioTrack>) {
         if (activeQueue.isEmpty() || tracksByUri.isEmpty()) return
         var changed = false
+        val updatedUris = HashSet<String>()
         val updatedQueue = activeQueue.map { existing ->
             val fresh = tracksByUri[existing.contentUri]
             if (fresh != null &&
-                (fresh.displayTitle != existing.displayTitle || fresh.displayArtist != existing.displayArtist)
+                (fresh.displayTitle != existing.displayTitle ||
+                    fresh.displayArtist != existing.displayArtist ||
+                    fresh.useOriginalTitle != existing.useOriginalTitle)
             ) {
                 changed = true
+                updatedUris.add(existing.contentUri)
                 existing.copy(
                     title = fresh.displayTitle,
                     artist = fresh.displayArtist,
                     displayTitle = fresh.displayTitle,
-                    displayArtist = fresh.displayArtist
+                    displayArtist = fresh.displayArtist,
+                    useOriginalTitle = fresh.useOriginalTitle
                 )
             } else {
                 existing
@@ -901,7 +1399,20 @@ class PlaybackController(private val context: Context) {
                 val curUri = state.currentTrack?.contentUri
                 val freshCur = curUri?.let { uri -> updatedQueue.firstOrNull { it.contentUri == uri } }
                     ?: state.currentTrack
-                state.copy(queue = updatedQueue, currentTrack = freshCur)
+                state.copy(queue = updatedQueue.toImmutableList(), currentTrack = freshCur)
+            }
+            val exo = activePlayer()
+            if (exo != null) {
+                val updatedByUri = updatedQueue.associateBy { it.contentUri }
+                for (idx in 0 until exo.mediaItemCount) {
+                    val item = exo.getMediaItemAt(idx)
+                    if (item.mediaId in updatedUris) {
+                        val updatedTrack = updatedByUri[item.mediaId] ?: continue
+                        runCatching {
+                            exo.replaceMediaItem(idx, queueBuilder.buildMediaItem(updatedTrack, activeSourceLabel))
+                        }
+                    }
+                }
             }
         }
     }
@@ -910,7 +1421,7 @@ class PlaybackController(private val context: Context) {
         if (tickerJob?.isActive == true) return
         tickerJob = scope.launch {
             while (isActive) {
-                val exo = mediaController
+                val exo = activePlayer()
                 if (exo != null && exo.isPlaying) {
                     if (SystemClock.elapsedRealtime() >= seekHoldUntilElapsedMs) {
                         val pos = exo.currentPosition.coerceAtLeast(0L)
@@ -933,10 +1444,17 @@ class PlaybackController(private val context: Context) {
     }
 
     fun release() {
+        queueBuildJob?.cancel()
+        queueBuildJob = null
         persistSnapshotNow()
+        persistSnapshotJob?.cancel()
+        persistSnapshotJob = null
         stopTicker()
         cancelSleepTimer()
-        runCatching { audioManager?.unregisterAudioDeviceCallback(audioDeviceCallback) }
+        if (audioDeviceMonitoringInitialized) {
+            runCatching { audioManager?.unregisterAudioDeviceCallback(audioDeviceCallback) }
+            audioDeviceMonitoringInitialized = false
+        }
         modeStateHolder.detach()
         attachedListener?.let { listener -> (mediaController ?: boundPlayer)?.removeListener(listener) }
         attachedListener = null
@@ -944,35 +1462,6 @@ class PlaybackController(private val context: Context) {
         controllerFuture = null
         mediaController = null
         boundPlayer = null
-    }
-
-    private fun AudioTrack.toMediaItem(): MediaItem {
-        val immediateCoverUri = NowPlayingArtworkProcessor.getImmediateNotificationCoverUri(
-            context = context,
-            trackKey = contentUri,
-            title = displayTitle,
-            isDark = isDarkTheme
-        )
-        val extrasBundle = Bundle().apply {
-            putString(PlaybackService.EXTRA_PLAY_SOURCE, activeSourceLabel)
-            if (!albumArtUri.isNullOrBlank()) {
-                putString(PlaybackService.EXTRA_FALLBACK_ART_URI, albumArtUri)
-            }
-        }
-        val metadata = MediaMetadata.Builder()
-            .setTitle(displayTitle)
-            .setArtist(displayArtist)
-            .setAlbumTitle(album)
-            .setArtworkUri(Uri.parse(immediateCoverUri))
-            .setExtras(extrasBundle)
-            .apply {
-                if (durationMs > 0L) setDurationMs(durationMs)
-            }
-            .build()
-        return MediaItem.Builder()
-            .setMediaId(contentUri)
-            .setUri(Uri.parse(contentUri))
-            .setMediaMetadata(metadata)
-            .build()
+        scope.cancel()
     }
 }

@@ -20,7 +20,7 @@ data class ParsedTrackMetadata(
  */
 object TrackMetadataParser {
 
-    const val METADATA_VERSION = 1
+    const val METADATA_VERSION = 2
     const val UNKNOWN_ARTIST = "Unknown artist"
 
     private val fileExtRegex = Regex("""\.(mp3|m4a|wav|flac|ogg|opus|aac|webm|wma|mp4)$""", RegexOption.IGNORE_CASE)
@@ -30,6 +30,10 @@ object TrackMetadataParser {
             """music\s+video|lyric(?:s)?\s*(?:video)?|audio\s*(?:only)?|full\s+(?:song|audio|video|hd)|""" +
             """visualizer|mv|m/v|hd|hq|4k|uhd|320\s*kbps|256\s*kbps|192\s*kbps|128\s*kbps|mp3|""" +
             """download|y2mate[^\)\]]*|explicit|clean\s+version)\s*[\)\]]""",
+        RegexOption.IGNORE_CASE
+    )
+    private val trailingTitleFillerBeforeSepOrEndRegex = Regex(
+        """(?<=\S)\s+\b(?:lyrical\s+video|full\s+song|full\s+video|audio\s+song|video\s+song|official\s+song|lyrical|lyrics|lyric)\b(?=\s+[-–—|]|\s*[–—|]|\s*$)""",
         RegexOption.IGNORE_CASE
     )
     private val downloaderPrefixRegex = Regex(
@@ -65,13 +69,18 @@ object TrackMetadataParser {
         rawArtist: String = "",
         album: String = "",
         folderName: String = "",
-        knownArtists: Set<String> = emptySet()
+        knownArtists: Set<String> = emptySet(),
+        useOriginalTitle: Boolean = false
     ): ParsedTrackMetadata {
         val trimmedArtist = rawArtist.trim()
         val artistMissing = isMissingArtist(trimmedArtist)
 
         if (!artistMissing) {
-            val cleanedTitle = cleanJunk(rawTitle, stripTrackNumber = false)
+            val cleanedTitle = cleanJunk(
+                raw = rawTitle,
+                stripTrackNumber = false,
+                useOriginalTitle = useOriginalTitle
+            )
             val split = splitTitleArtistSides(cleanedTitle)
             val finalTitle = if (split != null) {
                 val (left, right) = split
@@ -83,13 +92,18 @@ object TrackMetadataParser {
             } else {
                 cleanedTitle
             }
+            val strippedTitle = stripTrailingTitleFiller(finalTitle, useOriginalTitle = useOriginalTitle)
             return ParsedTrackMetadata(
-                title = finalTitle.ifBlank { rawTitle.trim().ifBlank { "Unknown track" } },
+                title = strippedTitle.ifBlank { rawTitle.trim().ifBlank { "Unknown track" } },
                 artist = trimmedArtist
             )
         }
 
-        val cleanedRawTitle = cleanJunk(rawTitle, stripTrackNumber = true)
+        val cleanedRawTitle = cleanJunk(
+            raw = rawTitle,
+            stripTrackNumber = true,
+            useOriginalTitle = useOriginalTitle
+        )
 
         // Artist is missing / "Unknown artist" — parse sides from cleaned title/filename
         val split = splitTitleArtistSides(cleanedRawTitle)
@@ -97,13 +111,18 @@ object TrackMetadataParser {
             val featRegex = Regex("""^(.+?)\s+(?:ft\.?|feat\.?|featuring)\s+(.+)$""", RegexOption.IGNORE_CASE)
             val featMatch = featRegex.find(cleanedRawTitle)
             if (featMatch != null) {
+                val featTitle = stripTrailingTitleFiller(
+                    title = featMatch.groupValues[1].trim(),
+                    useOriginalTitle = useOriginalTitle
+                )
                 return ParsedTrackMetadata(
-                    title = featMatch.groupValues[1].trim().ifBlank { cleanedRawTitle },
+                    title = featTitle.ifBlank { cleanedRawTitle },
                     artist = featMatch.groupValues[2].trim().ifBlank { UNKNOWN_ARTIST }
                 )
             }
+            val singleTitle = stripTrailingTitleFiller(cleanedRawTitle, useOriginalTitle = useOriginalTitle)
             return ParsedTrackMetadata(
-                title = cleanedRawTitle.ifBlank { rawTitle.trim().ifBlank { "Unknown track" } },
+                title = singleTitle.ifBlank { rawTitle.trim().ifBlank { "Unknown track" } },
                 artist = UNKNOWN_ARTIST
             )
         }
@@ -131,15 +150,20 @@ object TrackMetadataParser {
             else -> leftSide to rightSide
         }
 
+        val finalResolvedTitle = stripTrailingTitleFiller(
+            title = resolvedTitle.trim(),
+            useOriginalTitle = useOriginalTitle
+        )
         return ParsedTrackMetadata(
-            title = resolvedTitle.trim().ifBlank { cleanedRawTitle },
+            title = finalResolvedTitle.ifBlank { cleanedRawTitle },
             artist = resolvedArtist.trim().ifBlank { UNKNOWN_ARTIST }
         )
     }
 
     fun parse(
         track: AudioTrack,
-        otherTracks: List<AudioTrack> = emptyList()
+        otherTracks: List<AudioTrack> = emptyList(),
+        useOriginalTitle: Boolean = track.useOriginalTitle
     ): ParsedTrackMetadata {
         val knownArtists = buildSet {
             otherTracks.forEach { other ->
@@ -152,7 +176,8 @@ object TrackMetadataParser {
             rawArtist = track.artist,
             album = track.album,
             folderName = track.folderName,
-            knownArtists = knownArtists
+            knownArtists = knownArtists,
+            useOriginalTitle = useOriginalTitle
         )
     }
 
@@ -170,7 +195,25 @@ object TrackMetadataParser {
             norm == "various artists"
     }
 
-    private fun cleanJunk(raw: String, stripTrackNumber: Boolean): String {
+    private fun stripTrailingTitleFiller(
+        title: String,
+        useOriginalTitle: Boolean = false
+    ): String {
+        if (useOriginalTitle) return title.trim()
+        var s = title.trim()
+        var prev: String
+        do {
+            prev = s
+            s = trailingTitleFillerBeforeSepOrEndRegex.replace(s, "").trim()
+        } while (s != prev)
+        return s.ifBlank { title.trim() }
+    }
+
+    private fun cleanJunk(
+        raw: String,
+        stripTrackNumber: Boolean,
+        useOriginalTitle: Boolean = false
+    ): String {
         var s = raw.trim()
         s = fileExtRegex.replace(s, "")
         if (!s.contains(' ') && s.contains('_')) {
@@ -180,13 +223,25 @@ object TrackMetadataParser {
         if (stripTrackNumber) {
             s = leadingTrackNumberRegex.replace(s, "")
         }
+        var prevBeforePipe: String
+        do {
+            prevBeforePipe = s
+            s = noiseTagRegex.replace(s, "")
+            s = s.replace(Regex("""\s*[\(\[]\s*[\)\]]"""), "")
+            if (!useOriginalTitle) {
+                s = trailingTitleFillerBeforeSepOrEndRegex.replace(s, "")
+            }
+        } while (s != prevBeforePipe)
         s = pipeSuffixRegex.replace(s, "")
         var prev: String
         do {
             prev = s
             s = noiseTagRegex.replace(s, "")
+            s = s.replace(Regex("""\s*[\(\[]\s*[\)\]]"""), "")
+            if (!useOriginalTitle) {
+                s = trailingTitleFillerBeforeSepOrEndRegex.replace(s, "")
+            }
         } while (s != prev)
-        s = s.replace(Regex("""\s*[\(\[]\s*[\)\]]"""), "")
         s = multiSpaceRegex.replace(s, " ").trim()
         return s.trim('-', '–', '—', ' ')
     }
@@ -290,29 +345,30 @@ fun buildNowPlayingInfoChips(
 }
 
 object TrackBitrateCache {
-    private val cache = ConcurrentHashMap<String, Int?>()
-    private val NO_BITRATE = -1
+    private val cache = object : android.util.LruCache<String, Int>(256) {}
+    private const val NO_BITRATE = -1
 
     fun getCached(trackUri: String): Int? {
-        val v = cache[trackUri] ?: return null
+        val v = cache.get(trackUri) ?: return null
         return if (v == NO_BITRATE) null else v
     }
 
     suspend fun getOrLoad(context: Context, trackUri: String): Int? {
-        cache[trackUri]?.let { cached ->
+        cache.get(trackUri)?.let { cached ->
             return if (cached == NO_BITRATE) null else cached
         }
+        val appContext = context.applicationContext ?: context
         return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            cache[trackUri]?.let { cached ->
+            cache.get(trackUri)?.let { cached ->
                 return@withContext if (cached == NO_BITRATE) null else cached
             }
             val retriever = android.media.MediaMetadataRetriever()
-            val resolved = runCatching {
+            val resolved = try {
                 val uri = android.net.Uri.parse(trackUri)
                 if (uri.scheme.equals("file", ignoreCase = true) && uri.path != null) {
                     retriever.setDataSource(uri.path)
                 } else {
-                    retriever.setDataSource(context, uri)
+                    retriever.setDataSource(appContext, uri)
                 }
                 val rawBps = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_BITRATE)
                     ?.trim()
@@ -320,9 +376,12 @@ object TrackBitrateCache {
                     ?: 0L
                 val rawKbps = (rawBps / 1000L).toInt()
                 if (rawKbps > 0) roundToStandardBitrateKbps(rawKbps) else null
-            }.getOrNull()
-            runCatching { retriever.release() }
-            cache[trackUri] = resolved ?: NO_BITRATE
+            } catch (_: Throwable) {
+                null
+            } finally {
+                runCatching { retriever.release() }
+            }
+            cache.put(trackUri, resolved ?: NO_BITRATE)
             resolved
         }
     }

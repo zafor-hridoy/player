@@ -6,6 +6,8 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
+import android.util.LruCache
+import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -31,6 +33,7 @@ import kotlin.math.sqrt
  * Full-song precomputed RMS loudness envelope sampled at 20 Hz (50ms buckets),
  * normalized to 0..1 with 50ms attack / 250ms release exponential smoothing.
  */
+@Immutable
 class LoudnessEnvelope(
     val sampleRateHz: Float = 20f,
     val samples: FloatArray
@@ -62,16 +65,16 @@ object WaveformAnalyzer {
     private const val ENVELOPE_BUCKET_US = 50_000L
     private const val MAX_ENVELOPE_BUCKETS = 36_000 // up to 30 min at 20Hz
 
-    private val memoryCache = ConcurrentHashMap<String, FloatArray>()
+    private val memoryCache = object : LruCache<String, FloatArray>(64) {}
     private val inFlight = ConcurrentHashMap<String, CompletableDeferred<FloatArray>>()
 
-    private val envelopeMemoryCache = ConcurrentHashMap<String, LoudnessEnvelope>()
+    private val envelopeMemoryCache = object : LruCache<String, LoudnessEnvelope>(24) {}
     private val envelopeInFlight = ConcurrentHashMap<String, CompletableDeferred<LoudnessEnvelope>>()
 
-    fun getCached(trackUri: String): FloatArray? = memoryCache[normalizeKey(trackUri)]
+    fun getCached(trackUri: String): FloatArray? = memoryCache.get(normalizeKey(trackUri))
 
     fun getCachedEnvelope(trackUri: String): LoudnessEnvelope? =
-        envelopeMemoryCache[normalizeKey(trackUri)]
+        envelopeMemoryCache.get(normalizeKey(trackUri))
 
     fun deleteForTrack(context: Context, trackUri: String) {
         if (trackUri.isBlank()) return
@@ -93,13 +96,13 @@ object WaveformAnalyzer {
 
     suspend fun getOrAnalyze(context: Context, trackUri: String): FloatArray {
         val normKey = normalizeKey(trackUri)
-        memoryCache[normKey]?.let { return it }
+        memoryCache.get(normKey)?.let { return it }
 
         val existingDisk = withContext(Dispatchers.IO) {
             readDiskCache(cacheFile(context, "waveforms", normKey, ".bin"))
         }
         if (existingDisk != null) {
-            memoryCache[normKey] = existingDisk
+            memoryCache.put(normKey, existingDisk)
             return existingDisk
         }
 
@@ -111,10 +114,10 @@ object WaveformAnalyzer {
 
         return try {
             val result = TrackAnalysisCoordinator.runBackgroundSerialized(normKey) {
-                memoryCache[normKey]?.let { return@runBackgroundSerialized it }
+                memoryCache.get(normKey)?.let { return@runBackgroundSerialized it }
                 val diskFile = cacheFile(context, "waveforms", normKey, ".bin")
                 readDiskCache(diskFile)?.let { cached ->
-                    memoryCache[normKey] = cached
+                    memoryCache.put(normKey, cached)
                     return@runBackgroundSerialized cached
                 }
 
@@ -126,7 +129,7 @@ object WaveformAnalyzer {
 
                 coroutineContext.ensureActive()
                 val normalized = normalizePeaks(peaks)
-                memoryCache[normKey] = normalized
+                memoryCache.put(normKey, normalized)
                 writeDiskCache(diskFile, normalized)
                 normalized
             } ?: FloatArray(BAR_COUNT) { 0.35f }
@@ -154,13 +157,13 @@ object WaveformAnalyzer {
         durationHintMs: Long = 0L
     ): LoudnessEnvelope {
         val normKey = normalizeKey(trackUri)
-        envelopeMemoryCache[normKey]?.let { return it }
+        envelopeMemoryCache.get(normKey)?.let { return it }
 
         val existingDisk = withContext(Dispatchers.IO) {
             readEnvelopeDiskCache(cacheFile(context, "envelopes", normKey, "_20hz.bin"))
         }
         if (existingDisk != null) {
-            envelopeMemoryCache[normKey] = existingDisk
+            envelopeMemoryCache.put(normKey, existingDisk)
             return existingDisk
         }
 
@@ -172,10 +175,10 @@ object WaveformAnalyzer {
 
         return try {
             val result = TrackAnalysisCoordinator.runBackgroundSerialized(normKey) {
-                envelopeMemoryCache[normKey]?.let { return@runBackgroundSerialized it }
+                envelopeMemoryCache.get(normKey)?.let { return@runBackgroundSerialized it }
                 val diskFile = cacheFile(context, "envelopes", normKey, "_20hz.bin")
                 readEnvelopeDiskCache(diskFile)?.let { cached ->
-                    envelopeMemoryCache[normKey] = cached
+                    envelopeMemoryCache.put(normKey, cached)
                     return@runBackgroundSerialized cached
                 }
 
@@ -193,7 +196,7 @@ object WaveformAnalyzer {
                 }
                 val envelope = LoudnessEnvelope(sampleRateHz = ENVELOPE_HZ, samples = smoothed)
                 if (smoothed.isNotEmpty()) {
-                    envelopeMemoryCache[normKey] = envelope
+                    envelopeMemoryCache.put(normKey, envelope)
                     writeEnvelopeDiskCache(diskFile, smoothed)
                 }
                 envelope
@@ -208,6 +211,54 @@ object WaveformAnalyzer {
             LoudnessEnvelope.Empty
         } finally {
             envelopeInFlight.remove(normKey, newDeferred)
+        }
+    }
+
+    /**
+     * Low-priority background preload of the 20Hz loudness envelope for the NEXT song while
+     * [expectedCurrentTrackUri] is playing. Runs serialized through [TrackAnalysisCoordinator.runPreloadSerialized].
+     */
+    suspend fun preloadEnvelopeForNextTrack(
+        context: Context,
+        expectedCurrentTrackUri: String,
+        nextTrackUri: String,
+        durationHintMs: Long = 0L,
+        isStillNeeded: () -> Boolean = { true }
+    ) {
+        if (nextTrackUri.isBlank()) return
+        val normKey = normalizeKey(nextTrackUri)
+        if (envelopeMemoryCache.get(normKey) != null) return
+
+        val existingDisk = withContext(Dispatchers.IO) {
+            readEnvelopeDiskCache(cacheFile(context, "envelopes", normKey, "_20hz.bin"))
+        }
+        if (existingDisk != null) {
+            envelopeMemoryCache.put(normKey, existingDisk)
+            return
+        }
+
+        TrackAnalysisCoordinator.runPreloadSerialized(
+            expectedCurrentTrackUri = expectedCurrentTrackUri,
+            isStillNeeded = isStillNeeded
+        ) {
+            if (envelopeMemoryCache.get(normKey) != null) return@runPreloadSerialized
+            val diskFile = cacheFile(context, "envelopes", normKey, "_20hz.bin")
+            readEnvelopeDiskCache(diskFile)?.let { cached ->
+                envelopeMemoryCache.put(normKey, cached)
+                return@runPreloadSerialized
+            }
+            coroutineContext.ensureActive()
+            val rawBuckets = decodeFullSong20HzRms(context, Uri.parse(nextTrackUri), durationHintMs) {
+                TrackAnalysisCoordinator.isPreloadStillValid(expectedCurrentTrackUri) && isStillNeeded()
+            } ?: decodeFallbackStream20Hz(context, Uri.parse(nextTrackUri), durationHintMs)
+                ?: FloatArray(0)
+            coroutineContext.ensureActive()
+            if (rawBuckets.isNotEmpty()) {
+                val smoothed = normalizeAndSmoothEnvelope(rawBuckets)
+                val envelope = LoudnessEnvelope(sampleRateHz = ENVELOPE_HZ, samples = smoothed)
+                envelopeMemoryCache.put(normKey, envelope)
+                writeEnvelopeDiskCache(diskFile, smoothed)
+            }
         }
     }
 
@@ -227,10 +278,14 @@ object WaveformAnalyzer {
             val afd = runCatching { context.contentResolver.openAssetFileDescriptor(uri, "r") }.getOrNull()
             if (afd != null) {
                 afd.use {
-                    if (it.declaredLength < 0) {
+                    val len = it.declaredLength
+                    if (len == 0L || len > 500L * 1024L * 1024L) {
+                        return null
+                    }
+                    if (len < 0) {
                         extractor.setDataSource(it.fileDescriptor)
                     } else {
-                        extractor.setDataSource(it.fileDescriptor, it.startOffset, it.declaredLength)
+                        extractor.setDataSource(it.fileDescriptor, it.startOffset, len)
                     }
                 }
             } else {
@@ -334,10 +389,10 @@ object WaveformAnalyzer {
                         if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                             sawOutputEos = true
                         }
-                        // Yield every ~0.5s of decoded audio so playback never stalls
+                        // Yield and pause on user scroll/drag every ~0.5s of decoded audio
                         if (ptsUs - lastYieldPtsUs >= 500_000L) {
                             lastYieldPtsUs = ptsUs
-                            yield()
+                            TrackAnalysisCoordinator.checkpoint()
                         }
                     }
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
@@ -495,10 +550,14 @@ object WaveformAnalyzer {
             val afd = runCatching { context.contentResolver.openAssetFileDescriptor(uri, "r") }.getOrNull()
             if (afd != null) {
                 afd.use {
-                    if (it.declaredLength < 0) {
+                    val len = it.declaredLength
+                    if (len == 0L || len > 500L * 1024L * 1024L) {
+                        return null
+                    }
+                    if (len < 0) {
                         extractor.setDataSource(it.fileDescriptor)
                     } else {
-                        extractor.setDataSource(it.fileDescriptor, it.startOffset, it.declaredLength)
+                        extractor.setDataSource(it.fileDescriptor, it.startOffset, len)
                     }
                 }
             } else {
@@ -539,7 +598,7 @@ object WaveformAnalyzer {
                 val bucketDurationUs = durationUs.toDouble() / BAR_COUNT.toDouble()
                 for (bucket in 0 until BAR_COUNT) {
                     if (!shouldContinue() || Thread.currentThread().isInterrupted) return null
-                    if (bucket > 0 && bucket % 2 == 0) yield()
+                    if (bucket > 0 && bucket % 2 == 0) TrackAnalysisCoordinator.checkpoint()
                     val targetUs = ((bucket + 0.35) * bucketDurationUs).toLong()
                         .coerceIn(0L, max(0L, durationUs - 50_000L))
                     extractor.seekTo(targetUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)

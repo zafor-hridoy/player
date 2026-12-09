@@ -98,9 +98,12 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -119,7 +122,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -138,8 +144,10 @@ import com.example.data.local.SortTabKey
 import com.example.data.local.TabSortOrder
 import com.example.data.media.DeletePromptMode
 import com.example.data.media.DeleteRequestResult
+import com.example.data.media.TrackAnalysisCoordinator
 import com.example.data.model.AudioTrack
 import com.example.data.model.AutoPlaylistKind
+import com.example.diagnostics.JankStatsTracker
 import com.example.playback.PlaybackService
 import com.example.ui.AppDestination
 import com.example.ui.LibraryTab
@@ -185,12 +193,14 @@ import com.example.ui.theme.PulseWaveTheme
 import com.example.ui.theme.pressScale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlin.math.hypot
 
 class MainActivity : ComponentActivity() {
 
     private val openNowPlayingFromNotif = MutableStateFlow(false)
+    private val jankStatsTracker = JankStatsTracker()
     @Volatile
     private var libraryReady: Boolean = false
 
@@ -253,10 +263,22 @@ class MainActivity : ComponentActivity() {
                     viewModel = viewModel,
                     openNowPlayingRequest = openNowPlayingRequest,
                     onConsumeOpenNowPlayingRequest = { openNowPlayingFromNotif.value = false },
-                    onLibraryReady = { libraryReady = true }
+                    onLibraryReady = { libraryReady = true },
+                    onScreenChanged = jankStatsTracker::setScreen
                 )
             }
         }
+        jankStatsTracker.attach(this)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        jankStatsTracker.setTrackingEnabled(true)
+    }
+
+    override fun onPause() {
+        jankStatsTracker.setTrackingEnabled(false)
+        super.onPause()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -280,13 +302,14 @@ private data class PendingIntentSenderDelete(
     val remainingTracks: List<AudioTrack> = emptyList()
 )
 
-@OptIn(ExperimentalSharedTransitionApi::class)
+@OptIn(ExperimentalSharedTransitionApi::class, ExperimentalComposeUiApi::class)
 @Composable
 private fun PulseWaveRoot(
     viewModel: MainViewModel,
     openNowPlayingRequest: Boolean,
     onConsumeOpenNowPlayingRequest: () -> Unit,
-    onLibraryReady: () -> Unit = {}
+    onLibraryReady: () -> Unit = {},
+    onScreenChanged: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -311,6 +334,7 @@ private fun PulseWaveRoot(
     val requestedArtistName by viewModel.requestedArtistName.collectAsStateWithLifecycle()
     val prefs by viewModel.preferences.collectAsStateWithLifecycle()
     val hasLoadedPrefs by viewModel.hasLoadedPreferences.collectAsStateWithLifecycle()
+    val hasLoadedCachedLibrary by viewModel.hasLoadedCachedLibrary.collectAsStateWithLifecycle()
     val downloadTasks by viewModel.downloadTasks.collectAsStateWithLifecycle()
     val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
     val hiddenTracks by viewModel.hiddenTracks.collectAsStateWithLifecycle()
@@ -321,10 +345,18 @@ private fun PulseWaveRoot(
     val weeklyHistorySummary by viewModel.weeklyHistorySummary.collectAsStateWithLifecycle()
     val historyPagingItems = viewModel.historyPagingFlow.collectAsLazyPagingItems()
 
-    LaunchedEffect(hasLoadedPrefs, libraryState.isScanning, libraryState.hasAudioPermission) {
-        if (hasLoadedPrefs && (!libraryState.isScanning || !libraryState.hasAudioPermission)) {
+    // Dismiss splash as soon as the Room-cached library (or permission prompt) is ready — never wait for a full MediaStore scan
+    LaunchedEffect(hasLoadedPrefs, hasLoadedCachedLibrary, libraryState.hasAudioPermission) {
+        if (hasLoadedPrefs && (hasLoadedCachedLibrary || !libraryState.hasAudioPermission)) {
             onLibraryReady()
         }
+    }
+
+    // Signal ViewModel once the first Compose frame has been scheduled/rendered so background
+    // scanning, session restore, backfill, and search indexing start strictly after frame 1
+    LaunchedEffect(Unit) {
+        withFrameNanos { }
+        viewModel.onFirstFrameRendered()
     }
 
     val rootEntrance = remember { Animatable(if (reducedMotion) 1f else 0f) }
@@ -339,11 +371,31 @@ private fun PulseWaveRoot(
         }
     }
 
-    var isSearchVisible by remember { mutableStateOf(false) }
+    var isSearchVisible by rememberSaveable { mutableStateOf(false) }
     var isSearchScrolled by remember { mutableStateOf(false) }
-    var isSettingsOpen by remember { mutableStateOf(false) }
-    var isNowPlayingExpanded by remember { mutableStateOf(false) }
-    var hasTriggeredNotifPromptThisSession by remember { mutableStateOf(false) }
+    var isSettingsOpen by rememberSaveable { mutableStateOf(false) }
+    var isNowPlayingExpanded by rememberSaveable { mutableStateOf(false) }
+    var savedTabName by rememberSaveable { mutableStateOf(selectedTab.name) }
+    var savedDestinationName by rememberSaveable { mutableStateOf(destination.name) }
+    LaunchedEffect(Unit) {
+        runCatching { LibraryTab.valueOf(savedTabName) }.getOrNull()?.let { restoredTab ->
+            if (restoredTab != viewModel.selectedTab.value) {
+                viewModel.selectTab(restoredTab)
+            }
+        }
+        runCatching { AppDestination.valueOf(savedDestinationName) }.getOrNull()?.let { restoredDest ->
+            if (restoredDest != viewModel.currentDestination.value) {
+                viewModel.navigateTo(restoredDest)
+            }
+        }
+    }
+    LaunchedEffect(selectedTab) {
+        savedTabName = selectedTab.name
+    }
+    LaunchedEffect(destination) {
+        savedDestinationName = destination.name
+    }
+    var hasTriggeredNotifPromptThisSession by rememberSaveable { mutableStateOf(false) }
     var trackMenuContext by remember { mutableStateOf<TrackMenuContext?>(null) }
     var copiesSheetGroupId by remember { mutableStateOf<String?>(null) }
     var songInfoTrack by remember { mutableStateOf<AudioTrack?>(null) }
@@ -355,6 +407,23 @@ private fun PulseWaveRoot(
     val playlistsListState = rememberLazyListState()
     val albumsGridState = rememberLazyGridState()
     val foldersListState = rememberLazyListState()
+    LaunchedEffect(songsListState, playlistsListState, albumsGridState, foldersListState) {
+        snapshotFlow {
+            songsListState.isScrollInProgress ||
+                playlistsListState.isScrollInProgress ||
+                albumsGridState.isScrollInProgress ||
+                foldersListState.isScrollInProgress
+        }
+            .distinctUntilChanged()
+            .collect { scrolling ->
+                TrackAnalysisCoordinator.setInteractionActive(scrolling, "library_scroll")
+            }
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            TrackAnalysisCoordinator.setInteractionActive(false, "library_scroll")
+        }
+    }
     var playlistsScrollTopTrigger by remember { mutableIntStateOf(0) }
     var albumsScrollTopTrigger by remember { mutableIntStateOf(0) }
     var foldersScrollTopTrigger by remember { mutableIntStateOf(0) }
@@ -651,16 +720,42 @@ private fun PulseWaveRoot(
     val isDrawerShowing = drawerState.isOpen || drawerState.targetValue == DrawerValue.Open
     val showMiniPlayer = hasMiniPlayer && !isDrawerShowing
 
+    val activeScreenName = when {
+        !libraryState.hasAudioPermission -> "Permission"
+        isNowPlayingExpanded && playerState.currentTrack != null -> "NowPlaying"
+        isEqSheetOpen -> "Equalizer"
+        isSettingsOpen -> "Settings"
+        requestedArtistName != null -> "ArtistDetail"
+        isSearchVisible && !selectionMode && destination == AppDestination.LIBRARY -> "Search"
+        destination == AppDestination.PORTAL_DOWNLOADER -> "Downloads"
+        destination == AppDestination.FAVORITES -> "Favorites"
+        destination == AppDestination.HISTORY -> "History"
+        else -> "Library:${selectedTab.title}"
+    }
+    LaunchedEffect(activeScreenName) {
+        onScreenChanged(activeScreenName)
+    }
+
+    val isRootAnimating by remember {
+        derivedStateOf { rootEntrance.value < 0.999f }
+    }
     SharedTransitionLayout(
         modifier = Modifier
             .fillMaxSize()
-            .graphicsLayer {
-                val p = rootEntrance.value
-                alpha = p
-                val s = 0.97f + 0.03f * p
-                scaleX = s
-                scaleY = s
-            }
+            .semantics { testTagsAsResourceId = true }
+            .then(
+                if (isRootAnimating) {
+                    Modifier.graphicsLayer {
+                        val p = rootEntrance.value
+                        alpha = p
+                        val s = 0.97f + 0.03f * p
+                        scaleX = s
+                        scaleY = s
+                    }
+                } else {
+                    Modifier
+                }
+            )
     ) {
         val sharedScope = this
 
@@ -739,7 +834,6 @@ private fun PulseWaveRoot(
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .background(tokens.canvas)
                     ) {
                         if (tokens.isDark) {
                             PulseSignatureGlowBackdrop()
@@ -836,42 +930,69 @@ private fun PulseWaveRoot(
                                                     LibraryTab.ALBUMS -> SortTabKey.ALBUMS
                                                     LibraryTab.FOLDERS -> SortTabKey.FOLDERS
                                                 }
+                                                val hasCurrentTrack by remember {
+                                                    derivedStateOf { playerState.currentTrack != null }
+                                                }
+                                                val onSelectSortRemembered = remember(activeSortTabKey, viewModel) {
+                                                    { field: SortField, dir: SortDirection ->
+                                                        viewModel.setSortForTab(activeSortTabKey, field, dir)
+                                                    }
+                                                }
+                                                val onOpenDrawerRemembered = remember(scope, drawerState) {
+                                                    {
+                                                        scope.launch { drawerState.open() }
+                                                        Unit
+                                                    }
+                                                }
+                                                val onOpenSearchRemembered = remember {
+                                                    { isSearchVisible = true }
+                                                }
+                                                val onCloseSearchRemembered = remember(keyboardController, viewModel) {
+                                                    {
+                                                        keyboardController?.hide()
+                                                        viewModel.setSearchQuery("")
+                                                        isSearchVisible = false
+                                                    }
+                                                }
+                                                val onOpenNowPlayingRemembered = remember {
+                                                    {
+                                                        if (hasCurrentTrack) {
+                                                            isNowPlayingExpanded = true
+                                                        }
+                                                    }
+                                                }
+                                                val onOpenEqualizerRemembered = remember(viewModel) {
+                                                    { viewModel.openEqualizerSheet() }
+                                                }
+                                                val onOpenSettingsRemembered = remember {
+                                                    { isSettingsOpen = true }
+                                                }
                                                 LibraryTopBar(
                                                     isDrawerOpen = drawerState.isOpen,
                                                     isSearchVisible = isSearchVisible,
                                                     searchQuery = libraryState.searchQuery,
                                                     isCurrentlyDark = isCurrentlyDark,
-                                                    hasCurrentTrack = playerState.currentTrack != null,
+                                                    hasCurrentTrack = hasCurrentTrack,
                                                     eqEnabled = eqState.isEnabled,
                                                     currentSort = prefs.sortForTab(activeSortTabKey),
-                                                    onSelectSort = { field, dir ->
-                                                        viewModel.setSortForTab(activeSortTabKey, field, dir)
-                                                    },
-                                                    onOpenDrawer = { scope.launch { drawerState.open() } },
+                                                    onSelectSort = onSelectSortRemembered,
+                                                    onOpenDrawer = onOpenDrawerRemembered,
                                                     onSearchQueryChange = viewModel::setSearchQuery,
                                                     onSubmitSearch = {
                                                         keyboardController?.hide()
                                                         viewModel.addRecentSearch(libraryState.searchQuery)
                                                     },
-                                                    onOpenSearch = { isSearchVisible = true },
-                                                    onCloseSearch = {
-                                                        keyboardController?.hide()
-                                                        viewModel.setSearchQuery("")
-                                                        isSearchVisible = false
-                                                    },
+                                                    onOpenSearch = onOpenSearchRemembered,
+                                                    onCloseSearch = onCloseSearchRemembered,
                                                     onToggleTheme = { origin ->
                                                         switchThemeWithReveal(
                                                             if (isCurrentlyDark) AppThemeMode.LIGHT else AppThemeMode.DARK,
                                                             origin
                                                         )
                                                     },
-                                                    onOpenNowPlaying = {
-                                                        if (playerState.currentTrack != null) {
-                                                            isNowPlayingExpanded = true
-                                                        }
-                                                    },
-                                                    onOpenEqualizer = { viewModel.openEqualizerSheet() },
-                                                    onOpenSettings = { isSettingsOpen = true }
+                                                    onOpenNowPlaying = onOpenNowPlayingRemembered,
+                                                    onOpenEqualizer = onOpenEqualizerRemembered,
+                                                    onOpenSettings = onOpenSettingsRemembered
                                                 )
                                             }
                                         }
@@ -1267,6 +1388,7 @@ private fun PulseWaveRoot(
                         onBack = { isSettingsOpen = false },
                         onCrossfadeChange = viewModel::setCrossfadeSeconds,
                         onEvenOutVolumeChange = viewModel::setEvenOutVolume,
+                        onBeatVisualsModeChange = viewModel::setBeatVisualsMode,
                         onHideShortAudioChange = viewModel::setHideShortAudio,
                         onHideMessagingAudioChange = viewModel::setHideMessagingAudio,
                         onShowDuplicatesOnceChange = viewModel::setShowDuplicatesOnce,
@@ -1349,6 +1471,8 @@ private fun PulseWaveRoot(
                     upNextStateFlow = viewModel.upNextState,
                     shuffleEnabledFlow = viewModel.shuffleEnabled,
                     repeatModeFlow = viewModel.repeatMode,
+                    beatVisualsMode = prefs.beatVisualsMode,
+                    onBeatVisualsModeChange = viewModel::setBeatVisualsMode,
                     onCollapse = { isNowPlayingExpanded = false },
                     onTogglePlayPause = { viewModel.playbackController.togglePlayPause() },
                     onNext = { viewModel.playbackController.skipNext() },
@@ -1375,6 +1499,7 @@ private fun PulseWaveRoot(
                         viewModel.playbackController.setSleepTimerEndOfTrack()
                         viewModel.showSnackbar("Stopping after current song")
                     },
+                    onToggleUseOriginalTitle = viewModel::toggleUseOriginalTitle,
                     onShuffleAll = {
                         viewModel.shuffleTracks(
                             libraryState.filteredTracks.ifEmpty { libraryState.allTracks },
@@ -1445,20 +1570,22 @@ private fun PulseWaveRoot(
 
     // Long-press / Overflow Track Action Bottom Sheet (Section 10: Remove from library vs Delete from device + Copies)
     trackMenuContext?.let { ctx ->
-        val groupCopies = libraryState.copiesForTrack(ctx.track)
+        val liveMenuTrack = libraryState.allCopiesByUri[ctx.track.contentUri] ?: ctx.track
+        val groupCopies = libraryState.copiesForTrack(liveMenuTrack)
         TrackActionsBottomSheet(
-            track = ctx.track,
+            track = liveMenuTrack,
             onDismiss = { trackMenuContext = null },
-            onPlayNext = { viewModel.playNext(ctx.track) },
-            onAddToQueue = { viewModel.addToQueue(ctx.track) },
-            onAddToPlaylist = { tracksForPlaylistDialog = listOf(ctx.track) },
-            onToggleFavorite = { viewModel.toggleFavorite(ctx.track) },
-            onSongInfo = { songInfoTrack = ctx.track },
-            onRemoveFromLibrary = { viewModel.removeTracksFromLibrary(listOf(ctx.track)) },
-            onDeleteFromDevice = { viewModel.requestDeleteConfirmation(listOf(ctx.track)) },
+            onPlayNext = { viewModel.playNext(liveMenuTrack) },
+            onAddToQueue = { viewModel.addToQueue(liveMenuTrack) },
+            onAddToPlaylist = { tracksForPlaylistDialog = listOf(liveMenuTrack) },
+            onToggleFavorite = { viewModel.toggleFavorite(liveMenuTrack) },
+            onSongInfo = { songInfoTrack = liveMenuTrack },
+            onRemoveFromLibrary = { viewModel.removeTracksFromLibrary(listOf(liveMenuTrack)) },
+            onDeleteFromDevice = { viewModel.requestDeleteConfirmation(listOf(liveMenuTrack)) },
+            onToggleUseOriginalTitle = { viewModel.toggleUseOriginalTitle(liveMenuTrack) },
             copyCount = groupCopies.size,
             onOpenCopies = if (groupCopies.size > 1) {
-                { copiesSheetGroupId = ctx.track.groupId }
+                { copiesSheetGroupId = liveMenuTrack.groupId }
             } else {
                 null
             },
@@ -1501,14 +1628,16 @@ private fun PulseWaveRoot(
     }
 
     songInfoTrack?.let { infoTarget ->
-        val relLoc = libraryState.relativePathByUri[infoTarget.contentUri]?.takeIf { it.isNotBlank() }
-            ?: infoTarget.relativePath.takeIf { it.isNotBlank() }
-            ?: infoTarget.folderName
+        val liveInfoTrack = libraryState.allCopiesByUri[infoTarget.contentUri] ?: infoTarget
+        val relLoc = libraryState.relativePathByUri[liveInfoTrack.contentUri]?.takeIf { it.isNotBlank() }
+            ?: liveInfoTrack.relativePath.takeIf { it.isNotBlank() }
+            ?: liveInfoTrack.folderName
         SongInfoDialog(
-            track = infoTarget,
-            playCount = libraryState.playCountByUri[infoTarget.contentUri] ?: 0,
-            lastPlayedAtMs = libraryState.lastPlayedAtByUri[infoTarget.contentUri] ?: 0L,
+            track = liveInfoTrack,
+            playCount = libraryState.playCountByUri[liveInfoTrack.contentUri] ?: 0,
+            lastPlayedAtMs = libraryState.lastPlayedAtByUri[liveInfoTrack.contentUri] ?: 0L,
             fileLocation = relLoc,
+            onToggleUseOriginalTitle = { viewModel.toggleUseOriginalTitle(liveInfoTrack) },
             onDismiss = { songInfoTrack = null }
         )
     }

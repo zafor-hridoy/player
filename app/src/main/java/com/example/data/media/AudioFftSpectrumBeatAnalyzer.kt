@@ -7,6 +7,8 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
 import android.provider.MediaStore
+import android.util.LruCache
+import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -51,6 +53,7 @@ enum class BeatType(val code: Int) {
     }
 }
 
+@Immutable
 data class BeatEvent(
     val timeMs: Long,
     val strength: Float,
@@ -60,6 +63,7 @@ data class BeatEvent(
 /**
  * Packed 20 fps spectrum frames: 16 log-spaced bands (40 Hz..16 kHz) stored as 16 bytes (0..255) per frame.
  */
+@Immutable
 class SpectrumTimeline(
     val frameRateHz: Float = AudioFftSpectrumBeatAnalyzer.FRAMES_PER_SECOND.toFloat(),
     val frameCount: Int,
@@ -104,6 +108,7 @@ class SpectrumTimeline(
     }
 }
 
+@Immutable
 data class OfflineAudioAnalysis(
     val songId: String,
     val spectrum: SpectrumTimeline,
@@ -132,27 +137,36 @@ data class OfflineAudioAnalysis(
 }
 
 /**
- * Pure Kotlin iterative Cooley-Tukey Radix-2 FFT with precomputed Hann window,
- * bit-reversal table, and twiddle factors for N = 2048.
+ * Pure Kotlin iterative Cooley-Tukey Radix-2 FFT with cached Hann window,
+ * bit-reversal table, and twiddle factors per power-of-two size [n].
  */
 object Radix2Fft {
 
     const val DEFAULT_SIZE = 2048
 
-    private val hannWindow2048: FloatArray = buildHannWindow(DEFAULT_SIZE)
-    private val bitReversal2048: IntArray = buildBitReversal(DEFAULT_SIZE)
-    private val cosTable2048: FloatArray
-    private val sinTable2048: FloatArray
+    private class FftTables(val n: Int) {
+        val hannWindow: FloatArray = buildHannWindow(n)
+        val bitReversal: IntArray = buildBitReversal(n)
+        val cosTable: FloatArray = FloatArray(n / 2)
+        val sinTable: FloatArray = FloatArray(n / 2)
 
-    init {
-        val half = DEFAULT_SIZE / 2
-        cosTable2048 = FloatArray(half)
-        sinTable2048 = FloatArray(half)
-        for (i in 0 until half) {
-            val angle = -2.0 * PI * i.toDouble() / DEFAULT_SIZE.toDouble()
-            cosTable2048[i] = cos(angle).toFloat()
-            sinTable2048[i] = sin(angle).toFloat()
+        init {
+            val half = n / 2
+            for (i in 0 until half) {
+                val angle = -2.0 * PI * i.toDouble() / n.toDouble()
+                cosTable[i] = cos(angle).toFloat()
+                sinTable[i] = sin(angle).toFloat()
+            }
         }
+    }
+
+    private val tablesCache = ConcurrentHashMap<Int, FftTables>().apply {
+        put(DEFAULT_SIZE, FftTables(DEFAULT_SIZE))
+    }
+
+    private fun tablesForSize(n: Int): FftTables {
+        require(n > 0 && (n and (n - 1)) == 0) { "FFT size must be a power of 2, got $n" }
+        return tablesCache.getOrPut(n) { FftTables(n) }
     }
 
     fun buildHannWindow(size: Int): FloatArray {
@@ -164,7 +178,7 @@ object Radix2Fft {
     }
 
     fun hannWindow(size: Int = DEFAULT_SIZE): FloatArray =
-        if (size == DEFAULT_SIZE) hannWindow2048 else buildHannWindow(size)
+        if (size > 0 && (size and (size - 1)) == 0) tablesForSize(size).hannWindow else buildHannWindow(size)
 
     private fun buildBitReversal(n: Int): IntArray {
         val bits = Integer.numberOfTrailingZeros(n)
@@ -188,7 +202,11 @@ object Radix2Fft {
         require(n > 0 && (n and (n - 1)) == 0) { "FFT size must be a power of 2, got $n" }
         require(real.size >= n && imag.size >= n)
 
-        val bitRev = if (n == DEFAULT_SIZE) bitReversal2048 else buildBitReversal(n)
+        val tables = tablesForSize(n)
+        val bitRev = tables.bitReversal
+        val cosTable = tables.cosTable
+        val sinTable = tables.sinTable
+
         for (i in 0 until n) {
             val j = bitRev[i]
             if (i < j) {
@@ -201,57 +219,31 @@ object Radix2Fft {
             }
         }
 
-        if (n == DEFAULT_SIZE) {
-            var len = 2
-            while (len <= n) {
-                val halfLen = len shr 1
-                val step = n / len
-                var i = 0
-                while (i < n) {
-                    var k = 0
-                    var j = 0
-                    while (j < halfLen) {
-                        val uIdx = i + j
-                        val vIdx = uIdx + halfLen
-                        val wr = cosTable2048[k]
-                        val wi = sinTable2048[k]
-                        val vr = real[vIdx] * wr - imag[vIdx] * wi
-                        val vi = real[vIdx] * wi + imag[vIdx] * wr
-                        real[vIdx] = real[uIdx] - vr
-                        imag[vIdx] = imag[uIdx] - vi
-                        real[uIdx] += vr
-                        imag[uIdx] += vi
-                        j++
-                        k += step
-                    }
-                    i += len
+        var len = 2
+        while (len <= n) {
+            val halfLen = len shr 1
+            val step = n / len
+            var i = 0
+            while (i < n) {
+                var k = 0
+                var j = 0
+                while (j < halfLen) {
+                    val uIdx = i + j
+                    val vIdx = uIdx + halfLen
+                    val wr = cosTable[k]
+                    val wi = sinTable[k]
+                    val vr = real[vIdx] * wr - imag[vIdx] * wi
+                    val vi = real[vIdx] * wi + imag[vIdx] * wr
+                    real[vIdx] = real[uIdx] - vr
+                    imag[vIdx] = imag[uIdx] - vi
+                    real[uIdx] += vr
+                    imag[uIdx] += vi
+                    j++
+                    k += step
                 }
-                len = len shl 1
+                i += len
             }
-        } else {
-            var len = 2
-            while (len <= n) {
-                val halfLen = len shr 1
-                val angleStep = -2.0 * PI / len.toDouble()
-                var i = 0
-                while (i < n) {
-                    for (j in 0 until halfLen) {
-                        val angle = angleStep * j.toDouble()
-                        val wr = cos(angle).toFloat()
-                        val wi = sin(angle).toFloat()
-                        val uIdx = i + j
-                        val vIdx = uIdx + halfLen
-                        val vr = real[vIdx] * wr - imag[vIdx] * wi
-                        val vi = real[vIdx] * wi + imag[vIdx] * wr
-                        real[vIdx] = real[uIdx] - vr
-                        imag[vIdx] = imag[uIdx] - vi
-                        real[uIdx] += vr
-                        imag[uIdx] += vi
-                    }
-                    i += len
-                }
-                len = len shl 1
-            }
+            len = len shl 1
         }
     }
 
@@ -341,11 +333,11 @@ object AudioFftSpectrumBeatAnalyzer {
         MIN_FREQ_HZ * (MAX_FREQ_HZ / MIN_FREQ_HZ).pow(b.toDouble() / BAND_COUNT.toDouble())
     }
 
-    private val memoryCache = ConcurrentHashMap<String, OfflineAudioAnalysis>()
+    private val memoryCache = object : LruCache<String, OfflineAudioAnalysis>(16) {}
     private val inFlight = ConcurrentHashMap<String, CompletableDeferred<OfflineAudioAnalysis?>>()
 
     fun getCached(trackUriOrId: String): OfflineAudioAnalysis? =
-        memoryCache[normalizeKey(trackUriOrId)]
+        memoryCache.get(normalizeKey(trackUriOrId))
 
     fun deleteForTrack(context: Context, trackUriOrId: String, songId: String? = null) {
         if (trackUriOrId.isBlank()) return
@@ -630,7 +622,7 @@ object AudioFftSpectrumBeatAnalyzer {
             return packed
         }
 
-        // Prevent near-silent / sidelobe-only bands on stationary tones from amplifying noise to 1.0
+        // Floor at 35% of the loudest band's 95th percentile so near-silent bands are not boosted into noise.
         val minBandCeiling = max(1e-4f, maxBandP95 * 0.35f)
         for (b in 0 until BAND_COUNT) {
             val denom = max(p95ByBand[b], minBandCeiling)
@@ -745,7 +737,7 @@ object AudioFftSpectrumBeatAnalyzer {
             querySourceFingerprint(context, Uri.parse(trackUri))
         }
 
-        memoryCache[normKey]?.let { cached ->
+        memoryCache.get(normKey)?.let { cached ->
             return cached
         }
 
@@ -753,7 +745,7 @@ object AudioFftSpectrumBeatAnalyzer {
             readFromDiskCache(context, cacheKey, fingerprint)
         }
         if (diskCached != null) {
-            memoryCache[normKey] = diskCached
+            memoryCache.put(normKey, diskCached)
             return diskCached
         }
 
@@ -765,9 +757,9 @@ object AudioFftSpectrumBeatAnalyzer {
 
         return try {
             val result = TrackAnalysisCoordinator.runBackgroundSerialized(normKey) {
-                memoryCache[normKey]?.let { return@runBackgroundSerialized it }
+                memoryCache.get(normKey)?.let { return@runBackgroundSerialized it }
                 readFromDiskCache(context, cacheKey, fingerprint)?.let { fromDisk ->
-                    memoryCache[normKey] = fromDisk
+                    memoryCache.put(normKey, fromDisk)
                     return@runBackgroundSerialized fromDisk
                 }
 
@@ -783,7 +775,7 @@ object AudioFftSpectrumBeatAnalyzer {
 
                 coroutineContext.ensureActive()
                 if (decoded != null && decoded.spectrum.frameCount > 0) {
-                    memoryCache[normKey] = decoded
+                    memoryCache.put(normKey, decoded)
                     writeToDiskCache(context, cacheKey, fingerprint, decoded)
                     enforceLruCacheLimit(context)
                 }
@@ -799,6 +791,62 @@ object AudioFftSpectrumBeatAnalyzer {
             null
         } finally {
             inFlight.remove(normKey, newDeferred)
+        }
+    }
+
+    /**
+     * Low-priority background preload for the NEXT song while [expectedCurrentTrackUri] is playing.
+     * Runs serialized through [TrackAnalysisCoordinator.runPreloadSerialized] and stops promptly if
+     * the playing track changes or [isStillNeeded] becomes false.
+     */
+    suspend fun preloadForNextTrack(
+        context: Context,
+        expectedCurrentTrackUri: String,
+        nextTrackUri: String,
+        songId: String = resolveSongCacheFileKey(nextTrackUri),
+        durationHintMs: Long = 0L,
+        isStillNeeded: () -> Boolean = { true }
+    ) {
+        if (nextTrackUri.isBlank()) return
+        val normKey = normalizeKey(nextTrackUri)
+        if (memoryCache.get(normKey) != null) return
+        val cacheKey = resolveSongCacheFileKey(songId.ifBlank { nextTrackUri })
+
+        val fingerprint = withContext(Dispatchers.IO) {
+            querySourceFingerprint(context, Uri.parse(nextTrackUri))
+        }
+        val diskCached = withContext(Dispatchers.IO) {
+            readFromDiskCache(context, cacheKey, fingerprint)
+        }
+        if (diskCached != null) {
+            memoryCache.put(normKey, diskCached)
+            return
+        }
+
+        TrackAnalysisCoordinator.runPreloadSerialized(
+            expectedCurrentTrackUri = expectedCurrentTrackUri,
+            isStillNeeded = isStillNeeded
+        ) {
+            if (memoryCache.get(normKey) != null) return@runPreloadSerialized
+            readFromDiskCache(context, cacheKey, fingerprint)?.let { fromDisk ->
+                memoryCache.put(normKey, fromDisk)
+                return@runPreloadSerialized
+            }
+            coroutineContext.ensureActive()
+            val decoded = decodeStreamingSpectrumAndBeats(
+                context = context,
+                uri = Uri.parse(nextTrackUri),
+                songId = cacheKey,
+                durationHintMs = durationHintMs
+            ) {
+                TrackAnalysisCoordinator.isPreloadStillValid(expectedCurrentTrackUri) && isStillNeeded()
+            }
+            coroutineContext.ensureActive()
+            if (decoded != null && decoded.spectrum.frameCount > 0) {
+                memoryCache.put(normKey, decoded)
+                writeToDiskCache(context, cacheKey, fingerprint, decoded)
+                enforceLruCacheLimit(context)
+            }
         }
     }
 
@@ -820,10 +868,14 @@ object AudioFftSpectrumBeatAnalyzer {
             val afd = runCatching { context.contentResolver.openAssetFileDescriptor(uri, "r") }.getOrNull()
             if (afd != null) {
                 afd.use {
-                    if (it.declaredLength < 0) {
+                    val len = it.declaredLength
+                    if (len == 0L || len > 500L * 1024L * 1024L) {
+                        return null
+                    }
+                    if (len < 0) {
                         extractor.setDataSource(it.fileDescriptor)
                     } else {
-                        extractor.setDataSource(it.fileDescriptor, it.startOffset, it.declaredLength)
+                        extractor.setDataSource(it.fileDescriptor, it.startOffset, len)
                     }
                 }
             } else {
@@ -1031,10 +1083,10 @@ object AudioFftSpectrumBeatAnalyzer {
                         if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                             sawOutputEos = true
                         }
-                        // Yield every ~0.5s of decoded audio
+                        // Yield and pause on user scroll/drag every ~0.5s of decoded audio
                         if (ptsUs - lastYieldPtsUs >= 500_000L) {
                             lastYieldPtsUs = ptsUs
-                            yield()
+                            TrackAnalysisCoordinator.checkpoint()
                         }
                     }
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {

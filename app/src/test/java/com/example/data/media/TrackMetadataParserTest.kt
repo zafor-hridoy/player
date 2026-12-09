@@ -96,4 +96,48 @@ class TrackMetadataParserTest {
         assertEquals("Song", track.displayTitle)
         assertEquals("Unknown artist", track.displayArtist)
     }
+
+    @Test
+    fun `removes standalone trailing title filler words before separator or at end while preserving words in middle of title`() {
+        val case1 = TrackMetadataParser.parse(rawTitle = "Song Title Lyrics - Artist Name.mp3")
+        assertEquals("Song Title", case1.title)
+        assertEquals("Artist Name", case1.artist)
+
+        val case2 = TrackMetadataParser.parse(rawTitle = "Another Song Full Song - Singer One & Singer Two.mp3")
+        assertEquals("Another Song", case2.title)
+        assertEquals("Singer One & Singer Two", case2.artist)
+
+        val case3 = TrackMetadataParser.parse(rawTitle = "Track Name Lyrical Video | Label.mp3")
+        assertEquals("Track Name", case3.title)
+        assertEquals("Unknown artist", case3.artist)
+
+        val case4 = TrackMetadataParser.parse(rawTitle = "Lyrics of the Sea - Band Name.mp3")
+        assertEquals("Lyrics of the Sea", case4.title)
+        assertEquals("Band Name", case4.artist)
+    }
+
+    @Test
+    fun `Love Lyrics - Artist_mp3 cleans to Love by default and keeps Love Lyrics when useOriginalTitle is true`() {
+        val defaultCleaned = TrackMetadataParser.parse(
+            rawTitle = "Love Lyrics - Artist.mp3",
+            useOriginalTitle = false
+        )
+        assertEquals("Love", defaultCleaned.title)
+        assertEquals("Artist", defaultCleaned.artist)
+
+        val withOriginalTitle = TrackMetadataParser.parse(
+            rawTitle = "Love Lyrics - Artist.mp3",
+            useOriginalTitle = true
+        )
+        assertEquals("Love Lyrics", withOriginalTitle.title)
+        assertEquals("Artist", withOriginalTitle.artist)
+
+        // Verify all other cleaning rules still apply when useOriginalTitle is true
+        val withOtherNoiseAndOriginalTitle = TrackMetadataParser.parse(
+            rawTitle = "y2mate.com - 02 - Love Lyrics - Artist (Official Video) [HD] | Channel.mp3",
+            useOriginalTitle = true
+        )
+        assertEquals("Love Lyrics", withOtherNoiseAndOriginalTitle.title)
+        assertEquals("Artist", withOtherNoiseAndOriginalTitle.artist)
+    }
 }

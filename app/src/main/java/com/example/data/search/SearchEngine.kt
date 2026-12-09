@@ -1,11 +1,15 @@
 package com.example.data.search
 
+import androidx.compose.runtime.Immutable
 import com.example.data.local.SearchIndexEntity
 import com.example.data.model.AlbumGroup
 import com.example.data.model.ArtistGroup
 import com.example.data.model.AudioTrack
 import com.example.data.model.FolderGroup
 import com.example.data.model.PlaylistWithTracks
+import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.toImmutableList
 import java.text.Normalizer
 import kotlin.math.abs
 
@@ -18,23 +22,48 @@ enum class SearchFilter(val label: String) {
     PLAYLISTS("Playlists")
 }
 
+@Immutable
 sealed interface SearchTopResult {
+    @Immutable
     data class Song(val track: AudioTrack) : SearchTopResult
+    @Immutable
     data class Artist(val group: ArtistGroup) : SearchTopResult
+    @Immutable
     data class Album(val group: AlbumGroup) : SearchTopResult
+    @Immutable
     data class Folder(val group: FolderGroup) : SearchTopResult
+    @Immutable
     data class Playlist(val playlist: PlaylistWithTracks) : SearchTopResult
 }
 
+@Immutable
 data class SearchResults(
     val query: String = "",
     val topResult: SearchTopResult? = null,
-    val songs: List<AudioTrack> = emptyList(),
-    val artists: List<ArtistGroup> = emptyList(),
-    val albums: List<AlbumGroup> = emptyList(),
-    val folders: List<FolderGroup> = emptyList(),
-    val playlists: List<PlaylistWithTracks> = emptyList()
+    val songs: ImmutableList<AudioTrack> = persistentListOf(),
+    val artists: ImmutableList<ArtistGroup> = persistentListOf(),
+    val albums: ImmutableList<AlbumGroup> = persistentListOf(),
+    val folders: ImmutableList<FolderGroup> = persistentListOf(),
+    val playlists: ImmutableList<PlaylistWithTracks> = persistentListOf()
 ) {
+    constructor(
+        query: String = "",
+        topResult: SearchTopResult? = null,
+        songs: List<AudioTrack>,
+        artists: List<ArtistGroup> = emptyList(),
+        albums: List<AlbumGroup> = emptyList(),
+        folders: List<FolderGroup> = emptyList(),
+        playlists: List<PlaylistWithTracks> = emptyList()
+    ) : this(
+        query = query,
+        topResult = topResult,
+        songs = songs.toImmutableList(),
+        artists = artists.toImmutableList(),
+        albums = albums.toImmutableList(),
+        folders = folders.toImmutableList(),
+        playlists = playlists.toImmutableList()
+    )
+
     val isEmpty: Boolean
         get() = topResult == null &&
             songs.isEmpty() &&
@@ -44,6 +73,7 @@ data class SearchResults(
             playlists.isEmpty()
 }
 
+@Immutable
 data class PreNormalizedSong(
     val track: AudioTrack,
     val normTitle: String,
@@ -51,12 +81,38 @@ data class PreNormalizedSong(
     val normAlbum: String,
     val normFolder: String,
     val normPlaylists: String,
-    val titleWords: List<String>,
-    val artistWords: List<String>,
-    val albumWords: List<String>,
-    val folderWords: List<String>,
-    val playlistWords: List<String>
-)
+    val titleWords: ImmutableList<String>,
+    val artistWords: ImmutableList<String>,
+    val albumWords: ImmutableList<String>,
+    val folderWords: ImmutableList<String>,
+    val playlistWords: ImmutableList<String>
+) {
+    constructor(
+        track: AudioTrack,
+        normTitle: String,
+        normArtist: String,
+        normAlbum: String,
+        normFolder: String,
+        normPlaylists: String,
+        titleWords: List<String>,
+        artistWords: List<String>,
+        albumWords: List<String>,
+        folderWords: List<String>,
+        playlistWords: List<String>
+    ) : this(
+        track = track,
+        normTitle = normTitle,
+        normArtist = normArtist,
+        normAlbum = normAlbum,
+        normFolder = normFolder,
+        normPlaylists = normPlaylists,
+        titleWords = titleWords.toImmutableList(),
+        artistWords = artistWords.toImmutableList(),
+        albumWords = albumWords.toImmutableList(),
+        folderWords = folderWords.toImmutableList(),
+        playlistWords = playlistWords.toImmutableList()
+    )
+}
 
 /**
  * Section 11 Search Engine:
@@ -68,17 +124,36 @@ data class PreNormalizedSong(
 object SearchEngine {
 
     private val DIACRITICS_REGEX = Regex("\\p{Mn}+")
+    private const val MAX_QUERY_TOKENS = 16
+    private const val MAX_TOKEN_LENGTH = 48
+
+    private fun isSearchTokenChar(ch: Char): Boolean {
+        if (ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9') return true
+        if (ch < '\u0080') return false
+        return ch.isLetterOrDigit() || Character.getType(ch) == Character.COMBINING_SPACING_MARK.toInt()
+    }
 
     fun normalizeSearchText(raw: String): String {
         if (raw.isBlank()) return ""
-        val decomposed = Normalizer.normalize(raw, Normalizer.Form.NFD)
-        val stripped = DIACRITICS_REGEX.replace(decomposed, "")
+        var isAscii = true
+        for (i in raw.indices) {
+            if (raw[i] >= '\u0080') {
+                isAscii = false
+                break
+            }
+        }
+        val stripped = if (isAscii) {
+            raw
+        } else {
+            val decomposed = Normalizer.normalize(raw, Normalizer.Form.NFD)
+            DIACRITICS_REGEX.replace(decomposed, "")
+        }
         val sb = StringBuilder(stripped.length)
         var lastWasSpace = true
         for (i in stripped.indices) {
             val ch = stripped[i]
-            if (ch.isLetterOrDigit()) {
-                sb.append(ch.lowercaseChar())
+            if (isSearchTokenChar(ch)) {
+                sb.append(if (ch in 'A'..'Z') (ch.code + 32).toChar() else ch.lowercaseChar())
                 lastWasSpace = false
             } else if (!lastWasSpace) {
                 sb.append(' ')
@@ -109,12 +184,29 @@ object SearchEngine {
 
     /**
      * Builds a safe Room FTS4 MATCH expression using prefix wildcards (`token*`).
-     * Only alphanumeric characters survive normalization, preventing FTS syntax injection.
+     * Only lowercase alphanumeric / combining-spacing-mark characters survive normalization,
+     * preventing FTS syntax injection (`" * - ^ ( ) AND OR NOT`, trailing spaces, emoji) and
+     * capping token count/length for long queries (300+ chars).
      */
     fun buildFtsPrefixQuery(rawQuery: String): String {
-        val tokens = tokenize(normalizeSearchText(rawQuery))
-        if (tokens.isEmpty()) return ""
-        return tokens.joinToString(" ") { "$it*" }
+        val rawTokens = tokenize(normalizeSearchText(rawQuery))
+        if (rawTokens.isEmpty()) return ""
+        val safeTokens = ArrayList<String>(minOf(rawTokens.size, MAX_QUERY_TOKENS))
+        for (token in rawTokens) {
+            val clipped = if (token.length > MAX_TOKEN_LENGTH) {
+                token.substring(0, MAX_TOKEN_LENGTH)
+            } else {
+                token
+            }
+            // SQLite FTS4 simple tokenizer treats UTF-8 multibyte chars (including Bangla vowel signs) safely,
+            // and lowercase "and"/"or"/"not"/"near" are literal terms (operators are uppercase-only).
+            val sanitized = clipped.filter { isSearchTokenChar(it) }
+            if (sanitized.isNotEmpty()) {
+                safeTokens.add("$sanitized*")
+                if (safeTokens.size >= MAX_QUERY_TOKENS) break
+            }
+        }
+        return safeTokens.joinToString(" ")
     }
 
     fun buildIndexEntities(
@@ -375,11 +467,13 @@ object SearchEngine {
         val trimmed = rawQuery.trim()
         val normQuery = normalizeSearchText(trimmed)
         val queryTokens = tokenize(normQuery)
+            .take(MAX_QUERY_TOKENS)
+            .map { if (it.length > MAX_TOKEN_LENGTH) it.substring(0, MAX_TOKEN_LENGTH) else it }
         if (queryTokens.isEmpty()) {
             return SearchResults(query = trimmed)
         }
 
-        val allowFuzzy = normQuery.length >= 4
+        val allowFuzzy = normQuery.length >= 4 && queryTokens.size <= 8
 
         // 1. Songs
         val scoredSongs = ArrayList<Pair<AudioTrack, Int>>(32)
@@ -486,7 +580,7 @@ object SearchEngine {
             val stripped = DIACRITICS_REGEX.replace(decomposed, "")
             for (k in stripped.indices) {
                 val c = stripped[k]
-                if (c.isLetterOrDigit()) {
+                if (isSearchTokenChar(c)) {
                     if (mapLen < indexMap.size) {
                         normChars.append(c.lowercaseChar())
                         indexMap[mapLen++] = origIdx

@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
+import android.util.LruCache
 import android.util.Size
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -16,22 +17,26 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.security.MessageDigest
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 object AlbumArtCache {
 
     private const val CACHE_VERSION = "v4"
     internal const val COVERS_FOLDER = "covers_$CACHE_VERSION"
+    internal const val COVERS_THUMB_FOLDER = "covers_thumb_$CACHE_VERSION"
+    private const val DEFAULT_SMALL_THUMB_PX = 160
     private const val MAX_ID3_TAG_BYTES = 24 * 1024 * 1024
 
-    private val memoryCache = ConcurrentHashMap<String, String>()
-    private val negativeCache = ConcurrentHashMap.newKeySet<String>()
+    private val memoryCache = object : LruCache<String, String>(256) {}
+    private val thumbMemoryCache = object : LruCache<String, String>(256) {}
+    private val negativeCache = object : LruCache<String, Boolean>(512) {}
 
     private val httpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .connectTimeout(com.example.downloader.DownloadSecurity.CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .readTimeout(com.example.downloader.DownloadSecurity.READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .build()
     }
 
@@ -72,11 +77,14 @@ object AlbumArtCache {
         if (trackUri.isBlank()) return
         val norm = normalizeKey(trackUri)
         memoryCache.remove(norm)
+        thumbMemoryCache.remove(norm)
         negativeCache.remove(norm)
         runCatching {
             existingCoverFiles(context, norm).forEach { file ->
                 if (file.exists()) file.delete()
             }
+            val thumbFile = thumbCoverFileForKey(context, norm)
+            if (thumbFile.exists()) thumbFile.delete()
         }
     }
 
@@ -84,10 +92,107 @@ object AlbumArtCache {
         return key.replace("content://media/external_primary/", "content://media/external/")
     }
 
+    fun getCachedFileUriMemoryOnly(key: String): String? {
+        if (key.isBlank()) return null
+        return memoryCache.get(normalizeKey(key))
+    }
+
+    fun getCachedSmallThumbUriMemoryOnly(key: String): String? {
+        if (key.isBlank()) return null
+        val norm = normalizeKey(key)
+        return thumbMemoryCache.get(norm) ?: memoryCache.get(norm)
+    }
+
+    suspend fun resolveSmallThumbForTrack(
+        context: Context,
+        trackUri: String?,
+        fallbackArtUri: String?,
+        targetPx: Int = DEFAULT_SMALL_THUMB_PX
+    ): String? {
+        if (trackUri.isNullOrBlank()) return fallbackArtUri
+        val norm = normalizeKey(trackUri)
+        thumbMemoryCache.get(norm)?.let { cached ->
+            val parsed = Uri.parse(cached)
+            if (parsed.scheme != "file" || parsed.path?.let { File(it).exists() } == true) {
+                return cached
+            }
+            thumbMemoryCache.remove(norm)
+        }
+        if (negativeCache.get(norm) == true) return fallbackArtUri
+
+        return withContext(Dispatchers.IO) {
+            val thumbFile = thumbCoverFileForKey(context, norm)
+            if (thumbFile.exists() && thumbFile.length() > 0L) {
+                val uriStr = Uri.fromFile(thumbFile).toString()
+                thumbMemoryCache.put(norm, uriStr)
+                return@withContext uriStr
+            }
+
+            val fullCoverUri = NowPlayingArtworkProcessor.getCroppedCachedFileUriMemoryOnly(norm)
+                ?: resolveCoverForTrack(context, trackUri, fallbackArtUri)
+                ?: return@withContext fallbackArtUri
+
+            val parsedFull = Uri.parse(fullCoverUri)
+            val sourcePath = parsedFull.path
+            if (parsedFull.scheme == "file" && !sourcePath.isNullOrBlank()) {
+                val sourceFile = File(sourcePath)
+                if (sourceFile.exists() && sourceFile.length() > 0L) {
+                    val safeTargetPx = targetPx.coerceIn(96, 256)
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeFile(sourceFile.absolutePath, bounds)
+                    val srcW = bounds.outWidth
+                    val srcH = bounds.outHeight
+                    if (srcW > 0 && srcH > 0) {
+                        if (maxOf(srcW, srcH) <= safeTargetPx) {
+                            thumbMemoryCache.put(norm, fullCoverUri)
+                            return@withContext fullCoverUri
+                        }
+                        var sampleSize = 1
+                        val minSide = minOf(srcW, srcH)
+                        while (minSide / (sampleSize * 2) >= safeTargetPx) {
+                            sampleSize *= 2
+                        }
+                        val decodeOpts = BitmapFactory.Options().apply {
+                            inSampleSize = sampleSize
+                            inPreferredConfig = Bitmap.Config.ARGB_8888
+                        }
+                        val decoded = BitmapFactory.decodeFile(sourceFile.absolutePath, decodeOpts)
+                        if (decoded != null) {
+                            val cropSide = minOf(decoded.width, decoded.height).coerceAtLeast(1)
+                            val cropX = ((decoded.width - cropSide) / 2).coerceAtLeast(0)
+                            val cropY = ((decoded.height - cropSide) / 2).coerceAtLeast(0)
+                            val square = if (cropX == 0 && cropY == 0 && decoded.width == decoded.height) {
+                                decoded
+                            } else {
+                                Bitmap.createBitmap(decoded, cropX, cropY, cropSide, cropSide)
+                            }
+                            val thumbBmp = if (square.width > safeTargetPx) {
+                                Bitmap.createScaledBitmap(square, safeTargetPx, safeTargetPx, true)
+                            } else {
+                                square
+                            }
+                            runCatching { saveLosslessAtomic(thumbBmp, thumbFile) }
+                            if (thumbBmp !== square && square !== decoded) square.recycle()
+                            if (thumbBmp !== decoded) decoded.recycle()
+                            if (!thumbBmp.isRecycled) thumbBmp.recycle()
+                            if (thumbFile.exists() && thumbFile.length() > 0L) {
+                                val thumbUri = Uri.fromFile(thumbFile).toString()
+                                thumbMemoryCache.put(norm, thumbUri)
+                                return@withContext thumbUri
+                            }
+                        }
+                    }
+                }
+            }
+            thumbMemoryCache.put(norm, fullCoverUri)
+            fullCoverUri
+        }
+    }
+
     fun getCachedFileUri(context: Context, key: String): String? {
         if (key.isBlank()) return null
         val norm = normalizeKey(key)
-        memoryCache[norm]?.let { cached ->
+        memoryCache.get(norm)?.let { cached ->
             val parsed = Uri.parse(cached)
             if (parsed.scheme != "file" || parsed.path?.let { File(it).exists() } == true) {
                 return cached
@@ -97,7 +202,7 @@ object AlbumArtCache {
         val existing = existingCoverFiles(context, norm).firstOrNull { it.exists() && it.length() > 0L }
         if (existing != null) {
             val uri = Uri.fromFile(existing).toString()
-            memoryCache[norm] = uri
+            memoryCache.put(norm, uri)
             return uri
         }
         return null
@@ -111,12 +216,12 @@ object AlbumArtCache {
         if (trackUri.isNullOrBlank()) return fallbackArtUri
         val norm = normalizeKey(trackUri)
         getCachedFileUri(context, norm)?.let { return it }
-        if (negativeCache.contains(norm)) return fallbackArtUri
+        if (negativeCache.get(norm) == true) return fallbackArtUri
 
         return withContext(Dispatchers.IO) {
             existingCoverFiles(context, norm).firstOrNull { it.exists() && it.length() > 0L }?.let { file ->
                 val uriStr = Uri.fromFile(file).toString()
-                memoryCache[norm] = uriStr
+                memoryCache.put(norm, uriStr)
                 return@withContext uriStr
             }
 
@@ -129,7 +234,7 @@ object AlbumArtCache {
                     val outFile = rawCoverFileForKey(context, norm)
                     saveBytesAtomic(embeddedBytes, outFile)
                     val uriStr = Uri.fromFile(outFile).toString()
-                    memoryCache[norm] = uriStr
+                    memoryCache.put(norm, uriStr)
                     return@withContext uriStr
                 }
             }
@@ -140,7 +245,7 @@ object AlbumArtCache {
                     openUriStream(context, Uri.parse(fallbackArtUri))?.use { true } ?: false
                 }.getOrDefault(false)
                 if (canOpen) {
-                    memoryCache[norm] = fallbackArtUri
+                    memoryCache.put(norm, fallbackArtUri)
                     return@withContext fallbackArtUri
                 }
             }
@@ -154,17 +259,21 @@ object AlbumArtCache {
                     )
                 }.getOrNull()
                 if (bitmap != null) {
-                    runCatching {
+                    try {
                         val outFile = losslessCoverFileForKey(context, norm)
                         saveLosslessAtomic(bitmap, outFile)
                         val uriStr = Uri.fromFile(outFile).toString()
-                        memoryCache[norm] = uriStr
+                        memoryCache.put(norm, uriStr)
                         return@withContext uriStr
+                    } catch (_: Throwable) {
+                        // Fall through
+                    } finally {
+                        if (!bitmap.isRecycled) bitmap.recycle()
                     }
                 }
             }
 
-            negativeCache.add(norm)
+            negativeCache.put(norm, true)
             null
         }
     }
@@ -224,6 +333,9 @@ object AlbumArtCache {
         trackUri: String,
         imageUrl: String
     ): String? = withContext(Dispatchers.IO) {
+        if (!com.example.downloader.DownloadSecurity.isSafeHttpUrl(imageUrl)) {
+            return@withContext null
+        }
         val norm = normalizeKey(trackUri)
         runCatching {
             val req = Request.Builder().url(imageUrl).build()
@@ -237,7 +349,7 @@ object AlbumArtCache {
                 bmp.recycle()
                 negativeCache.remove(norm)
                 val uriStr = Uri.fromFile(file).toString()
-                memoryCache[norm] = uriStr
+                memoryCache.put(norm, uriStr)
                 uriStr
             }
         }.getOrNull()
@@ -419,6 +531,11 @@ object AlbumArtCache {
     private fun losslessCoverFileForKey(context: Context, key: String): File {
         val hex = hashKey(key)
         return File(File(context.filesDir, COVERS_FOLDER), "$hex.${losslessFileExtension()}")
+    }
+
+    private fun thumbCoverFileForKey(context: Context, key: String): File {
+        val hex = hashKey(key)
+        return File(File(context.filesDir, COVERS_THUMB_FOLDER), "$hex.${losslessFileExtension()}")
     }
 
     private fun rawCoverFileForKey(context: Context, key: String): File {

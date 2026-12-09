@@ -126,11 +126,13 @@ import androidx.media3.common.Player
 import com.example.data.local.BeatVisualsMode
 import com.example.data.media.AudioFftSpectrumBeatAnalyzer
 import com.example.data.media.BeatEvent
+import com.example.data.media.BeatType
 import com.example.data.media.LoudnessEnvelope
 import com.example.data.media.NowPlayingArtworkBundle
 import com.example.data.media.NowPlayingArtworkProcessor
 import com.example.data.media.NowPlayingAudioSync
 import com.example.data.media.OfflineAudioAnalysis
+import com.example.data.media.TrackAnalysisCoordinator
 import com.example.data.media.TrackBitrateCache
 import com.example.data.media.WaveformAnalyzer
 import com.example.data.media.buildNowPlayingInfoChips
@@ -198,6 +200,7 @@ fun NowPlayingSheet(
     onRemoveQueueIndex: (Int) -> Unit,
     onSetSleepTimerMinutes: (Int?) -> Unit,
     onSetSleepTimerEndOfTrack: () -> Unit,
+    onToggleUseOriginalTitle: (AudioTrack) -> Unit = {},
     onShuffleAll: () -> Unit = {},
     readPlayerPositionMs: () -> Long = { playbackPositionFlow.value }
 ) {
@@ -296,7 +299,8 @@ fun NowPlayingSheet(
             )
         }
     }
-    var latestBeatEvent by remember(track.contentUri) { mutableStateOf<BeatEvent?>(null) }
+    val latestBeatHolder = remember(track.contentUri) { arrayOfNulls<BeatEvent>(1) }
+    val bassBeatSignal = remember(track.contentUri) { mutableIntStateOf(0) }
 
     LaunchedEffect(track.contentUri, offlineAudioAnalysis) {
         audioSync.setOfflineAnalysis(
@@ -369,7 +373,12 @@ fun NowPlayingSheet(
                         isScrubbing = isScrubbingTimeline,
                         isScreenVisible = isForeground,
                         envelopeEnergy = envSample,
-                        onBeatFired = { beat -> latestBeatEvent = beat }
+                        onBeatFired = { beat ->
+                            latestBeatHolder[0] = beat
+                            if (beat.type == BeatType.BASS) {
+                                bassBeatSignal.intValue += 1
+                            }
+                        }
                     )
                 }
             }
@@ -380,29 +389,33 @@ fun NowPlayingSheet(
         with(density) { 300.dp.toPx().roundToInt().coerceAtLeast(1) }
     }
     var artworkBundle by remember(track.contentUri, tokens.accent) {
+        val cachedBundle = NowPlayingArtworkProcessor.getCached(track.contentUri)
+        val cachedColors = cachedBundle?.toColors() ?: NowPlayingArtworkProcessor.getCachedColors(track.contentUri)
         mutableStateOf(
-            NowPlayingArtworkProcessor.getCached(track.contentUri)
+            cachedBundle
                 ?: NowPlayingArtworkBundle(
                     trackKey = track.contentUri,
                     croppedBitmap = null,
                     blurredBackground = null,
-                    dominant = DarkTokens.noArtFallbackAccent,
-                    vibrant = DarkTokens.noArtFallbackAccent,
-                    darkMuted = tokens.canvas,
-                    muted = DarkTokens.noArtFallbackAccent,
-                    hasCoverArt = false,
-                    hasVibrantSwatch = false
+                    dominant = cachedColors?.dominant ?: DarkTokens.noArtFallbackAccent,
+                    vibrant = cachedColors?.vibrant ?: DarkTokens.noArtFallbackAccent,
+                    darkMuted = cachedColors?.darkMuted ?: tokens.canvas,
+                    muted = cachedColors?.muted ?: DarkTokens.noArtFallbackAccent,
+                    hasCoverArt = cachedColors?.hasCoverArt ?: false,
+                    hasVibrantSwatch = cachedColors?.hasVibrantSwatch ?: false
                 )
         )
     }
     LaunchedEffect(track.contentUri, tokens.accent, maxCenterpiecePx) {
-        artworkBundle = NowPlayingArtworkProcessor.loadOrProcess(
+        val loaded = NowPlayingArtworkProcessor.loadOrProcess(
             context = context,
             trackUri = track.contentUri,
             fallbackArtUri = track.albumArtUri,
             fallbackAccent = DarkTokens.noArtFallbackAccent,
             targetDisplayPx = maxCenterpiecePx
         )
+        NowPlayingArtworkProcessor.rememberLastOpenedColors(track.contentUri, loaded.toColors())
+        artworkBundle = loaded
     }
 
     val glowBitmap by produceState<ImageBitmap?>(
@@ -446,15 +459,10 @@ fun NowPlayingSheet(
         }
     }
 
-    val animatedDarkAccent by animateColorAsState(
+    val animatedDarkAccentState = animateColorAsState(
         targetValue = if (tokens.isDark) safeDarkAccent else tokens.accent,
         animationSpec = tween(durationMillis = if (reducedMotion) MotionTokens.ReducedFade else 700),
         label = "np_dark_accent_crossfade"
-    )
-    val animatedDarkSecondaryGlow by animateColorAsState(
-        targetValue = if (tokens.isDark) safeDarkSecondary else tokens.surface,
-        animationSpec = tween(durationMillis = if (reducedMotion) MotionTokens.ReducedFade else 700),
-        label = "np_dark_secondary_crossfade"
     )
 
     val rawSongAccentForVisuals = remember(
@@ -489,12 +497,22 @@ fun NowPlayingSheet(
         scrubProgressProvider = { timelineScrubProgress },
         scrubReleaseSequence = timelineScrubReleaseSeq,
         scrubReleaseTargetProvider = { timelineScrubReleaseTarget },
-        latestBeatEvent = latestBeatEvent,
-        reducedMotion = reducedMotion
+        latestBeatEvent = null,
+        reducedMotion = reducedMotion,
+        bassBeatSignal = bassBeatSignal
     )
 
+    LaunchedEffect(isScrubbingTimeline) {
+        TrackAnalysisCoordinator.setInteractionActive(isScrubbingTimeline, "timeline_scrub")
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            TrackAnalysisCoordinator.setInteractionActive(false, "timeline_scrub")
+        }
+    }
+
     val staticOneState = remember { mutableFloatStateOf(1.0f) }
-    val infTransition = if (!reducedMotion && isForeground) {
+    val infTransition = if (isPlaying && !reducedMotion && isForeground) {
         rememberInfiniteTransition(label = "np_living_loop")
     } else {
         null
@@ -717,10 +735,10 @@ fun NowPlayingSheet(
     ) {
         if (tokens.isDark) {
             PulseSignatureGlowBackdrop(
-                primaryColor = animatedDarkAccent,
-                secondaryColor = animatedDarkSecondaryGlow,
+                primaryColor = safeDarkAccent,
+                secondaryColor = safeDarkSecondary,
                 deepColor = tokens.glowDeep,
-                alpha = bgOpenAlpha.value,
+                alphaProvider = { bgOpenAlpha.value },
                 crossfadeMs = if (reducedMotion) 0 else 700
             )
         } else {
@@ -910,6 +928,27 @@ fun NowPlayingSheet(
                                     showSongInfoDialog = true
                                 }
                             )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = if (track.useOriginalTitle) "Use cleaned title" else "Use original title",
+                                        style = PulseType.label,
+                                        color = tokens.textPrimary
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Rounded.Info,
+                                        contentDescription = null,
+                                        tint = tokens.textSecondary
+                                    )
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onToggleUseOriginalTitle(track)
+                                },
+                                modifier = Modifier.testTag("now_playing_overflow_toggle_original_title")
+                            )
                             HorizontalDivider(
                                 color = tokens.outline,
                                 modifier = Modifier.padding(vertical = 4.dp)
@@ -1003,7 +1042,7 @@ fun NowPlayingSheet(
                         screenWidth = screenWidth,
                         audioSync = audioSync,
                         energyProvider = energyProvider,
-                        latestBeatProvider = { latestBeatEvent },
+                        latestBeatProvider = { latestBeatHolder[0] },
                         themeStyleProvider = { beatVisualThemeStyleState.value },
                         reducedMotion = reducedMotion,
                         beatVisualsMode = beatVisualsMode,
@@ -1119,7 +1158,7 @@ fun NowPlayingSheet(
                             fallbackSizeHint = slotSize,
                             glowBitmap = glowBitmap,
                             isDark = tokens.isDark,
-                            songAccent = animatedDarkAccent,
+                            songAccent = if (tokens.isDark) safeDarkAccent else tokens.accent,
                             ringStrokeColor = tokens.ringStroke,
                             energyProvider = energyProvider,
                             spinAngleDegProvider = {
@@ -1252,10 +1291,11 @@ fun NowPlayingSheet(
                                 translationY = rowOffsetY[0].value
                             }
                     ) {
-                        if (!reducedMotion && favBurstProgress.value < 0.99f) {
+                        if (!reducedMotion) {
                             val burstColor = tokens.ink
                             Canvas(modifier = Modifier.size(48.dp)) {
                                 val t = favBurstProgress.value
+                                if (t >= 0.99f) return@Canvas
                                 val dist = 16.dp.toPx() * t
                                 val dotAlpha = (1f - t).coerceIn(0f, 1f)
                                 val dotRadius = 2.2.dp.toPx() * (1f - t * 0.35f)
@@ -1369,7 +1409,7 @@ fun NowPlayingSheet(
                         trackUri = track.contentUri,
                         isPlaying = isPlaying,
                         isForeground = isForeground,
-                        songAccent = animatedDarkAccent,
+                        songAccent = animatedDarkAccentState.value,
                         onSeekTo = { targetMs ->
                             audioSync.onSeek(targetMs)
                             onSeekTo(targetMs)
@@ -1762,6 +1802,7 @@ fun NowPlayingSheet(
         onToggleShuffle = onToggleShuffle,
         onCycleRepeat = onCycleRepeat,
         onSetSleepTimerMinutes = onSetSleepTimerMinutes,
-        onSetSleepTimerEndOfTrack = onSetSleepTimerEndOfTrack
+        onSetSleepTimerEndOfTrack = onSetSleepTimerEndOfTrack,
+        onToggleUseOriginalTitle = onToggleUseOriginalTitle
     )
 }

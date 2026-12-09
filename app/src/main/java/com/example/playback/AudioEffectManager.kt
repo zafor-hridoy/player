@@ -4,6 +4,10 @@ import android.media.audiofx.BassBoost
 import android.media.audiofx.Equalizer
 import android.media.audiofx.LoudnessEnhancer
 import android.media.audiofx.Virtualizer
+import androidx.compose.runtime.Immutable
+import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -165,25 +169,43 @@ object AndroidAudioEffectsFactory : AudioEffectsFactory {
     }.getOrNull()
 }
 
+@Immutable
 data class EqSnapshot(
     val isEnabled: Boolean,
     val activePresetName: String,
-    val bandLevelsMb: List<Int>,
+    val bandLevelsMb: ImmutableList<Int>,
     val bassBoostStrength: Int,
     val virtualizerStrength: Int,
     val loudnessGainMb: Int
-)
+) {
+    constructor(
+        isEnabled: Boolean,
+        activePresetName: String,
+        bandLevelsMb: List<Int>,
+        bassBoostStrength: Int,
+        virtualizerStrength: Int,
+        loudnessGainMb: Int
+    ) : this(
+        isEnabled = isEnabled,
+        activePresetName = activePresetName,
+        bandLevelsMb = bandLevelsMb.toImmutableList(),
+        bassBoostStrength = bassBoostStrength,
+        virtualizerStrength = virtualizerStrength,
+        loudnessGainMb = loudnessGainMb
+    )
+}
 
+@Immutable
 data class EqualizerUiState(
     val isBound: Boolean = false,
     val isEnabled: Boolean = false,
     val bandCount: Int = 5,
     val minLevelMb: Int = -1200,
     val maxLevelMb: Int = 1200,
-    val bandFrequenciesHz: List<Int> = listOf(60, 230, 910, 3600, 14000),
-    val bandLevelsMb: List<Int> = listOf(0, 0, 0, 0, 0),
+    val bandFrequenciesHz: ImmutableList<Int> = persistentListOf(60, 230, 910, 3600, 14000),
+    val bandLevelsMb: ImmutableList<Int> = persistentListOf(0, 0, 0, 0, 0),
     val activePresetName: String = "Flat",
-    val builtInPresetNames: List<String> = AudioEffectManager.DEFAULT_FALLBACK_PRESET_NAMES,
+    val builtInPresetNames: ImmutableList<String> = AudioEffectManager.DEFAULT_FALLBACK_PRESET_NAMES.toImmutableList(),
     val bassBoostStrength: Int = 0,
     val virtualizerStrength: Int = 0,
     val loudnessGainMb: Int = 0,
@@ -267,8 +289,8 @@ object AudioEffectManager {
                 bands = eqHandle.numberOfBands.coerceAtLeast(1)
                 minMb = eqHandle.minLevelMb
                 maxMb = eqHandle.maxLevelMb.coerceAtLeast(minMb + 100)
-                freqs = eqHandle.centerFrequenciesHz.takeIf { it.size == bands }
-                    ?: current.bandFrequenciesHz.take(bands).ifEmpty { List(bands) { 1000 } }
+                freqs = (eqHandle.centerFrequenciesHz.takeIf { it.size == bands }
+                    ?: current.bandFrequenciesHz.take(bands).ifEmpty { List(bands) { 1000 } }).toImmutableList()
 
                 val rawNames = eqHandle.presetNames
                 if (rawNames.isNotEmpty()) {
@@ -287,17 +309,17 @@ object AudioEffectManager {
                     }
                     if (orderedNames.isNotEmpty()) {
                         devicePresetLevels = map
-                        updatedPresetNames = orderedNames
+                        updatedPresetNames = orderedNames.toImmutableList()
                     }
                 }
-                normalizedBands = if (current.activePresetName.equals("Flat", ignoreCase = true)) {
+                normalizedBands = (if (current.activePresetName.equals("Flat", ignoreCase = true)) {
                     List(bands) { 0 }
                 } else {
                     val deviceMatch = devicePresetLevels.entries.firstOrNull {
                         it.key.equals(current.activePresetName, ignoreCase = true)
                     }?.value
                     deviceMatch ?: normalizeLevels(current.bandLevelsMb, bands, minMb, maxMb)
-                }
+                }).toImmutableList()
             }
         } catch (_: Throwable) {
             eqSupported = false
@@ -398,7 +420,7 @@ object AudioEffectManager {
             it.copy(
                 isEnabled = enabled,
                 activePresetName = validPreset,
-                bandLevelsMb = sanitizedBands,
+                bandLevelsMb = sanitizedBands.toImmutableList(),
                 bassBoostStrength = safeBass,
                 virtualizerStrength = safeVirt,
                 loudnessGainMb = safeLoudness
@@ -433,7 +455,7 @@ object AudioEffectManager {
             it.copy(
                 isEnabled = snapshot.isEnabled,
                 activePresetName = snapshot.activePresetName.ifBlank { "Flat" },
-                bandLevelsMb = normalized,
+                bandLevelsMb = normalized.toImmutableList(),
                 bassBoostStrength = snapshot.bassBoostStrength.coerceIn(0, 1000),
                 virtualizerStrength = snapshot.virtualizerStrength.coerceIn(0, 1000),
                 loudnessGainMb = snapshot.loudnessGainMb.coerceIn(0, 600)
@@ -475,7 +497,7 @@ object AudioEffectManager {
         _state.update {
             it.copy(
                 activePresetName = "Flat",
-                bandLevelsMb = List(it.bandCount) { 0 },
+                bandLevelsMb = List(it.bandCount) { 0 }.toImmutableList(),
                 bassBoostStrength = 0,
                 virtualizerStrength = 0,
                 loudnessGainMb = 0
@@ -492,7 +514,7 @@ object AudioEffectManager {
         val updated = current.bandLevelsMb.toMutableList().apply { this[bandIndex] = clamped }
         _state.update {
             it.copy(
-                bandLevelsMb = updated,
+                bandLevelsMb = updated.toImmutableList(),
                 activePresetName = "Custom"
             )
         }
@@ -506,7 +528,7 @@ object AudioEffectManager {
             name.equals("Flat", ignoreCase = true) -> {
                 _state.update {
                     it.copy(
-                        bandLevelsMb = List(it.bandCount) { 0 },
+                        bandLevelsMb = List(it.bandCount) { 0 }.toImmutableList(),
                         activePresetName = "Flat"
                     )
                 }
@@ -528,7 +550,7 @@ object AudioEffectManager {
                 val mapped = normalizeLevels(template, current.bandCount, current.minLevelMb, current.maxLevelMb)
                 _state.update {
                     it.copy(
-                        bandLevelsMb = mapped,
+                        bandLevelsMb = mapped.toImmutableList(),
                         activePresetName = resolvedName
                     )
                 }

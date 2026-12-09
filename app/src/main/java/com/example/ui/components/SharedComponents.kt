@@ -44,8 +44,10 @@ import androidx.compose.foundation.lazy.LazyItemScope
 import androidx.compose.foundation.lazy.grid.LazyGridItemScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
@@ -184,22 +186,37 @@ fun AlbumArtThumb(
     val context = LocalContext.current
     val density = LocalDensity.current
     val baseSizePx = remember(size, density) { with(density) { size.toPx().roundToInt().coerceAtLeast(1) } }
-    val syncCachedUri = remember(trackUri, albumArtUri) {
+    val useSmallThumb = !preferCropped && !fillContainer && baseSizePx <= 220
+    val syncCachedUri = remember(trackUri, albumArtUri, useSmallThumb) {
         trackUri?.let {
-            NowPlayingArtworkProcessor.getCroppedCachedFileUri(context, it)
-                ?: AlbumArtCache.getCachedFileUri(context, it)
+            if (useSmallThumb) {
+                AlbumArtCache.getCachedSmallThumbUriMemoryOnly(it)
+                    ?: NowPlayingArtworkProcessor.getCroppedCachedFileUriMemoryOnly(it)
+            } else {
+                NowPlayingArtworkProcessor.getCroppedCachedFileUriMemoryOnly(it)
+                    ?: AlbumArtCache.getCachedFileUriMemoryOnly(it)
+            }
         } ?: albumArtUri
     }
-    var resolvedUri by remember(trackUri, albumArtUri, preferCropped) {
+    var resolvedUri by remember(trackUri, albumArtUri, preferCropped, useSmallThumb) {
         mutableStateOf(syncCachedUri)
     }
-    LaunchedEffect(trackUri, albumArtUri, preferCropped) {
-        resolvedUri = NowPlayingArtworkProcessor.resolveCroppedCoverUri(
-            context = context,
-            trackUri = trackUri,
-            fallbackArtUri = albumArtUri,
-            ensureProcessed = preferCropped
-        )
+    LaunchedEffect(trackUri, albumArtUri, preferCropped, useSmallThumb) {
+        resolvedUri = if (useSmallThumb) {
+            AlbumArtCache.resolveSmallThumbForTrack(
+                context = context,
+                trackUri = trackUri,
+                fallbackArtUri = albumArtUri,
+                targetPx = baseSizePx.coerceAtLeast(144)
+            )
+        } else {
+            NowPlayingArtworkProcessor.resolveCroppedCoverUri(
+                context = context,
+                trackUri = trackUri,
+                fallbackArtUri = albumArtUri,
+                ensureProcessed = preferCropped
+            )
+        }
     }
 
     val shape = clipShape ?: RoundedCornerShape(cornerRadius)
@@ -211,47 +228,59 @@ fun AlbumArtThumb(
         if (!uriToLoad.isNullOrBlank()) {
             val targetMaxPx = maxOf(targetWidthPx, targetHeightPx).coerceAtLeast(1)
             val cacheKey = trackUri?.ifBlank { null } ?: uriToLoad
-            val origMin = remember(cacheKey, uriToLoad) {
-                NowPlayingArtworkProcessor.getOrigMinDim(context, cacheKey)
+            val origMin = remember(cacheKey, uriToLoad, useSmallThumb) {
+                if (useSmallThumb) null else NowPlayingArtworkProcessor.getOrigMinDimMemoryOnly(cacheKey)
             }
-            val upscaleTransformation = remember(cacheKey, origMin, targetMaxPx) {
-                object : Transformation {
-                    override val cacheKey: String =
-                        "encorde_hd_${cacheKey.hashCode()}_${origMin ?: -1}_$targetMaxPx"
+            val upscaleTransformation = remember(cacheKey, origMin, targetMaxPx, useSmallThumb) {
+                if (useSmallThumb) {
+                    null
+                } else {
+                    object : Transformation {
+                        override val cacheKey: String =
+                            "encorde_hd_${cacheKey.hashCode()}_${origMin ?: -1}_$targetMaxPx"
 
-                    override suspend fun transform(
-                        input: android.graphics.Bitmap,
-                        size: coil.size.Size
-                    ): android.graphics.Bitmap {
-                        val effectiveOrigMin = NowPlayingArtworkProcessor.getOrigMinDim(context, cacheKey)
-                            ?: origMin
-                            ?: minOf(input.width, input.height)
-                        return if (effectiveOrigMin < NowPlayingArtworkProcessor.SMALL_SOURCE_THRESHOLD &&
-                            targetMaxPx > input.width
-                        ) {
-                            NowPlayingArtworkProcessor.upscaleSmallSourceOnce(
-                                source = input,
-                                origShorterSide = effectiveOrigMin,
-                                targetSizePx = targetMaxPx
-                            )
-                        } else {
-                            input
+                        override suspend fun transform(
+                            input: android.graphics.Bitmap,
+                            size: coil.size.Size
+                        ): android.graphics.Bitmap {
+                            val effectiveOrigMin = NowPlayingArtworkProcessor.getOrigMinDim(context, cacheKey)
+                                ?: origMin
+                                ?: minOf(input.width, input.height)
+                            return if (effectiveOrigMin < NowPlayingArtworkProcessor.SMALL_SOURCE_THRESHOLD &&
+                                targetMaxPx > input.width
+                            ) {
+                                NowPlayingArtworkProcessor.upscaleSmallSourceOnce(
+                                    source = input,
+                                    origShorterSide = effectiveOrigMin,
+                                    targetSizePx = targetMaxPx
+                                )
+                            } else {
+                                input
+                            }
                         }
                     }
                 }
             }
+            val imageRequest = remember(context, uriToLoad, targetWidthPx, targetHeightPx, upscaleTransformation, useSmallThumb) {
+                ImageRequest.Builder(context)
+                    .data(uriToLoad)
+                    .size(targetWidthPx.coerceAtLeast(1), targetHeightPx.coerceAtLeast(1))
+                    .precision(Precision.EXACT)
+                    .allowHardware(true)
+                    .crossfade(120)
+                    .apply {
+                        if (upscaleTransformation != null) {
+                            transformations(upscaleTransformation)
+                        }
+                    }
+                    .build()
+            }
             key(trackUri, uriToLoad) {
                 SubcomposeAsyncImage(
-                    model = ImageRequest.Builder(context)
-                        .data(uriToLoad)
-                        .size(targetWidthPx.coerceAtLeast(1), targetHeightPx.coerceAtLeast(1))
-                        .precision(Precision.EXACT)
-                        .transformations(upscaleTransformation)
-                        .crossfade(false)
-                        .build(),
+                    model = imageRequest,
                     contentDescription = "Album artwork for $title",
                     contentScale = ContentScale.Crop,
-                    filterQuality = FilterQuality.High,
+                    filterQuality = if (useSmallThumb) FilterQuality.Medium else FilterQuality.High,
                     modifier = Modifier.fillMaxSize(),
                     loading = {
                         GeneratedTitleCover(title = title, sizeHint = size)
@@ -736,10 +765,12 @@ fun TrackListItem(
                 overflow = TextOverflow.Ellipsis
             )
             Spacer(modifier = Modifier.height(2.dp))
-            val subtitleText = if (playCount != null && playCount > 0) {
-                "${track.artist}  •  $playCount ${if (playCount == 1) "play" else "plays"}"
-            } else {
-                track.artist
+            val subtitleText = remember(track.artist, playCount) {
+                if (playCount != null && playCount > 0) {
+                    "${track.artist}  •  $playCount ${if (playCount == 1) "play" else "plays"}"
+                } else {
+                    track.artist
+                }
             }
             Text(
                 text = subtitleText,
@@ -759,7 +790,7 @@ fun TrackListItem(
             )
         } else {
             Text(
-                text = formatDuration(track.durationMs),
+                text = track.formattedDuration,
                 style = PulseType.tabularLabel,
                 color = tokens.textSecondary,
                 maxLines = 1
@@ -822,6 +853,7 @@ fun TrackActionsBottomSheet(
     onSongInfo: () -> Unit,
     onRemoveFromLibrary: () -> Unit,
     onDeleteFromDevice: () -> Unit,
+    onToggleUseOriginalTitle: () -> Unit = {},
     copyCount: Int = 1,
     onOpenCopies: (() -> Unit)? = null,
     extraActionLabel: String? = null,
@@ -875,7 +907,7 @@ fun TrackActionsBottomSheet(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "${track.artist}  •  ${formatDuration(track.durationMs)}",
+                        text = "${track.artist}  •  ${track.formattedDuration}",
                         style = TabularTimeStyle,
                         color = tokens.textSecondary,
                         maxLines = 1,
@@ -939,6 +971,15 @@ fun TrackActionsBottomSheet(
                 onClick = {
                     onDismiss()
                     onSongInfo()
+                }
+            )
+            SheetActionItem(
+                icon = Icons.Rounded.Info,
+                label = if (track.useOriginalTitle) "Use cleaned title" else "Use original title",
+                modifier = Modifier.testTag("sheet_action_toggle_original_title"),
+                onClick = {
+                    onDismiss()
+                    onToggleUseOriginalTitle()
                 }
             )
             if (extraActionLabel != null && onExtraAction != null) {
@@ -1241,6 +1282,7 @@ fun SongInfoDialog(
     playCount: Int = 0,
     lastPlayedAtMs: Long = 0L,
     fileLocation: String? = null,
+    onToggleUseOriginalTitle: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val tokens = EncordeThemeTokens
@@ -1265,6 +1307,7 @@ fun SongInfoDialog(
             else -> track.contentUri
         }
     }
+    val titleToggleLabel = if (track.useOriginalTitle) "Use cleaned title" else "Use original title"
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1277,7 +1320,10 @@ fun SongInfoDialog(
             )
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 InfoMetaRow("Title", track.displayTitle)
                 InfoMetaRow("Artist", track.displayArtist)
                 InfoMetaRow("Album", track.album)
@@ -1286,6 +1332,14 @@ fun SongInfoDialog(
                 InfoMetaRow("Bitrate", bitrateLabel, tabular = true)
                 InfoMetaRow("Duration", formatDuration(track.durationMs), tabular = true)
                 InfoMetaRow("File location", resolvedLocation)
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onToggleUseOriginalTitle,
+                modifier = Modifier.testTag("song_info_toggle_original_title")
+            ) {
+                Text(titleToggleLabel, color = tokens.accent)
             }
         },
         confirmButton = {

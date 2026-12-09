@@ -50,6 +50,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.example.ui.brand.EncordeWordmark
+import com.example.ui.components.rememberIsAppForeground
 import com.example.ui.theme.EncordeThemeTokens
 import com.example.ui.theme.LocalReducedMotion
 import com.example.ui.theme.PulseRadius
@@ -519,7 +520,8 @@ fun ScanningThreeStrandRibbon(
 ) {
     val tokens = EncordeThemeTokens
     val reducedMotion = LocalReducedMotion.current
-    val phase = if (reducedMotion) {
+    val isForeground = rememberIsAppForeground()
+    val phase = if (reducedMotion || !isForeground) {
         0.35f
     } else {
         val infinite = rememberInfiniteTransition(label = "scanning_ribbon")

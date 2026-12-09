@@ -1,5 +1,6 @@
 package com.example.data.local
 
+import androidx.compose.runtime.Immutable
 import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.ForeignKey
@@ -7,9 +8,18 @@ import androidx.room.Fts4
 import androidx.room.Index
 import androidx.room.PrimaryKey
 
+@Immutable
 @Entity(
     tableName = "songs",
-    indices = [Index(value = ["groupId"])]
+    indices = [
+        Index(value = ["displayTitle"]),
+        Index(value = ["displayArtist"]),
+        Index(value = ["groupId"]),
+        Index(value = ["folderName"]),
+        Index(value = ["lastPlayedAt"]),
+        Index(value = ["playCount"]),
+        Index(value = ["dateAddedSec"])
+    ]
 )
 data class SongEntity(
     @PrimaryKey val contentUri: String,
@@ -29,9 +39,11 @@ data class SongEntity(
     val metadataVersion: Int = 1,
     val playCount: Int = 0,
     val lastPlayedAt: Long = 0L,
-    val groupId: String = ""
+    val groupId: String = "",
+    val useOriginalTitle: Boolean = false
 )
 
+@Immutable
 @Entity(tableName = "playlists")
 data class PlaylistEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
@@ -39,6 +51,7 @@ data class PlaylistEntity(
     val createdAt: Long = System.currentTimeMillis()
 )
 
+@Immutable
 @Entity(
     tableName = "playlist_tracks",
     foreignKeys = [
@@ -49,7 +62,11 @@ data class PlaylistEntity(
             onDelete = ForeignKey.CASCADE
         )
     ],
-    indices = [Index(value = ["playlistId"])]
+    indices = [
+        Index(value = ["playlistId"]),
+        Index(value = ["trackUri"]),
+        Index(value = ["playlistId", "position"])
+    ]
 )
 data class PlaylistTrackEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
@@ -59,12 +76,14 @@ data class PlaylistTrackEntity(
     val addedAt: Long = System.currentTimeMillis()
 )
 
+@Immutable
 @Entity(tableName = "favorite_tracks")
 data class FavoriteTrackEntity(
     @PrimaryKey val trackUri: String,
     val addedAt: Long = System.currentTimeMillis()
 )
 
+@Immutable
 @Entity(tableName = "eq_presets")
 data class EqPresetEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
@@ -74,6 +93,7 @@ data class EqPresetEntity(
     val virtualizer: Int
 )
 
+@Immutable
 @Entity(tableName = "imported_tracks")
 data class ImportedTrackEntity(
     @PrimaryKey val trackUri: String,
@@ -87,7 +107,11 @@ data class ImportedTrackEntity(
     val addedAt: Long = System.currentTimeMillis()
 )
 
-@Entity(tableName = "download_records")
+@Immutable
+@Entity(
+    tableName = "download_records",
+    indices = [Index(value = ["savedUri"])]
+)
 data class DownloadRecordEntity(
     @PrimaryKey val id: String,
     val fileName: String,
@@ -96,9 +120,13 @@ data class DownloadRecordEntity(
     val completedAt: Long = System.currentTimeMillis()
 )
 
+@Immutable
 @Entity(
     tableName = "play_events",
-    indices = [Index(value = ["songId"])]
+    indices = [
+        Index(value = ["songId"]),
+        Index(value = ["playedAt"])
+    ]
 )
 data class PlayEventEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
@@ -108,13 +136,21 @@ data class PlayEventEntity(
     val source: String
 )
 
+@Immutable
 data class PlayHistoryEntity(
     val trackUri: String,
     val playCount: Int = 0,
     val lastPlayedAt: Long = 0L
 )
 
-@Entity(tableName = "hidden_tracks")
+@Immutable
+@Entity(
+    tableName = "hidden_tracks",
+    indices = [
+        Index(value = ["trackUri"]),
+        Index(value = ["hiddenAt"])
+    ]
+)
 data class HiddenTrackEntity(
     @PrimaryKey val trackUri: String,
     val title: String,
@@ -123,6 +159,7 @@ data class HiddenTrackEntity(
     val hiddenAt: Long = System.currentTimeMillis()
 )
 
+@Immutable
 @Entity(
     tableName = "search_index",
     indices = [Index(value = ["trackUri"], unique = true)]
@@ -144,6 +181,7 @@ data class SearchIndexEntity(
     val normalizedPlaylists: String
 )
 
+@Immutable
 @Fts4(contentEntity = SearchIndexEntity::class)
 @Entity(tableName = "search_index_fts")
 data class SearchIndexFtsEntity(

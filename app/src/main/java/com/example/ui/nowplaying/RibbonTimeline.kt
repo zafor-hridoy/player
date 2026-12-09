@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
@@ -111,6 +112,7 @@ internal const val RIBBON_SCRUB_FLATTEN_MS = 150f
 
 val NowPlayingSpring = androidx.compose.animation.core.spring<Float>(dampingRatio = 0.75f, stiffness = 380f)
 
+@Immutable
 internal data class RibbonMotionState(
     val smoothedEnergy: Float = 0f,
     val activeGate: Float = 0f,
@@ -413,10 +415,11 @@ fun RibbonTimeline(
     val fingerBubbleGapPx = with(density) { 12.dp.toPx() }
 
     val activePlaybackProgress = (positionMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
+    val heldSeek = holdSeekProgress
     val shownProgress = when {
         isScrubbing -> scrubProgress
         isTapAnimating -> tapAnimProgress.value
-        holdSeekProgress != null -> holdSeekProgress!!
+        heldSeek != null -> heldSeek
         else -> activePlaybackProgress
     }
     val displayedPosMs = if (isScrubbing || isTapAnimating || holdSeekProgress != null) {
@@ -628,10 +631,11 @@ fun RibbonTimeline(
                             val endX = startX + usableW
                             val centerY = size.height / 2f
 
+                            val heldLive = holdSeekProgress
                             val liveProgress = when {
                                 isScrubbingState.value -> scrubProgress
                                 isTapAnimating -> tapAnimProgress.value
-                                holdSeekProgress != null -> holdSeekProgress!!
+                                heldLive != null -> heldLive
                                 framePositionState != null ->
                                     (framePositionState.value.toFloat() / latestDuration.toFloat()).coerceIn(0f, 1f)
                                 else -> activePlaybackProgress

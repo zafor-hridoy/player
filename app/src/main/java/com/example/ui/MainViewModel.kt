@@ -3,6 +3,8 @@ package com.example.ui
 import android.app.Application
 import android.content.IntentSender
 import android.net.Uri
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.Stable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.paging.Pager
@@ -12,6 +14,7 @@ import androidx.paging.cachedIn
 import androidx.paging.filter
 import androidx.paging.insertSeparators
 import androidx.paging.map
+import com.example.EncordeApplication
 import com.example.data.local.BeatVisualsMode
 import com.example.data.local.HiddenTrackEntity
 import com.example.data.local.PlayerAnimationStyle
@@ -26,11 +29,14 @@ import com.example.data.local.TabSortOrder
 import com.example.data.media.AlbumArtCache
 import com.example.data.media.AndroidDeviceDeleteGateway
 import com.example.data.media.DeleteFlowCoordinator
+import com.example.data.media.AudioFftSpectrumBeatAnalyzer
 import com.example.data.media.AudioFilterCandidate
 import com.example.data.media.DeletePromptMode
 import com.example.data.media.DeleteRequestResult
+import androidx.work.ExistingWorkPolicy
 import com.example.data.media.HistoryFormatter
 import com.example.data.media.HistoryPagingItem
+import com.example.data.media.LibrarySyncWorker
 import com.example.data.media.MediaStoreScanner
 import com.example.data.media.MessagingAudioFilter
 import com.example.data.media.MusicRepository
@@ -56,6 +62,12 @@ import com.example.playback.PlaybackController
 import com.example.playback.PlayerUiState
 import com.example.playback.UpNextState
 import com.example.ui.theme.AppThemeMode
+import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.ImmutableMap
+import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.persistentMapOf
+import kotlinx.collections.immutable.toImmutableList
+import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
@@ -70,10 +82,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapLatest
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.Job
@@ -94,6 +109,7 @@ enum class AppDestination {
     HISTORY
 }
 
+@Immutable
 data class PulseSnackbarMessage(
     val id: Long = System.nanoTime(),
     val text: String,
@@ -101,43 +117,116 @@ data class PulseSnackbarMessage(
     val onAction: (() -> Unit)? = null
 )
 
+@Immutable
 data class LibraryUiState(
-    val allTracks: List<AudioTrack> = emptyList(),
-    val filteredTracks: List<AudioTrack> = emptyList(),
-    val favoriteTracks: List<AudioTrack> = emptyList(),
-    val recentlyPlayedTracks: List<AudioTrack> = emptyList(),
-    val playlists: List<PlaylistWithTracks> = emptyList(),
-    val autoPlaylists: List<AutoPlaylist> = emptyList(),
-    val albums: List<AlbumGroup> = emptyList(),
-    val folders: List<FolderGroup> = emptyList(),
-    val discoveredFolders: List<String> = emptyList(),
-    val playCountByUri: Map<String, Int> = emptyMap(),
-    val lastPlayedAtByUri: Map<String, Long> = emptyMap(),
-    val relativePathByUri: Map<String, String> = emptyMap(),
-    val copiesByGroupId: Map<String, List<AudioTrack>> = emptyMap(),
-    val allCopiesByUri: Map<String, AudioTrack> = emptyMap(),
+    val allTracks: ImmutableList<AudioTrack> = persistentListOf(),
+    val filteredTracks: ImmutableList<AudioTrack> = persistentListOf(),
+    val favoriteTracks: ImmutableList<AudioTrack> = persistentListOf(),
+    val recentlyPlayedTracks: ImmutableList<AudioTrack> = persistentListOf(),
+    val playlists: ImmutableList<PlaylistWithTracks> = persistentListOf(),
+    val autoPlaylists: ImmutableList<AutoPlaylist> = persistentListOf(),
+    val albums: ImmutableList<AlbumGroup> = persistentListOf(),
+    val folders: ImmutableList<FolderGroup> = persistentListOf(),
+    val discoveredFolders: ImmutableList<String> = persistentListOf(),
+    val playCountByUri: ImmutableMap<String, Int> = persistentMapOf(),
+    val lastPlayedAtByUri: ImmutableMap<String, Long> = persistentMapOf(),
+    val relativePathByUri: ImmutableMap<String, String> = persistentMapOf(),
+    val copiesByGroupId: ImmutableMap<String, ImmutableList<AudioTrack>> = persistentMapOf(),
+    val allCopiesByUri: ImmutableMap<String, AudioTrack> = persistentMapOf(),
     val searchQuery: String = "",
     val isScanning: Boolean = false,
     val scanProgressCount: Int = 0,
     val hasLoadedOnce: Boolean = false,
     val hasAudioPermission: Boolean = false
 ) {
+    constructor(
+        allTracks: List<AudioTrack>,
+        filteredTracks: List<AudioTrack> = emptyList(),
+        favoriteTracks: List<AudioTrack> = emptyList(),
+        recentlyPlayedTracks: List<AudioTrack> = emptyList(),
+        playlists: List<PlaylistWithTracks> = emptyList(),
+        autoPlaylists: List<AutoPlaylist> = emptyList(),
+        albums: List<AlbumGroup> = emptyList(),
+        folders: List<FolderGroup> = emptyList(),
+        discoveredFolders: List<String> = emptyList(),
+        playCountByUri: Map<String, Int> = emptyMap(),
+        lastPlayedAtByUri: Map<String, Long> = emptyMap(),
+        relativePathByUri: Map<String, String> = emptyMap(),
+        copiesByGroupId: Map<String, List<AudioTrack>> = emptyMap(),
+        allCopiesByUri: Map<String, AudioTrack> = emptyMap(),
+        searchQuery: String = "",
+        isScanning: Boolean = false,
+        scanProgressCount: Int = 0,
+        hasLoadedOnce: Boolean = false,
+        hasAudioPermission: Boolean = false
+    ) : this(
+        allTracks = allTracks.toImmutableList(),
+        filteredTracks = filteredTracks.toImmutableList(),
+        favoriteTracks = favoriteTracks.toImmutableList(),
+        recentlyPlayedTracks = recentlyPlayedTracks.toImmutableList(),
+        playlists = playlists.toImmutableList(),
+        autoPlaylists = autoPlaylists.toImmutableList(),
+        albums = albums.toImmutableList(),
+        folders = folders.toImmutableList(),
+        discoveredFolders = discoveredFolders.toImmutableList(),
+        playCountByUri = playCountByUri.toImmutableMap(),
+        lastPlayedAtByUri = lastPlayedAtByUri.toImmutableMap(),
+        relativePathByUri = relativePathByUri.toImmutableMap(),
+        copiesByGroupId = copiesByGroupId.mapValues { it.value.toImmutableList() }.toImmutableMap(),
+        allCopiesByUri = allCopiesByUri.toImmutableMap(),
+        searchQuery = searchQuery,
+        isScanning = isScanning,
+        scanProgressCount = scanProgressCount,
+        hasLoadedOnce = hasLoadedOnce,
+        hasAudioPermission = hasAudioPermission
+    )
+
     fun copiesForTrack(track: AudioTrack): List<AudioTrack> {
         val groupCopies = copiesByGroupId[track.groupId]
         return if (!groupCopies.isNullOrEmpty()) groupCopies else listOf(track)
     }
 }
 
+@Stable
 @OptIn(FlowPreview::class, ExperimentalCoroutinesApi::class)
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val database = PulseWaveDatabase.getInstance(application)
-    private val scanner = MediaStoreScanner(application)
-    private val repository = MusicRepository(database.musicDao(), scanner)
-    private val prefsRepo = PreferencesRepository(application)
-    val playbackController = PlaybackController(application)
-    val downloadManager = DownloadCaptureManager(application)
-    val deleteCoordinator = DeleteFlowCoordinator(AndroidDeviceDeleteGateway(application))
+    private val appInstance: EncordeApplication? = application as? EncordeApplication
+    private val database: PulseWaveDatabase by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        appInstance?.database ?: PulseWaveDatabase.getInstance(application)
+    }
+    private val scanner: MediaStoreScanner by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        MediaStoreScanner(application)
+    }
+    private val repository: MusicRepository by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        MusicRepository(database.musicDao(), scanner)
+    }
+    private val prefsRepo: PreferencesRepository by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        appInstance?.preferencesRepository ?: PreferencesRepository(application)
+    }
+    val playbackController: PlaybackController by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        PlaybackController(application).apply {
+            onSessionPersist = { uris, index, posMs, source, shuffle, repeat ->
+                viewModelScope.launch(Dispatchers.IO) {
+                    prefsRepo.savePlaybackSession(uris, index, posMs, source, shuffle, repeat)
+                }
+            }
+            onSessionCleared = {
+                viewModelScope.launch(Dispatchers.IO) {
+                    prefsRepo.clearPlaybackSession()
+                }
+            }
+        }
+    }
+    @Volatile
+    private var downloadManagerCreated = false
+    val downloadManager: DownloadCaptureManager by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        downloadManagerCreated = true
+        DownloadCaptureManager(application)
+    }
+    val deleteCoordinator: DeleteFlowCoordinator by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        DeleteFlowCoordinator(AndroidDeviceDeleteGateway(application))
+    }
 
     private val scannedTracks = MutableStateFlow<List<AudioTrack>>(emptyList())
     private val discoveredFolders = MutableStateFlow<List<String>>(emptyList())
@@ -147,9 +236,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val scanProgressCount: StateFlow<Int> = _scanProgressCount.asStateFlow()
     private val hasLoadedOnce = MutableStateFlow(false)
     private val hasAudioPermission = MutableStateFlow(false)
+    private val _hasLoadedCachedLibrary = MutableStateFlow(false)
+    val hasLoadedCachedLibrary: StateFlow<Boolean> = _hasLoadedCachedLibrary.asStateFlow()
+    private val firstFrameRendered = MutableStateFlow(false)
+    private val initialScanRequested = MutableStateFlow(false)
     private var hasRestoredLastSession = false
     private var hasPendingExcludedFolderChanges = false
     private var refreshLibraryJob: Job? = null
+    private val inFlightDeleteUris = HashSet<String>()
 
     private val _selectedTab = MutableStateFlow(LibraryTab.SONGS)
     val selectedTab: StateFlow<LibraryTab> = _selectedTab.asStateFlow()
@@ -195,9 +289,49 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _searchFilter = MutableStateFlow(SearchFilter.ALL)
     val searchFilter: StateFlow<SearchFilter> = _searchFilter.asStateFlow()
 
-    val preferences: StateFlow<PlayerPreferences> = prefsRepo.preferencesFlow.stateIn(
+    // Lazy off-main-thread Room & DataStore streams so singleton initialization never runs on Main
+    private val lazyPreferencesFlow: Flow<PlayerPreferences> = flow {
+        emitAll(prefsRepo.preferencesFlow)
+    }.onEach {
+        _hasLoadedPreferences.value = true
+    }.flowOn(Dispatchers.IO)
+
+    @Volatile
+    private var roomSongsEmitted: Boolean = false
+
+    private val lazySongsFlow: Flow<List<SongEntity>> = flow {
+        emitAll(repository.songsFlow)
+    }.onEach {
+        roomSongsEmitted = true
+    }.flowOn(Dispatchers.IO)
+
+    private val lazyImportedTracksFlow = flow {
+        emitAll(repository.importedTracksFlow)
+    }.flowOn(Dispatchers.IO)
+
+    private val lazyFavoriteUrisFlow: Flow<List<String>> = flow {
+        emitAll(repository.favoriteUrisFlow)
+    }.flowOn(Dispatchers.IO)
+
+    private val lazyPlaylistsFlow = flow {
+        emitAll(repository.playlistsFlow)
+    }.flowOn(Dispatchers.IO)
+
+    private val lazyPlaylistTracksFlow = flow {
+        emitAll(repository.playlistTracksFlow)
+    }.flowOn(Dispatchers.IO)
+
+    private val lazyHiddenTracksFlow: Flow<List<HiddenTrackEntity>> = flow {
+        emitAll(repository.hiddenTracksFlow)
+    }.flowOn(Dispatchers.IO)
+
+    private val lazyVisiblePlayEventsFlow = flow {
+        emitAll(repository.visiblePlayEventsFlow)
+    }.flowOn(Dispatchers.IO)
+
+    val preferences: StateFlow<PlayerPreferences> = lazyPreferencesFlow.stateIn(
         scope = viewModelScope,
-        started = SharingStarted.Eagerly,
+        started = SharingStarted.WhileSubscribed(5000),
         initialValue = PlayerPreferences()
     )
 
@@ -212,55 +346,128 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val equalizerState: StateFlow<EqualizerUiState> = AudioEffectManager.state
     val downloadTasks: StateFlow<List<DownloadTask>> = downloadManager.tasks
 
+    // Optimistic UI overlays so taps reflect on frame 0 without awaiting Room writes
+    private val optimisticFavoriteOverrides = MutableStateFlow<Map<String, Boolean>>(emptyMap())
+    private val optimisticHiddenUris = MutableStateFlow<Set<String>>(emptySet())
+    private var nextTrackPreloadJob: Job? = null
+
+    private val effectiveFavoriteUrisFlow: Flow<List<String>> = combine(
+        lazyFavoriteUrisFlow,
+        optimisticFavoriteOverrides
+    ) { dbFavs, overrides ->
+        if (overrides.isEmpty()) {
+            dbFavs
+        } else {
+            val result = dbFavs.toMutableSet()
+            overrides.forEach { (uri, isFav) ->
+                if (isFav) result.add(uri) else result.remove(uri)
+            }
+            result.toList()
+        }
+    }
+
     // Section 10: Persistent hidden songs (Settings -> Library -> Hidden songs)
-    val hiddenTracks: StateFlow<List<HiddenTrackEntity>> = repository.hiddenTracksFlow.stateIn(
+    val hiddenTracks: StateFlow<List<HiddenTrackEntity>> = lazyHiddenTracksFlow.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000),
         initialValue = emptyList()
     )
 
-    private val hiddenTrackUrisFlow = repository.hiddenTracksFlow
-        .map { list -> list.map { it.trackUri }.toSet() }
-        .distinctUntilChanged()
+    private val hiddenTrackUrisFlow = combine(
+        lazyHiddenTracksFlow.map { list -> list.map { it.trackUri }.toSet() },
+        optimisticHiddenUris
+    ) { dbHidden, optimistic ->
+        if (optimistic.isEmpty()) dbHidden else dbHidden + optimistic
+    }.distinctUntilChanged()
 
-    val libraryState: StateFlow<LibraryUiState> = combine(
+    private data class LibrarySourcesGroup(
+        val mediaTracks: List<AudioTrack>,
+        val persistedSongs: List<SongEntity>,
+        val importedEntities: List<com.example.data.local.ImportedTrackEntity>,
+        val favUris: Set<String>,
+        val allDiscoveredFolders: List<String>
+    )
+
+    private data class PlaylistAndFilterGroup(
+        val playlistEntities: List<com.example.data.local.PlaylistEntity>,
+        val playlistTrackEntities: List<com.example.data.local.PlaylistTrackEntity>,
+        val query: String,
+        val hidden: Set<String>,
+        val prefs: PlayerPreferences
+    )
+
+    private data class ScanStatusGroup(
+        val scanning: Boolean,
+        val progressCount: Int,
+        val permitted: Boolean,
+        val loadedOnce: Boolean
+    )
+
+    private val librarySourcesFlow = combine(
         scannedTracks,
-        repository.songsFlow,
-        repository.importedTracksFlow,
-        repository.favoriteUrisFlow,
-        repository.playlistsFlow,
-        repository.playlistTracksFlow,
+        lazySongsFlow,
+        lazyImportedTracksFlow,
+        effectiveFavoriteUrisFlow,
+        discoveredFolders
+    ) { mediaTracks, persistedSongs, importedEntities, favList, allDiscoveredFolders ->
+        LibrarySourcesGroup(
+            mediaTracks = mediaTracks,
+            persistedSongs = persistedSongs,
+            importedEntities = importedEntities,
+            favUris = favList.toSet(),
+            allDiscoveredFolders = allDiscoveredFolders
+        )
+    }
+
+    private val playlistAndFilterFlow = combine(
+        lazyPlaylistsFlow,
+        lazyPlaylistTracksFlow,
         searchQuery,
+        hiddenTrackUrisFlow,
+        preferences
+    ) { playlistEntities, playlistTrackEntities, query, hidden, prefs ->
+        PlaylistAndFilterGroup(
+            playlistEntities = playlistEntities,
+            playlistTrackEntities = playlistTrackEntities,
+            query = query,
+            hidden = hidden,
+            prefs = prefs
+        )
+    }
+
+    private val scanStatusFlow = combine(
         isScanning,
         _scanProgressCount,
         hasAudioPermission,
-        hiddenTrackUrisFlow,
-        hasLoadedOnce,
-        preferences,
-        discoveredFolders
-    ) { args: Array<Any?> ->
-        @Suppress("UNCHECKED_CAST")
-        val mediaTracks = args[0] as List<AudioTrack>
-        @Suppress("UNCHECKED_CAST")
-        val persistedSongs = args[1] as List<SongEntity>
-        @Suppress("UNCHECKED_CAST")
-        val importedEntities = args[2] as List<com.example.data.local.ImportedTrackEntity>
-        @Suppress("UNCHECKED_CAST")
-        val favUris = (args[3] as List<String>).toSet()
-        @Suppress("UNCHECKED_CAST")
-        val playlistEntities = args[4] as List<com.example.data.local.PlaylistEntity>
-        @Suppress("UNCHECKED_CAST")
-        val playlistTrackEntities = args[5] as List<com.example.data.local.PlaylistTrackEntity>
-        val query = args[6] as String
-        val scanning = args[7] as Boolean
-        val progressCount = args[8] as Int
-        val permitted = args[9] as Boolean
-        @Suppress("UNCHECKED_CAST")
-        val hidden = args[10] as Set<String>
-        val loadedOnce = args[11] as Boolean
-        val prefs = args[12] as PlayerPreferences
-        @Suppress("UNCHECKED_CAST")
-        val allDiscoveredFolders = args[13] as List<String>
+        hasLoadedOnce
+    ) { scanning, progressCount, permitted, loadedOnce ->
+        ScanStatusGroup(
+            scanning = scanning,
+            progressCount = progressCount,
+            permitted = permitted,
+            loadedOnce = loadedOnce
+        )
+    }
+
+    val libraryState: StateFlow<LibraryUiState> = combine(
+        librarySourcesFlow,
+        playlistAndFilterFlow,
+        scanStatusFlow
+    ) { sources, pf, status ->
+        val mediaTracks = sources.mediaTracks
+        val persistedSongs = sources.persistedSongs
+        val importedEntities = sources.importedEntities
+        val favUris = sources.favUris
+        val allDiscoveredFolders = sources.allDiscoveredFolders
+        val playlistEntities = pf.playlistEntities
+        val playlistTrackEntities = pf.playlistTrackEntities
+        val query = pf.query
+        val hidden = pf.hidden
+        val prefs = pf.prefs
+        val scanning = status.scanning
+        val progressCount = status.progressCount
+        val permitted = status.permitted
+        val loadedOnce = status.loadedOnce
 
         val persistedByUri = persistedSongs.associateBy { it.contentUri }
 
@@ -300,27 +507,75 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 bitrateKbps = com.example.data.media.DuplicateSongGrouper.estimateBitrateKbps(
                     entity.sizeBytes,
                     entity.durationMs
-                )
+                ),
+                useOriginalTitle = stored?.useOriginalTitle ?: false
             )
         }
 
         val rawCombinedMap = linkedMapOf<String, AudioTrack>()
-        mediaTracks.forEach { track ->
-            if (track.contentUri !in hidden &&
-                (!prefs.hideShortAudio || track.durationMs == 0L || track.durationMs >= 30_000L)
-            ) {
-                val stored = persistedByUri[track.contentUri]
-                val cleanTitle = stored?.displayTitle?.takeIf { it.isNotBlank() } ?: track.displayTitle
-                val cleanArtist = stored?.displayArtist?.takeIf { it.isNotBlank() } ?: track.displayArtist
-                val storedGroupId = stored?.groupId?.takeIf { it.isNotBlank() } ?: track.groupId
-                rawCombinedMap[track.contentUri] = track.copy(
-                    title = cleanTitle,
-                    artist = cleanArtist,
-                    displayTitle = cleanTitle,
-                    displayArtist = cleanArtist,
-                    isFavorite = track.contentUri in favUris,
-                    groupId = storedGroupId
-                )
+        if (mediaTracks.isNotEmpty()) {
+            mediaTracks.forEach { track ->
+                if (track.contentUri !in hidden &&
+                    (!prefs.hideShortAudio || track.durationMs == 0L || track.durationMs >= 30_000L)
+                ) {
+                    val stored = persistedByUri[track.contentUri]
+                    val cleanTitle = stored?.displayTitle?.takeIf { it.isNotBlank() } ?: track.displayTitle
+                    val cleanArtist = stored?.displayArtist?.takeIf { it.isNotBlank() } ?: track.displayArtist
+                    val storedGroupId = stored?.groupId?.takeIf { it.isNotBlank() } ?: track.groupId
+                    rawCombinedMap[track.contentUri] = track.copy(
+                        title = cleanTitle,
+                        artist = cleanArtist,
+                        displayTitle = cleanTitle,
+                        displayArtist = cleanArtist,
+                        isFavorite = track.contentUri in favUris,
+                        groupId = storedGroupId,
+                        useOriginalTitle = stored?.useOriginalTitle ?: track.useOriginalTitle
+                    )
+                }
+            }
+        } else if (persistedSongs.isNotEmpty()) {
+            // Immediate cold-start display from Room cache before background MediaStore rescan completes
+            persistedSongs.forEach { entity ->
+                if (entity.contentUri !in hidden &&
+                    (!prefs.hideShortAudio || entity.durationMs == 0L || entity.durationMs >= 30_000L) &&
+                    !MessagingAudioFilter.isExcluded(
+                        candidate = AudioFilterCandidate(
+                            displayName = entity.displayTitle.ifBlank { entity.rawTitle },
+                            rawTitle = entity.rawTitle,
+                            relativePath = entity.relativePath,
+                            folderName = entity.folderName
+                        ),
+                        hideMessagingAudio = prefs.hideMessagingAudio,
+                        excludedFolders = prefs.excludedFolders
+                    )
+                ) {
+                    val cleanTitle = entity.displayTitle.takeIf { it.isNotBlank() } ?: entity.rawTitle
+                    val cleanArtist = entity.displayArtist.takeIf { it.isNotBlank() }
+                        ?: entity.rawArtist.ifBlank { "Unknown Artist" }
+                    rawCombinedMap[entity.contentUri] = AudioTrack(
+                        id = entity.mediaStoreId,
+                        contentUri = entity.contentUri,
+                        title = cleanTitle,
+                        artist = cleanArtist,
+                        album = entity.album,
+                        folderName = entity.folderName,
+                        mimeType = entity.mimeType,
+                        durationMs = entity.durationMs,
+                        sizeBytes = entity.sizeBytes,
+                        albumArtUri = entity.albumArtUri,
+                        dateAddedSec = entity.dateAddedSec,
+                        isFavorite = entity.contentUri in favUris,
+                        relativePath = entity.relativePath,
+                        displayTitle = cleanTitle,
+                        displayArtist = cleanArtist,
+                        groupId = entity.groupId.ifBlank { entity.contentUri },
+                        bitrateKbps = com.example.data.media.DuplicateSongGrouper.estimateBitrateKbps(
+                            entity.sizeBytes,
+                            entity.durationMs
+                        ),
+                        useOriginalTitle = entity.useOriginalTitle
+                    )
+                }
             }
         }
         importedTracks.forEach { track ->
@@ -392,11 +647,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         val filtered = sortTracks(allTracks, prefs.songsSort)
 
+        val importedUriSet = importedEntities.mapTo(HashSet(importedEntities.size)) { it.trackUri }
         val unsortedPlaylists = playlistEntities.map { pl ->
             val refs = playlistTrackEntities.filter { it.playlistId == pl.id }
             val rawPlaylistTracks = refs.mapNotNull { ref ->
                 resolvedTrackByUri[ref.trackUri] ?: persistedByUri[ref.trackUri]
-                    ?.takeIf { it.contentUri !in hidden }
+                    ?.takeIf { entity ->
+                        entity.contentUri !in hidden &&
+                            (mediaTracks.isEmpty() || entity.contentUri in importedUriSet)
+                    }
                     ?.let { entity ->
                         val title = entity.displayTitle.takeIf { it.isNotBlank() } ?: entity.rawTitle
                         val artist = entity.displayArtist.takeIf { it.isNotBlank() }
@@ -421,7 +680,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             bitrateKbps = com.example.data.media.DuplicateSongGrouper.estimateBitrateKbps(
                                 entity.sizeBytes,
                                 entity.durationMs
-                            )
+                            ),
+                            useOriginalTitle = entity.useOriginalTitle
                         )
                     }
             }
@@ -506,6 +766,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+        val effectiveDiscoveredFolders = if (allDiscoveredFolders.isNotEmpty()) {
+            allDiscoveredFolders
+        } else {
+            persistedSongs.asSequence()
+                .map { it.folderName }
+                .filter { it.isNotBlank() }
+                .distinct()
+                .sortedBy { it.lowercase() }
+                .toList()
+        }
+
         LibraryUiState(
             allTracks = allTracks,
             filteredTracks = filtered,
@@ -515,7 +786,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             autoPlaylists = autoPlaylists,
             albums = albums,
             folders = folders,
-            discoveredFolders = allDiscoveredFolders,
+            discoveredFolders = effectiveDiscoveredFolders,
             playCountByUri = effectivePlayCountByUri,
             lastPlayedAtByUri = effectiveLastPlayedAtByUri,
             relativePathByUri = relativePathMap,
@@ -524,9 +795,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             searchQuery = query,
             isScanning = scanning,
             scanProgressCount = progressCount,
-            hasLoadedOnce = loadedOnce,
+            hasLoadedOnce = loadedOnce || persistedSongs.isNotEmpty(),
             hasAudioPermission = permitted
-        )
+        ).also {
+            if (roomSongsEmitted && !_hasLoadedCachedLibrary.value) {
+                _hasLoadedCachedLibrary.value = true
+            }
+        }
     }.flowOn(Dispatchers.Default).stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000),
@@ -535,7 +810,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // Section 4: Listening history weekly summary & Paging 3 stream with sticky day headers
     val weeklyHistorySummary: StateFlow<WeeklyHistorySummary> = combine(
-        repository.visiblePlayEventsFlow,
+        lazyVisiblePlayEventsFlow,
         libraryState.map { state -> state.allCopiesByUri }.distinctUntilChanged()
     ) { events, tracksByUri ->
         val normalizedEvents = events
@@ -647,87 +922,127 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     init {
-        playbackController.onSessionPersist = { uris, index, posMs, source, shuffle, repeat ->
-            viewModelScope.launch {
-                prefsRepo.savePlaybackSession(uris, index, posMs, source, shuffle, repeat)
-            }
-        }
-        playbackController.onSessionCleared = {
-            viewModelScope.launch {
-                prefsRepo.clearPlaybackSession()
-            }
-        }
+        // Defer all non-critical startup work until AFTER the first frame has rendered so
+        // cold startup renders the cached Room library immediately without main-thread stalls.
+        viewModelScope.launch(Dispatchers.Default) {
+            firstFrameRendered.first { it }
 
-        viewModelScope.launch {
-            prefsRepo.ensureCleanDspMigration()
-            val savedPrefs = prefsRepo.preferencesFlow.first()
-            _hasLoadedPreferences.value = true
-            // Section 8: PlaybackController initializes shuffle/repeat from connected MediaController
-            playbackController.connect()
-            val savedBands = savedPrefs.bandLevelsCsv
-                .split(",")
-                .mapNotNull { it.trim().toIntOrNull() }
-            AudioEffectManager.restoreSavedSettings(
-                enabled = savedPrefs.eqEnabled,
-                presetName = savedPrefs.activePresetName,
-                bandLevels = savedBands,
-                bassBoostValue = savedPrefs.bassBoostStrength,
-                virtualizerValue = savedPrefs.virtualizerStrength,
-                loudnessGainValue = savedPrefs.loudnessGainMb
-            )
-        }
-
-        viewModelScope.launch {
-            combine(
-                repository.favoriteUrisFlow,
-                libraryState.map { it.copiesByGroupId }.distinctUntilChanged(),
-                preferences.map { it.showDuplicatesOnce }.distinctUntilChanged()
-            ) { uris, copiesByGroupId, dedup ->
-                val rawSet = uris.toSet()
-                if (!dedup || copiesByGroupId.isEmpty()) {
-                    rawSet
+            // 1. Trigger background MediaStore rescan if permission was already granted at launch.
+            // Large cached libraries run their background rescan/backfill via battery-aware WorkManager;
+            // empty caches or small libraries scan immediately so results appear live.
+            val cachedSongCount = withContext(Dispatchers.IO) {
+                runCatching { database.musicDao().getAllSongUrisSync().size }.getOrDefault(0)
+            }
+            if (initialScanRequested.value && hasAudioPermission.value) {
+                initialScanRequested.value = false
+                if (cachedSongCount >= LibrarySyncWorker.LARGE_LIBRARY_THRESHOLD) {
+                    hasLoadedOnce.value = true
+                    LibrarySyncWorker.enqueueBatteryAwareSync(
+                        context = getApplication(),
+                        mode = LibrarySyncWorker.MODE_SCAN_AND_BACKFILL,
+                        policy = ExistingWorkPolicy.KEEP
+                    )
                 } else {
-                    buildSet {
-                        addAll(rawSet)
-                        copiesByGroupId.values.forEach { copies ->
-                            if (copies.any { it.contentUri in rawSet }) {
-                                copies.forEach { add(it.contentUri) }
+                    withContext(Dispatchers.Main.immediate) {
+                        refreshLibrary(announceResult = false)
+                    }
+                }
+            }
+
+            // 2. DSP migration, MediaController connection, and EQ restoration off the first frame
+            launch(Dispatchers.IO) {
+                runCatching { prefsRepo.ensureCleanDspMigration() }
+                val savedPrefs = prefsRepo.preferencesFlow.first()
+                val savedBands = savedPrefs.bandLevelsCsv
+                    .split(",")
+                    .mapNotNull { it.trim().toIntOrNull() }
+                withContext(Dispatchers.Main.immediate) {
+                    playbackController.connect()
+                }
+                AudioEffectManager.restoreSavedSettings(
+                    enabled = savedPrefs.eqEnabled,
+                    presetName = savedPrefs.activePresetName,
+                    bandLevels = savedBands,
+                    bassBoostValue = savedPrefs.bassBoostStrength,
+                    virtualizerValue = savedPrefs.virtualizerStrength,
+                    loudnessGainValue = savedPrefs.loudnessGainMb
+                )
+            }
+
+            // 2b. Surface playback errors ("Couldn't play {title}") as snackbars
+            launch(Dispatchers.Main.immediate) {
+                playbackController.playerErrorEvents.collect { message ->
+                    showSnackbar(message)
+                }
+            }
+
+            // 3. Keep favorites synced with PlaybackController
+            launch(Dispatchers.Default) {
+                combine(
+                    effectiveFavoriteUrisFlow,
+                    libraryState.map { it.copiesByGroupId }.distinctUntilChanged(),
+                    preferences.map { it.showDuplicatesOnce }.distinctUntilChanged()
+                ) { uris, copiesByGroupId, dedup ->
+                    val rawSet = uris.toSet()
+                    if (!dedup || copiesByGroupId.isEmpty()) {
+                        rawSet
+                    } else {
+                        buildSet {
+                            addAll(rawSet)
+                            copiesByGroupId.values.forEach { copies ->
+                                if (copies.any { it.contentUri in rawSet }) {
+                                    copies.forEach { add(it.contentUri) }
+                                }
                             }
                         }
                     }
-                }
-            }.collect { effectiveFavUris ->
-                playbackController.refreshFavoriteFlag(effectiveFavUris)
-            }
-        }
-
-        // Background metadata backfill for existing Room rows (updates library live via songsFlow)
-        viewModelScope.launch(Dispatchers.Default) {
-            runCatching { repository.backfillSongMetadata() }
-        }
-
-        // Keep Room FTS4 search_index, pre-normalized memory cache, and active queue metadata synced off main thread
-        viewModelScope.launch(Dispatchers.Default) {
-            libraryState
-                .map { it.allTracks to it.playlists }
-                .distinctUntilChanged()
-                .collect { (tracks, playlists) ->
-                    preNormalizedSongs.value = SearchEngine.preNormalizeSongs(tracks, playlists)
-                    val entries = SearchEngine.buildIndexEntities(tracks, playlists)
-                    runCatching { repository.replaceSearchIndex(entries) }
-                    if (tracks.isNotEmpty()) {
-                        val byUri = tracks.associateBy { it.contentUri }
-                        withContext(Dispatchers.Main.immediate) {
-                            playbackController.syncTrackMetadata(byUri)
-                        }
+                }.collect { effectiveFavUris ->
+                    withContext(Dispatchers.Main.immediate) {
+                        playbackController.refreshFavoriteFlag(effectiveFavUris)
                     }
                 }
-        }
+            }
 
-        // Restore last queue, song, and position paused once at app start before playback begins
-        viewModelScope.launch {
-            libraryState.collect { lib ->
-                if (!hasRestoredLastSession && lib.allTracks.isNotEmpty()) {
+            // 4. Background metadata backfill for existing Room rows (updates library live via songsFlow).
+            // Large libraries defer to battery-aware WorkManager; small libraries run immediately.
+            launch(Dispatchers.IO) {
+                if (cachedSongCount >= LibrarySyncWorker.LARGE_LIBRARY_THRESHOLD) {
+                    LibrarySyncWorker.enqueueBatteryAwareSync(
+                        context = getApplication(),
+                        mode = LibrarySyncWorker.MODE_BACKFILL_ONLY,
+                        policy = ExistingWorkPolicy.KEEP
+                    )
+                } else {
+                    runCatching { repository.backfillSongMetadata() }
+                }
+            }
+
+            // 5. Keep Room FTS4 search_index, pre-normalized memory cache, and active queue metadata synced off main thread
+            launch(Dispatchers.Default) {
+                libraryState
+                    .map { Triple(it.allTracks, it.playlists, it.allCopiesByUri) }
+                    .distinctUntilChanged()
+                    .collect { (tracks, playlists, allCopiesByUri) ->
+                        preNormalizedSongs.value = SearchEngine.preNormalizeSongs(tracks, playlists)
+                        val entries = SearchEngine.buildIndexEntities(tracks, playlists)
+                        runCatching { repository.replaceSearchIndex(entries) }
+                        if (tracks.isNotEmpty() || allCopiesByUri.isNotEmpty()) {
+                            val byUri = if (allCopiesByUri.isNotEmpty()) {
+                                allCopiesByUri + tracks.associateBy { it.contentUri }
+                            } else {
+                                tracks.associateBy { it.contentUri }
+                            }
+                            withContext(Dispatchers.Main.immediate) {
+                                playbackController.syncTrackMetadata(byUri)
+                            }
+                        }
+                    }
+            }
+
+            // 6. Restore last queue, song, and position paused after first frame (never blocks frame 1)
+            launch(Dispatchers.Default) {
+                val lib = libraryState.first { it.allTracks.isNotEmpty() }
+                if (!hasRestoredLastSession) {
                     hasRestoredLastSession = true
                     if (playbackController.uiState.value.currentTrack == null) {
                         val saved = prefsRepo.preferencesFlow.first().savedSession
@@ -736,32 +1051,93 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             val restoredQueue = saved.queueUris.mapNotNull { byUri[it] }
                             if (restoredQueue.isNotEmpty()) {
                                 val idx = saved.currentIndex.coerceIn(0, restoredQueue.lastIndex)
-                                playbackController.restorePausedSession(
-                                    tracks = restoredQueue,
-                                    startIndex = idx,
-                                    positionMs = saved.positionMs,
-                                    sourceLabel = saved.sourceLabel
-                                )
+                                withContext(Dispatchers.Main.immediate) {
+                                    playbackController.restorePausedSession(
+                                        tracks = restoredQueue,
+                                        startIndex = idx,
+                                        positionMs = saved.positionMs,
+                                        sourceLabel = saved.sourceLabel
+                                    )
+                                }
                             }
                         }
                     }
-                    this@launch.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+                }
+            }
+
+            // 7. Observe completed downloads (only initializes DownloadCaptureManager after first frame)
+            launch(Dispatchers.IO) {
+                downloadManager.completedEvents.collect { event ->
+                    repository.recordDownload(
+                        id = event.id,
+                        fileName = event.fileName,
+                        savedUri = event.savedUri,
+                        sourceUrl = event.sourceUrl
+                    )
+                    withContext(Dispatchers.Main.immediate) {
+                        refreshLibrary(announceResult = false)
+                        showSnackbar("Saved ${event.fileName}")
+                    }
+                }
+            }
+
+            // 8. Low-priority serialized next-track preloader (cropped artwork + colors + audio analysis)
+            launch(Dispatchers.Default) {
+                combine(
+                    playerState.map { Triple(it.currentTrack?.contentUri, it.isPlaying, it.durationMs) }.distinctUntilChanged(),
+                    upNextState.map { it.nextTrack }.distinctUntilChanged()
+                ) { (currentUri, playing, _), nextTrack ->
+                    Triple(currentUri, playing, nextTrack)
+                }.collect { (currentUri, playing, nextTrack) ->
+                    nextTrackPreloadJob?.cancel()
+                    if (!playing || currentUri.isNullOrBlank() || nextTrack == null || nextTrack.contentUri == currentUri) {
+                        return@collect
+                    }
+                    val appContext = getApplication<Application>()
+                    val expectedCurrent = currentUri
+                    nextTrackPreloadJob = launch(Dispatchers.Default) {
+                        val stillNeeded = {
+                            playerState.value.isPlaying &&
+                                playerState.value.currentTrack?.contentUri == expectedCurrent &&
+                                upNextState.value.nextTrack?.contentUri == nextTrack.contentUri
+                        }
+                        NowPlayingArtworkProcessor.preloadTrack(
+                            context = appContext,
+                            expectedCurrentTrackUri = expectedCurrent,
+                            nextTrackUri = nextTrack.contentUri,
+                            nextFallbackArtUri = nextTrack.albumArtUri,
+                            isStillNeeded = stillNeeded
+                        )
+                        if (!stillNeeded()) return@launch
+                        val cacheId = if (nextTrack.id > 0L) {
+                            nextTrack.id.toString()
+                        } else {
+                            AudioFftSpectrumBeatAnalyzer.resolveSongCacheFileKey(nextTrack.contentUri)
+                        }
+                        AudioFftSpectrumBeatAnalyzer.preloadForNextTrack(
+                            context = appContext,
+                            expectedCurrentTrackUri = expectedCurrent,
+                            nextTrackUri = nextTrack.contentUri,
+                            songId = cacheId,
+                            durationHintMs = nextTrack.durationMs,
+                            isStillNeeded = stillNeeded
+                        )
+                        if (!stillNeeded()) return@launch
+                        WaveformAnalyzer.preloadEnvelopeForNextTrack(
+                            context = appContext,
+                            expectedCurrentTrackUri = expectedCurrent,
+                            nextTrackUri = nextTrack.contentUri,
+                            durationHintMs = nextTrack.durationMs,
+                            isStillNeeded = stillNeeded
+                        )
+                    }
                 }
             }
         }
+    }
 
-        viewModelScope.launch {
-            downloadManager.completedEvents.collect { event ->
-                repository.recordDownload(
-                    id = event.id,
-                    fileName = event.fileName,
-                    savedUri = event.savedUri,
-                    sourceUrl = event.sourceUrl
-                )
-                refreshLibrary(announceResult = false)
-                showSnackbar("Saved ${event.fileName}")
-            }
-        }
+    fun onFirstFrameRendered() {
+        firstFrameRendered.value = true
     }
 
     fun showSnackbar(text: String, actionLabel: String? = null, onAction: (() -> Unit)? = null) {
@@ -783,7 +1159,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun onPermissionUpdated(granted: Boolean) {
         hasAudioPermission.value = granted
         if (granted) {
-            refreshLibrary(announceResult = false)
+            if (firstFrameRendered.value) {
+                refreshLibrary(announceResult = false)
+            } else {
+                initialScanRequested.value = true
+            }
         } else {
             hasLoadedOnce.value = true
         }
@@ -953,75 +1333,77 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun addRecentSearch(query: String) {
         val clean = query.trim()
         if (clean.isEmpty()) return
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             prefsRepo.addRecentSearch(clean)
         }
     }
 
     fun removeRecentSearch(query: String) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             prefsRepo.removeRecentSearch(query)
         }
     }
 
     fun clearRecentSearches() {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             prefsRepo.clearRecentSearches()
         }
     }
 
     fun setThemeMode(mode: AppThemeMode) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             prefsRepo.setThemeMode(mode)
         }
     }
 
     fun setAnimationStyle(style: PlayerAnimationStyle) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             prefsRepo.setAnimationStyle(style)
         }
     }
 
     fun setBeatVisualsMode(mode: BeatVisualsMode) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             prefsRepo.setBeatVisualsMode(mode)
         }
     }
 
     fun setSortForTab(tab: SortTabKey, field: SortField, direction: SortDirection) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             prefsRepo.setSortForTab(tab, TabSortOrder(field, direction))
         }
     }
 
     fun setCrossfadeSeconds(seconds: Int) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             prefsRepo.setCrossfadeSeconds(seconds)
         }
     }
 
     fun setEvenOutVolume(enabled: Boolean) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             prefsRepo.setEvenOutVolume(enabled)
         }
     }
 
     fun setHideShortAudio(enabled: Boolean) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             prefsRepo.setHideShortAudio(enabled)
         }
     }
 
     fun setHideMessagingAudio(enabled: Boolean) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             prefsRepo.setHideMessagingAudio(enabled)
             hasPendingExcludedFolderChanges = true
-            refreshLibrary(forceLibraryUpdatedMessage = true)
+            withContext(Dispatchers.Main.immediate) {
+                refreshLibrary(forceLibraryUpdatedMessage = true)
+            }
         }
     }
 
     fun setShowDuplicatesOnce(enabled: Boolean) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             prefsRepo.setShowDuplicatesOnce(enabled)
         }
     }
@@ -1029,33 +1411,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun addExcludedFolder(folder: String) {
         val clean = folder.trim()
         if (clean.isEmpty()) return
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             val current = prefsRepo.preferencesFlow.first().excludedFolders
             if (current.none { it.equals(clean, ignoreCase = true) }) {
                 prefsRepo.setExcludedFolders(current + clean)
                 hasPendingExcludedFolderChanges = true
-                refreshLibrary(forceLibraryUpdatedMessage = true)
+                withContext(Dispatchers.Main.immediate) {
+                    refreshLibrary(forceLibraryUpdatedMessage = true)
+                }
             }
         }
     }
 
     fun removeExcludedFolder(folder: String) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             val current = prefsRepo.preferencesFlow.first().excludedFolders
             val updated = current.filterNot { it.equals(folder, ignoreCase = true) }.toSet()
             if (updated.size != current.size) {
                 prefsRepo.setExcludedFolders(updated)
                 hasPendingExcludedFolderChanges = true
-                refreshLibrary(forceLibraryUpdatedMessage = true)
+                withContext(Dispatchers.Main.immediate) {
+                    refreshLibrary(forceLibraryUpdatedMessage = true)
+                }
             }
         }
     }
 
     fun restoreDefaultExcludedFolders() {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             prefsRepo.restoreDefaultExcludedFolders()
             hasPendingExcludedFolderChanges = true
-            refreshLibrary(forceLibraryUpdatedMessage = true)
+            withContext(Dispatchers.Main.immediate) {
+                refreshLibrary(forceLibraryUpdatedMessage = true)
+            }
         }
     }
 
@@ -1102,6 +1490,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         playbackController.moveUpNextItem(fromVisibleIndex, toVisibleIndex)
     }
 
+    fun toggleUseOriginalTitle(track: AudioTrack) {
+        setUseOriginalTitle(track, !track.useOriginalTitle)
+    }
+
+    fun setUseOriginalTitle(track: AudioTrack, useOriginalTitle: Boolean) {
+        viewModelScope.launch {
+            val updatedEntity = withContext(Dispatchers.IO) {
+                repository.setUseOriginalTitle(
+                    contentUri = track.contentUri,
+                    useOriginalTitle = useOriginalTitle,
+                    fallbackTrack = track
+                )
+            }
+            if (updatedEntity != null) {
+                scannedTracks.value = scannedTracks.value.map { item ->
+                    if (item.contentUri == track.contentUri) {
+                        item.copy(
+                            title = updatedEntity.displayTitle,
+                            artist = updatedEntity.displayArtist,
+                            displayTitle = updatedEntity.displayTitle,
+                            displayArtist = updatedEntity.displayArtist,
+                            useOriginalTitle = updatedEntity.useOriginalTitle
+                        )
+                    } else {
+                        item
+                    }
+                }
+                val updatedTrack = track.copy(
+                    title = updatedEntity.displayTitle,
+                    artist = updatedEntity.displayArtist,
+                    displayTitle = updatedEntity.displayTitle,
+                    displayArtist = updatedEntity.displayArtist,
+                    useOriginalTitle = updatedEntity.useOriginalTitle
+                )
+                playbackController.syncTrackMetadata(mapOf(track.contentUri to updatedTrack))
+            }
+        }
+    }
+
     fun clearListeningHistory() {
         viewModelScope.launch(Dispatchers.IO) {
             repository.clearListeningHistory()
@@ -1129,13 +1556,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // Section 10a: "Remove from library" (persistent Room hidden flag, instant, Undo snackbar)
+    // Section 10a: "Remove from library" (optimistic instant UI + background Room/DataStore write)
     fun removeTracksFromLibrary(tracks: List<AudioTrack>) {
         if (tracks.isEmpty()) return
         val uris = tracks.map { it.contentUri }
         val uriSet = uris.toSet()
         clearSelection()
-        viewModelScope.launch {
+        optimisticHiddenUris.update { it + uriSet }
+        playbackController.removeTracksByUris(uriSet)
+        showSnackbar(
+            text = "Removed from library",
+            actionLabel = "Undo",
+            onAction = {
+                optimisticHiddenUris.update { it - uriSet }
+                viewModelScope.launch(Dispatchers.IO) {
+                    repository.unhideTracks(uris)
+                }
+            }
+        )
+        viewModelScope.launch(Dispatchers.IO) {
             val hiddenEntities = tracks.map { track ->
                 HiddenTrackEntity(
                     trackUri = track.contentUri,
@@ -1145,31 +1584,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             repository.hideTracks(hiddenEntities)
-            playbackController.removeTracksByUris(uriSet)
             prefsRepo.removeUrisFromSavedSession(uriSet)
-            showSnackbar(
-                text = "Removed from library",
-                actionLabel = "Undo",
-                onAction = {
-                    viewModelScope.launch {
-                        repository.unhideTracks(uris)
-                    }
-                }
-            )
+            optimisticHiddenUris.update { it - uriSet }
         }
     }
 
     fun restoreHiddenTrack(trackUri: String) {
-        viewModelScope.launch {
+        optimisticHiddenUris.update { it - trackUri }
+        showSnackbar("Restored to library")
+        viewModelScope.launch(Dispatchers.IO) {
             repository.unhideTracks(listOf(trackUri))
-            showSnackbar("Restored to library")
         }
     }
 
     fun restoreAllHiddenTracks() {
-        viewModelScope.launch {
+        optimisticHiddenUris.value = emptySet()
+        showSnackbar("Restored all hidden songs")
+        viewModelScope.launch(Dispatchers.IO) {
             repository.restoreAllHiddenTracks()
-            showSnackbar("Restored all hidden songs")
         }
     }
 
@@ -1185,7 +1617,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun beginDeviceDelete(tracks: List<AudioTrack>): DeleteRequestResult {
         _pendingDeleteTracks.value = emptyList()
-        return deleteCoordinator.beginDeviceDelete(tracks)
+        val freshTracks = tracks.filter { it.contentUri !in inFlightDeleteUris }
+        if (freshTracks.isEmpty()) return DeleteRequestResult.Cancelled
+        freshTracks.forEach { inFlightDeleteUris.add(it.contentUri) }
+        val result = deleteCoordinator.beginDeviceDelete(freshTracks)
+        if (result is DeleteRequestResult.Cancelled || result is DeleteRequestResult.Failed) {
+            freshTracks.forEach { inFlightDeleteUris.remove(it.contentUri) }
+        }
+        return result
     }
 
     fun onDeviceDeleteIntentResult(
@@ -1194,7 +1633,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         mode: DeletePromptMode,
         remainingTracks: List<AudioTrack> = emptyList()
     ): DeleteRequestResult {
-        return deleteCoordinator.onIntentSenderResult(resultCode, tracks, mode, remainingTracks)
+        val result = deleteCoordinator.onIntentSenderResult(resultCode, tracks, mode, remainingTracks)
+        if (result is DeleteRequestResult.Cancelled || result is DeleteRequestResult.Failed) {
+            tracks.forEach { inFlightDeleteUris.remove(it.contentUri) }
+            remainingTracks.forEach { inFlightDeleteUris.remove(it.contentUri) }
+        }
+        return result
     }
 
     fun commitDeletedTracks(
@@ -1202,6 +1646,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         canUndoTrash: Boolean,
         failedTrack: AudioTrack? = null
     ) {
+        deletedTracks.forEach { inFlightDeleteUris.remove(it.contentUri) }
+        failedTrack?.let { inFlightDeleteUris.remove(it.contentUri) }
         if (deletedTracks.isEmpty()) {
             if (failedTrack != null) {
                 onDeviceDeleteFailed(failedTrack.title)
@@ -1252,10 +1698,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onDeviceDeleteCancelled() {
+        inFlightDeleteUris.clear()
         // Spec Section 10: Cancelled request -> nothing changes, no error.
     }
 
     fun onDeviceDeleteFailed(title: String) {
+        inFlightDeleteUris.clear()
         showSnackbar("Couldn't delete $title")
     }
 
@@ -1340,85 +1788,111 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleFavorite(track: AudioTrack) {
-        viewModelScope.launch {
-            if (preferences.value.showDuplicatesOnce) {
-                val groupCopies = libraryState.value.copiesForTrack(track)
-                if (track.isFavorite) {
-                    groupCopies.forEach { copy ->
-                        repository.toggleFavorite(copy.contentUri, currentlyFavorite = true)
-                    }
+        val targetFav = !track.isFavorite
+        val dedup = preferences.value.showDuplicatesOnce
+        val groupCopies = if (dedup) libraryState.value.copiesForTrack(track) else listOf(track)
+        val affectedUris = if (dedup && track.isFavorite) {
+            groupCopies.map { it.contentUri }
+        } else {
+            listOf(track.contentUri)
+        }
+        // Optimistic immediate heart update on frame 0 without waiting for SQLite commit
+        optimisticFavoriteOverrides.update { current ->
+            val next = current.toMutableMap()
+            affectedUris.forEach { uri -> next[uri] = targetFav }
+            next
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                if (dedup && track.isFavorite && groupCopies.size > 1) {
+                    repository.setFavoritesBatch(
+                        trackUris = groupCopies.map { it.contentUri },
+                        makeFavorite = false
+                    )
                 } else {
-                    repository.toggleFavorite(track.contentUri, currentlyFavorite = false)
+                    repository.toggleFavorite(track.contentUri, track.isFavorite)
                 }
-            } else {
-                repository.toggleFavorite(track.contentUri, track.isFavorite)
+            } finally {
+                optimisticFavoriteOverrides.update { current ->
+                    val next = current.toMutableMap()
+                    affectedUris.forEach { uri ->
+                        if (next[uri] == targetFav) next.remove(uri)
+                    }
+                    next
+                }
             }
         }
     }
 
     fun createPlaylist(name: String) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             val id = repository.createPlaylist(name)
             if (id > 0) {
-                showSnackbar("Created playlist \"$name\"")
+                withContext(Dispatchers.Main.immediate) {
+                    showSnackbar("Created playlist \"$name\"")
+                }
             }
         }
     }
 
     fun renamePlaylist(playlistId: Long, newName: String) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             repository.renamePlaylist(playlistId, newName)
         }
     }
 
     fun deletePlaylistWithUndo(playlistId: Long) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             val snapshot = repository.deletePlaylistWithSnapshot(playlistId) ?: return@launch
-            showSnackbar(
-                text = "Deleted playlist \"${snapshot.playlist.name}\"",
-                actionLabel = "Undo",
-                onAction = {
-                    viewModelScope.launch {
-                        repository.restorePlaylist(snapshot)
+            withContext(Dispatchers.Main.immediate) {
+                showSnackbar(
+                    text = "Deleted playlist \"${snapshot.playlist.name}\"",
+                    actionLabel = "Undo",
+                    onAction = {
+                        viewModelScope.launch(Dispatchers.IO) {
+                            repository.restorePlaylist(snapshot)
+                        }
                     }
-                }
-            )
+                )
+            }
         }
     }
 
     fun addTrackToPlaylist(playlistId: Long, playlistName: String, track: AudioTrack) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             val added = repository.addTrackToPlaylist(playlistId, track.contentUri)
-            showSnackbar(if (added) "Added to \"$playlistName\"" else "Already in \"$playlistName\"")
+            withContext(Dispatchers.Main.immediate) {
+                showSnackbar(if (added) "Added to \"$playlistName\"" else "Already in \"$playlistName\"")
+            }
         }
     }
 
     fun addTracksToPlaylist(playlistId: Long, playlistName: String, tracks: List<AudioTrack>) {
         if (tracks.isEmpty()) return
         clearSelection()
-        viewModelScope.launch {
-            var addedCount = 0
-            tracks.forEach { track ->
-                if (repository.addTrackToPlaylist(playlistId, track.contentUri)) {
-                    addedCount++
+        viewModelScope.launch(Dispatchers.IO) {
+            val addedCount = repository.addTracksToPlaylist(
+                playlistId = playlistId,
+                trackUris = tracks.map { it.contentUri }
+            )
+            withContext(Dispatchers.Main.immediate) {
+                if (addedCount > 0) {
+                    showSnackbar("Added $addedCount ${if (addedCount == 1) "song" else "songs"} to \"$playlistName\"")
+                } else {
+                    showSnackbar("Already in \"$playlistName\"")
                 }
-            }
-            if (addedCount > 0) {
-                showSnackbar("Added $addedCount ${if (addedCount == 1) "song" else "songs"} to \"$playlistName\"")
-            } else {
-                showSnackbar("Already in \"$playlistName\"")
             }
         }
     }
 
     fun removeTrackFromPlaylist(playlistId: Long, trackUri: String) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             repository.removeTrackFromPlaylist(playlistId, trackUri)
         }
     }
 
     fun reorderPlaylistTracks(playlistId: Long, orderedTrackUris: List<String>) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             repository.reorderPlaylistTracks(playlistId, orderedTrackUris)
         }
     }
@@ -1470,7 +1944,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun persistEqState() {
         val s = AudioEffectManager.state.value
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             prefsRepo.saveEqState(
                 enabled = s.isEnabled,
                 presetName = s.activePresetName,
@@ -1483,6 +1957,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        nextTrackPreloadJob?.cancel()
+        refreshLibraryJob?.cancel()
+        if (downloadManagerCreated) {
+            downloadManager.close()
+        }
         playbackController.release()
         super.onCleared()
     }

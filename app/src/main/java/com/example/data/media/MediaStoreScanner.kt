@@ -8,12 +8,15 @@ import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.Stable
 import com.example.data.local.ImportedTrackEntity
 import com.example.data.local.SongEntity
 import com.example.data.model.AudioTrack
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
+@Immutable
 data class ScanResult(
     val tracks: List<AudioTrack>,
     val songEntities: List<SongEntity> = emptyList(),
@@ -21,7 +24,10 @@ data class ScanResult(
     val excludedUris: Set<String> = emptySet()
 )
 
-class MediaStoreScanner(private val context: Context) {
+@Stable
+class MediaStoreScanner(context: Context) {
+
+    private val appContext: Context = context.applicationContext ?: context
 
     private data class RawMediaRow(
         val id: Long,
@@ -88,7 +94,7 @@ class MediaStoreScanner(private val context: Context) {
         val sortOrder = "${MediaStore.Audio.Media.DATE_ADDED} DESC"
 
         runCatching {
-            context.contentResolver.query(
+            appContext.contentResolver.query(
                 collection,
                 projection,
                 selection,
@@ -127,16 +133,17 @@ class MediaStoreScanner(private val context: Context) {
                 val albumArtBase = Uri.parse("content://media/external/audio/albumart")
 
                 while (cursor.moveToNext()) {
-                    val id = cursor.getLong(idCol)
-                    val sizeBytes = cursor.getLong(sizeCol)
-                    val durationMs = cursor.getLong(durationCol)
-                    val mime = cursor.getString(mimeCol) ?: "audio/mpeg"
-                    val displayName = cursor.getString(displayCol) ?: ""
+                    runCatching {
+                        val id = cursor.getLong(idCol)
+                        val sizeBytes = cursor.getLong(sizeCol)
+                        val durationMs = cursor.getLong(durationCol).coerceAtLeast(0L)
+                        val mime = cursor.getString(mimeCol) ?: "audio/mpeg"
+                        val displayName = cursor.getString(displayCol) ?: ""
 
-                    if (sizeBytes <= 0L) continue
-                    if (hideMessagingAudio && durationMs in 1L..2999L && !displayName.endsWith(".mp3", ignoreCase = true)) {
-                        continue
-                    }
+                        if (sizeBytes <= 0L) return@runCatching
+                        if (hideMessagingAudio && durationMs in 1L..2999L && !displayName.endsWith(".mp3", ignoreCase = true)) {
+                            return@runCatching
+                        }
 
                     val rawTitle = cursor.getString(titleCol).orEmpty().trim().ifEmpty {
                         displayName.ifEmpty { "Unknown track" }
@@ -195,7 +202,7 @@ class MediaStoreScanner(private val context: Context) {
                     )
                     if (isExcluded) {
                         excludedUris.add(contentUri)
-                        continue
+                        return@runCatching
                     }
 
                     val albumId = cursor.getLong(albumIdCol)
@@ -220,6 +227,7 @@ class MediaStoreScanner(private val context: Context) {
                         )
                     )
                     onProgressCount?.invoke(rawRows.size)
+                    }
                 }
             }
         }
@@ -298,7 +306,7 @@ class MediaStoreScanner(private val context: Context) {
     suspend fun extractSafTrack(uri: Uri): Pair<ImportedTrackEntity, SongEntity>? = withContext(Dispatchers.IO) {
         runCatching {
             try {
-                context.contentResolver.takePersistableUriPermission(
+                appContext.contentResolver.takePersistableUriPermission(
                     uri,
                     Intent.FLAG_GRANT_READ_URI_PERMISSION
                 )
@@ -308,7 +316,7 @@ class MediaStoreScanner(private val context: Context) {
 
             var displayName = "Imported Track"
             var sizeBytes = 0L
-            context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+            appContext.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
                 if (cursor.moveToFirst()) {
                     val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                     val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
@@ -317,13 +325,17 @@ class MediaStoreScanner(private val context: Context) {
                 }
             }
 
+            if (sizeBytes < 0L || sizeBytes > 500L * 1024L * 1024L) {
+                return@runCatching null
+            }
+
             val retriever = MediaMetadataRetriever()
             var rawTitle = displayName
             var rawArtist = ""
             var album = "Imported Audio"
             var durationMs = 0L
             try {
-                retriever.setDataSource(context, uri)
+                retriever.setDataSource(appContext, uri)
                 retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
                     ?.takeIf { it.isNotBlank() }?.let { rawTitle = it }
                 retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
@@ -333,9 +345,14 @@ class MediaStoreScanner(private val context: Context) {
                     ?.takeIf { it.isNotBlank() && !it.equals("<unknown>", ignoreCase = true) }
                     ?.let { album = it }
                 retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                    ?.toLongOrNull()?.let { durationMs = it }
+                    ?.toLongOrNull()?.coerceAtLeast(0L)?.let { durationMs = it }
+            } catch (_: Throwable) {
+                if (sizeBytes <= 0L) return@runCatching null
             } finally {
                 runCatching { retriever.release() }
+            }
+            if (sizeBytes <= 0L && durationMs <= 0L) {
+                return@runCatching null
             }
 
             val parsed = TrackMetadataParser.parse(
@@ -344,7 +361,7 @@ class MediaStoreScanner(private val context: Context) {
                 album = album,
                 folderName = "Imported"
             )
-            val mime = context.contentResolver.getType(uri) ?: "audio/mpeg"
+            val mime = appContext.contentResolver.getType(uri) ?: "audio/mpeg"
             val nowMs = System.currentTimeMillis()
             val imported = ImportedTrackEntity(
                 trackUri = uri.toString(),

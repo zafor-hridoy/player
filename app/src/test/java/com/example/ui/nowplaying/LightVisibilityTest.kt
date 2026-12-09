@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.unit.dp
 import androidx.media3.common.Player
@@ -163,6 +164,47 @@ class LightVisibilityTest {
         assertEquals(0.45f, computeHaloBarAlpha(effectiveValue = 1f, isDark = false), 1e-4f)
         assertEquals(0.30f, computeEncoreRingSpawnAlpha(strength = 0.6f, isDark = false), 1e-4f)
         assertEquals(0.40f, computeEncoreRingSpawnAlpha(strength = 1.0f, isDark = false), 1e-4f)
+    }
+
+    @Test
+    fun `orbit comet tail ramps from normal opacity 0_75 light and 0_70 dark to 1_0 at dot with at least 3 to 1 dark contrast`() {
+        for (accent in testAccents) {
+            val lightStyle = BeatVisualColorMath.resolveThemeStyle(isDark = false, songAccent = accent)
+            val lightColors = resolveOrbitRingColors(lightStyle)
+            assertEquals(0.75f, lightColors.normalTraceAlpha, 1e-4f)
+            assertEquals(
+                0.75f,
+                computeCometTailSliceAlpha(0, ORBIT_COMET_STEPS, normalAlpha = lightColors.normalTraceAlpha),
+                1e-4f
+            )
+            assertEquals(
+                1.0f,
+                computeCometTailSliceAlpha(ORBIT_COMET_STEPS - 1, ORBIT_COMET_STEPS, normalAlpha = lightColors.normalTraceAlpha),
+                1e-4f
+            )
+
+            val darkStyle = BeatVisualColorMath.resolveThemeStyle(isDark = true, songAccent = accent)
+            val darkColors = resolveOrbitRingColors(darkStyle)
+            assertEquals(0.70f, darkColors.normalTraceAlpha, 1e-4f)
+            assertEquals(
+                0.70f,
+                computeCometTailSliceAlpha(0, ORBIT_COMET_STEPS, normalAlpha = darkColors.normalTraceAlpha),
+                1e-4f
+            )
+            assertEquals(
+                1.0f,
+                computeCometTailSliceAlpha(ORBIT_COMET_STEPS - 1, ORBIT_COMET_STEPS, normalAlpha = darkColors.normalTraceAlpha),
+                1e-4f
+            )
+
+            val compositedDarkTrace = darkColors.traceColor
+                .copy(alpha = darkColors.normalTraceAlpha)
+                .compositeOver(DarkTokens.canvas)
+            org.junit.Assert.assertTrue(
+                "Dark trace at ${darkColors.normalTraceAlpha} opacity must have >= 3:1 contrast against DarkTokens.canvas",
+                com.example.ui.theme.NowPlayingColorMath.contrastRatio(compositedDarkTrace, DarkTokens.canvas) >= 3.0f
+            )
+        }
     }
 }
 

@@ -8,11 +8,12 @@ import android.os.Handler
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
+import android.net.http.SslError
 import android.webkit.CookieManager
-import android.webkit.JavascriptInterface
 import android.webkit.JsPromptResult
 import android.webkit.JsResult
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -116,6 +117,7 @@ import com.example.data.media.AlbumArtCache
 import com.example.data.model.DownloadStatus
 import com.example.data.model.DownloadTask
 import com.example.downloader.DownloadCaptureManager
+import com.example.downloader.DownloadSecurity
 import com.example.ui.components.PulseBadgeChip
 import com.example.ui.components.PulseSmallInfoLine
 import com.example.ui.theme.LocalReducedMotion
@@ -169,25 +171,73 @@ private val BLOB_AND_OPEN_HOOK_JS = """
 (function() {
   if (window.__pulseHooksInstalled) return;
   window.__pulseHooksInstalled = true;
+  window.__pulseState = window.__pulseState || {};
+  window.__pulseBlobSourceUrls = {};
+  window.__pulseLastAudioUrl = '';
+
+  function looksLikeAudio(url, ct) {
+    var u = (url || '').toLowerCase();
+    var c = (ct || '').toLowerCase();
+    return c.indexOf('audio/') === 0 ||
+      c.indexOf('application/octet-stream') === 0 ||
+      u.indexOf('.mp3') >= 0 || u.indexOf('.m4a') >= 0 ||
+      u.indexOf('.ogg') >= 0 || u.indexOf('.flac') >= 0 ||
+      u.indexOf('.wav') >= 0 || u.indexOf('mime=audio') >= 0;
+  }
 
   window.open = function(url) {
     try {
-      if (url && typeof url === 'string' && url.indexOf('http') === 0) {
-        if (window.PulseExtractorBridge) {
-          window.PulseExtractorBridge.onPossibleDownloadUrl(url);
-        }
+      if (url && typeof url === 'string' && (url.indexOf('http://') === 0 || url.indexOf('https://') === 0)) {
+        window.__pulseState.possibleUrl = url;
       }
     } catch (e) {}
     return null;
   };
 
+  if (typeof window.fetch === 'function') {
+    var origFetch = window.fetch;
+    window.fetch = function(input) {
+      var reqUrl = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
+      return origFetch.apply(this, arguments).then(function(resp) {
+        try {
+          var finalUrl = (resp && resp.url) ? resp.url : reqUrl;
+          var ct = (resp && resp.headers && resp.headers.get) ? (resp.headers.get('content-type') || '') : '';
+          if (finalUrl && (finalUrl.indexOf('http://') === 0 || finalUrl.indexOf('https://') === 0) && looksLikeAudio(finalUrl, ct)) {
+            window.__pulseLastAudioUrl = finalUrl;
+          }
+        } catch (e) {}
+        return resp;
+      });
+    };
+  }
+
+  if (window.XMLHttpRequest) {
+    var origOpen = XMLHttpRequest.prototype.open;
+    var origSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function(method, url) {
+      this.__pulseReqUrl = (typeof url === 'string') ? url : '';
+      return origOpen.apply(this, arguments);
+    };
+    XMLHttpRequest.prototype.send = function() {
+      this.addEventListener('load', function() {
+        try {
+          var finalUrl = this.responseURL || this.__pulseReqUrl || '';
+          var ct = this.getResponseHeader ? (this.getResponseHeader('content-type') || '') : '';
+          if (finalUrl && (finalUrl.indexOf('http://') === 0 || finalUrl.indexOf('https://') === 0) && looksLikeAudio(finalUrl, ct)) {
+            window.__pulseLastAudioUrl = finalUrl;
+          }
+        } catch (e) {}
+      });
+      return origSend.apply(this, arguments);
+    };
+  }
+
   var origCreateObjectURL = URL.createObjectURL;
-  window.__pulseBlobUrls = {};
   URL.createObjectURL = function(blob) {
     var blobUrl = origCreateObjectURL.apply(this, arguments);
     try {
-      if (blob && blob.size && blob.size > 0) {
-        window.__pulseBlobUrls[blobUrl] = blob;
+      if (window.__pulseLastAudioUrl) {
+        window.__pulseBlobSourceUrls[blobUrl] = window.__pulseLastAudioUrl;
       }
     } catch (e) {}
     return blobUrl;
@@ -197,23 +247,14 @@ private val BLOB_AND_OPEN_HOOK_JS = """
     var el = ev.target ? ev.target.closest('a') : null;
     if (!el) return;
     var href = el.getAttribute('href') || '';
-    if (href.indexOf('blob:') === 0 && window.__pulseBlobUrls[href]) {
+    if (href.indexOf('blob:') === 0) {
       ev.preventDefault();
-      var blob = window.__pulseBlobUrls[href];
-      if (blob.size > 25 * 1024 * 1024) {
-        if (window.PulseExtractorBridge) {
-          window.PulseExtractorBridge.onPortalError('Audio file too large for in-browser blob capture.');
-        }
-        return;
+      var sourceUrl = window.__pulseBlobSourceUrls[href] || window.__pulseLastAudioUrl || '';
+      if (sourceUrl && (sourceUrl.indexOf('http://') === 0 || sourceUrl.indexOf('https://') === 0)) {
+        window.__pulseState.directUrl = sourceUrl;
+      } else {
+        window.__pulseState.error = 'Could not resolve a direct audio download URL.';
       }
-      var name = el.getAttribute('download') || 'Encorde_Track.mp3';
-      var reader = new FileReader();
-      reader.onloadend = function() {
-        if (window.PulseExtractorBridge && reader.result) {
-          window.PulseExtractorBridge.onBlobCaptured(reader.result, name, blob.type || 'audio/mpeg');
-        }
-      };
-      reader.readAsDataURL(blob);
     }
   }, true);
 
@@ -221,15 +262,39 @@ private val BLOB_AND_OPEN_HOOK_JS = """
   HTMLAnchorElement.prototype.click = function() {
     try {
       var href = this.href || '';
-      if (href.indexOf('http') === 0 && (this.hasAttribute('download') || href.indexOf('.mp3') >= 0)) {
-        if (window.PulseExtractorBridge) {
-          window.PulseExtractorBridge.onDirectDownloadUrl(href);
+      if ((href.indexOf('http://') === 0 || href.indexOf('https://') === 0) &&
+          (this.hasAttribute('download') || href.indexOf('.mp3') >= 0)) {
+        window.__pulseState.directUrl = href;
+        return;
+      }
+      if (href.indexOf('blob:') === 0) {
+        var sourceUrl = window.__pulseBlobSourceUrls[href] || window.__pulseLastAudioUrl || '';
+        if (sourceUrl && (sourceUrl.indexOf('http://') === 0 || sourceUrl.indexOf('https://') === 0)) {
+          window.__pulseState.directUrl = sourceUrl;
           return;
         }
       }
     } catch (e) {}
     return origAnchorClick.apply(this, arguments);
   };
+})();
+""".trimIndent()
+
+private val POLL_PORTAL_STATE_JS = """
+(function() {
+  var s = window.__pulseState || {};
+  var out = {
+    stage: s.stage || '',
+    detail: s.detail || '',
+    title: s.title || '',
+    error: s.error || '',
+    directUrl: s.directUrl || '',
+    possibleUrl: s.possibleUrl || ''
+  };
+  s.error = '';
+  s.directUrl = '';
+  s.possibleUrl = '';
+  return JSON.stringify(out);
 })();
 """.trimIndent()
 
@@ -392,6 +457,7 @@ fun PortalDownloaderScreen(
         val js = """
             (function() {
               if (window.__pulseTimer) clearInterval(window.__pulseTimer);
+              window.__pulseState = window.__pulseState || {};
               var targetUrl = $quotedUrl;
               var submitted = false;
               var downloadClicked = false;
@@ -417,9 +483,7 @@ fun PortalDownloaderScreen(
                   var errMsg = (errNode.innerText || errNode.textContent || '').trim();
                   if (errMsg.length > 0) {
                     clearInterval(window.__pulseTimer);
-                    if (window.PulseExtractorBridge) {
-                      window.PulseExtractorBridge.onPortalError('Y2Mate error: ' + errMsg);
-                    }
+                    window.__pulseState.error = 'Converter error: ' + errMsg;
                     return;
                   }
                 }
@@ -428,15 +492,15 @@ fun PortalDownloaderScreen(
                 if (titleNode) {
                   var rawT = (titleNode.innerText || titleNode.textContent || '').trim();
                   if (rawT.length > 2 && rawT.toLowerCase().indexOf('paste your youtube link') < 0) {
-                    if (window.PulseExtractorBridge) window.PulseExtractorBridge.onTitleExtracted(rawT);
+                    window.__pulseState.title = rawT;
                   }
                 }
 
                 var progNode = document.querySelector('.form__input--progress');
                 if (progNode && isVisible(progNode)) {
                   var progTxt = (progNode.innerText || progNode.textContent || '').trim();
-                  if (progTxt && window.PulseExtractorBridge) {
-                    window.PulseExtractorBridge.onStageDetail(progTxt);
+                  if (progTxt) {
+                    window.__pulseState.detail = progTxt;
                   }
                 }
 
@@ -445,15 +509,15 @@ fun PortalDownloaderScreen(
                   if (!dlBtn.disabled && !dlBtn.hasAttribute('disabled') && !downloadClicked) {
                     downloadClicked = true;
                     clearInterval(window.__pulseTimer);
-                    if (window.PulseExtractorBridge) window.PulseExtractorBridge.onStage('DOWNLOADING');
+                    window.__pulseState.stage = 'DOWNLOADING';
                     var resolvedHref = dlBtn.href || '';
-                    if (resolvedHref && resolvedHref.indexOf('http') === 0 && !dlBtn.onclick && dlBtn.tagName === 'A') {
-                      window.PulseExtractorBridge.onDirectDownloadUrl(resolvedHref);
+                    if (resolvedHref && (resolvedHref.indexOf('http://') === 0 || resolvedHref.indexOf('https://') === 0) && !dlBtn.onclick && dlBtn.tagName === 'A') {
+                      window.__pulseState.directUrl = resolvedHref;
                     } else {
                       dlBtn.click();
                     }
-                  } else if (window.PulseExtractorBridge && !downloadClicked) {
-                    window.PulseExtractorBridge.onStage('CONVERTING');
+                  } else if (!downloadClicked) {
+                    window.__pulseState.stage = 'CONVERTING';
                   }
                   return;
                 }
@@ -480,7 +544,7 @@ fun PortalDownloaderScreen(
                     var submitBtn = document.querySelector('form button[type="submit"], button[type="submit"]');
                     if (submitBtn) {
                       submitted = true;
-                      if (window.PulseExtractorBridge) window.PulseExtractorBridge.onStage('ANALYZING');
+                      window.__pulseState.stage = 'ANALYZING';
                       setTimeout(function() {
                         try { submitBtn.click(); } catch (e) {}
                       }, 350);
@@ -494,15 +558,14 @@ fun PortalDownloaderScreen(
     }
 
     fun startMp3Download() {
-        val clean = linkInput.trim()
-        if (clean.isEmpty()) {
-            stageError = "Paste a YouTube or direct audio URL first."
-            buttonState = DownloadButtonState.ERROR
-            return
+        val normalizedUrl = when (val validated = DownloadSecurity.normalizeUserDownloadInput(linkInput)) {
+            is DownloadSecurity.UrlValidationResult.Valid -> validated.url.toString()
+            is DownloadSecurity.UrlValidationResult.Invalid -> {
+                stageError = validated.reason
+                buttonState = DownloadButtonState.ERROR
+                return
+            }
         }
-        val normalizedUrl = if (!clean.startsWith("http://") && !clean.startsWith("https://")) {
-            "https://$clean"
-        } else clean
 
         stageError = null
         stageDetail = null
@@ -556,6 +619,14 @@ fun PortalDownloaderScreen(
         isExplicitDownload: Boolean = true
     ) {
         if (capturedForSession) return
+        if (!DownloadSecurity.isSafeHttpUrl(targetUrl)) {
+            if (isExplicitDownload) {
+                stage = ExtractionStage.IDLE
+                stageError = "Blocked unsafe download URL."
+                buttonState = DownloadButtonState.ERROR
+            }
+            return
+        }
         if (isExplicitDownload) {
             capturedForSession = true
             stage = ExtractionStage.DOWNLOADING
@@ -567,11 +638,102 @@ fun PortalDownloaderScreen(
             userAgent = ua,
             contentDisposition = disp,
             mimeType = mime,
-            refererUrl = referer,
+            refererUrl = referer?.takeIf { DownloadSecurity.isSafeHttpUrl(it) },
             preferredTitle = extractedSongTitle,
             youtubeVideoId = activeYoutubeId,
             isExplicitDownload = isExplicitDownload
         )
+    }
+
+    // Safe polling via evaluateJavascript callback (no JS bridge exposed to web content)
+    LaunchedEffect(isWebViewMounted, stage, showVerificationView, activeMirrorIndex) {
+        while (isWebViewMounted &&
+            (stage == ExtractionStage.CONNECTING ||
+                stage == ExtractionStage.ANALYZING ||
+                stage == ExtractionStage.CONVERTING ||
+                showVerificationView)
+        ) {
+            delay(350L)
+            val wv = headlessWebView ?: continue
+            wv.evaluateJavascript(POLL_PORTAL_STATE_JS) { raw ->
+                if (raw.isNullOrBlank() || raw == "null") return@evaluateJavascript
+                val jsonText = runCatching {
+                    // evaluateJavascript returns a JSON-encoded string literal when the JS returns a string
+                    JSONObject("{\"v\":$raw}").optString("v", "")
+                }.getOrDefault("")
+                if (jsonText.isBlank()) return@evaluateJavascript
+                val obj = runCatching { JSONObject(jsonText) }.getOrNull() ?: return@evaluateJavascript
+
+                val reportedStage = obj.optString("stage")
+                if (reportedStage.isNotBlank()) {
+                    stage = when (reportedStage) {
+                        "ANALYZING" -> ExtractionStage.ANALYZING
+                        "CONVERTING" -> ExtractionStage.CONVERTING
+                        "DOWNLOADING" -> ExtractionStage.DOWNLOADING
+                        else -> stage
+                    }
+                }
+                val detail = obj.optString("detail").trim()
+                if (detail.isNotBlank()) {
+                    stageDetail = detail.replaceFirstChar { it.uppercase() }
+                }
+                val title = obj.optString("title").trim()
+                if (title.isNotBlank()) {
+                    extractedSongTitle = title
+                }
+                val errText = obj.optString("error").trim()
+                if (errText.isNotBlank()) {
+                    val pendingUrl = activeConversionUrl
+                    val nextMirror = activeMirrorIndex + 1
+                    if (nextMirror < PORTAL_ENDPOINTS.size &&
+                        pendingUrl != null &&
+                        !capturedForSession &&
+                        !showVerificationView
+                    ) {
+                        activeMirrorIndex = nextMirror
+                        automationInjectedForMirror = -1
+                        stage = ExtractionStage.CONNECTING
+                        stageDetail = "Switching mirror (${nextMirror + 1}/${PORTAL_ENDPOINTS.size})"
+                        stageError = null
+                        wv.stopLoading()
+                        wv.loadUrl(PORTAL_ENDPOINTS[nextMirror])
+                    } else {
+                        stage = ExtractionStage.IDLE
+                        stageDetail = null
+                        stageError = errText
+                        buttonState = DownloadButtonState.ERROR
+                    }
+                }
+                val directUrl = obj.optString("directUrl").trim()
+                if (directUrl.isNotBlank()) {
+                    enqueueCapturedUrl(
+                        targetUrl = directUrl,
+                        ua = wv.settings.userAgentString,
+                        disp = null,
+                        mime = null,
+                        referer = wv.url
+                    )
+                }
+                val possibleUrl = obj.optString("possibleUrl").trim()
+                if (possibleUrl.isNotBlank() && !capturedForSession && DownloadSecurity.isSafeHttpUrl(possibleUrl)) {
+                    val lower = possibleUrl.lowercase()
+                    val host = runCatching { android.net.Uri.parse(possibleUrl).host?.lowercase().orEmpty() }.getOrDefault("")
+                    val directAudio = isDirectAudioUrl(lower)
+                    if (BLOCKED_AD_HOSTS.none { host == it || host.endsWith(".$it") } &&
+                        (directAudio || lower.contains("download") || lower.contains("get.php") || lower.contains("token="))
+                    ) {
+                        enqueueCapturedUrl(
+                            targetUrl = possibleUrl,
+                            ua = wv.settings.userAgentString,
+                            disp = null,
+                            mime = null,
+                            referer = wv.url,
+                            isExplicitDownload = directAudio
+                        )
+                    }
+                }
+            }
+        }
     }
 
     // Compute live determinate progress percentage for the morphing Download button
@@ -626,9 +788,10 @@ fun PortalDownloaderScreen(
                                 setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
                             }
                             CookieManager.getInstance().setAcceptCookie(true)
-                            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                            CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
 
                             settings.apply {
+                                // JS is required solely for converter portal DOM rendering; no JS bridge is registered.
                                 javaScriptEnabled = true
                                 domStorageEnabled = true
                                 cacheMode = WebSettings.LOAD_DEFAULT
@@ -637,9 +800,11 @@ fun PortalDownloaderScreen(
                                 mediaPlaybackRequiresUserGesture = true
                                 loadsImagesAutomatically = showVerificationView
                                 blockNetworkImage = !showVerificationView
-                                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                                 allowFileAccess = false
                                 allowContentAccess = false
+                                allowFileAccessFromFileURLs = false
+                                allowUniversalAccessFromFileURLs = false
                                 setGeolocationEnabled(false)
                                 val cleanUa = userAgentString
                                     .orEmpty()
@@ -647,7 +812,7 @@ fun PortalDownloaderScreen(
                                     .replace(Regex("""Version/\d+\.\d+\s+"""), "")
                                 if (cleanUa.isNotBlank()) userAgentString = cleanUa
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                    safeBrowsingEnabled = false
+                                    safeBrowsingEnabled = true
                                 }
                             }
 
@@ -684,119 +849,6 @@ fun PortalDownloaderScreen(
                                 }
                             }
 
-                            addJavascriptInterface(
-                                object {
-                                    @JavascriptInterface
-                                    fun onStage(stageName: String) {
-                                        post {
-                                            stage = when (stageName) {
-                                                "ANALYZING" -> ExtractionStage.ANALYZING
-                                                "CONVERTING" -> ExtractionStage.CONVERTING
-                                                "DOWNLOADING" -> ExtractionStage.DOWNLOADING
-                                                else -> stage
-                                            }
-                                        }
-                                    }
-
-                                    @JavascriptInterface
-                                    fun onStageDetail(detail: String) {
-                                        post {
-                                            if (detail.isNotBlank()) {
-                                                stageDetail = detail.trim().replaceFirstChar { it.uppercase() }
-                                            }
-                                        }
-                                    }
-
-                                    @JavascriptInterface
-                                    fun onPortalError(errorText: String) {
-                                        post {
-                                            val pendingUrl = activeConversionUrl
-                                            val nextMirror = activeMirrorIndex + 1
-                                            if (nextMirror < PORTAL_ENDPOINTS.size &&
-                                                pendingUrl != null &&
-                                                !capturedForSession &&
-                                                !showVerificationView
-                                            ) {
-                                                activeMirrorIndex = nextMirror
-                                                automationInjectedForMirror = -1
-                                                stage = ExtractionStage.CONNECTING
-                                                stageDetail = "Switching mirror (${nextMirror + 1}/${PORTAL_ENDPOINTS.size})"
-                                                stageError = null
-                                                stopLoading()
-                                                loadUrl(PORTAL_ENDPOINTS[nextMirror])
-                                            } else {
-                                                stage = ExtractionStage.IDLE
-                                                stageDetail = null
-                                                stageError = errorText
-                                                buttonState = DownloadButtonState.ERROR
-                                            }
-                                        }
-                                    }
-
-                                    @JavascriptInterface
-                                    fun onTitleExtracted(title: String) {
-                                        post {
-                                            if (title.isNotBlank()) {
-                                                extractedSongTitle = title.trim()
-                                            }
-                                        }
-                                    }
-
-                                    @JavascriptInterface
-                                    fun onDirectDownloadUrl(downloadUrl: String) {
-                                        post {
-                                            enqueueCapturedUrl(
-                                                targetUrl = downloadUrl,
-                                                ua = settings.userAgentString,
-                                                disp = null,
-                                                mime = null,
-                                                referer = url
-                                            )
-                                        }
-                                    }
-
-                                    @JavascriptInterface
-                                    fun onPossibleDownloadUrl(candidateUrl: String) {
-                                        post {
-                                            if (capturedForSession) return@post
-                                            val lower = candidateUrl.lowercase()
-                                            val host = runCatching { android.net.Uri.parse(candidateUrl).host?.lowercase().orEmpty() }.getOrDefault("")
-                                            val directAudio = isDirectAudioUrl(lower)
-                                            if (BLOCKED_AD_HOSTS.none { host == it || host.endsWith(".$it") } &&
-                                                (directAudio || lower.contains("download") || lower.contains("get.php") || lower.contains("token="))
-                                            ) {
-                                                enqueueCapturedUrl(
-                                                    targetUrl = candidateUrl,
-                                                    ua = settings.userAgentString,
-                                                    disp = null,
-                                                    mime = null,
-                                                    referer = url,
-                                                    isExplicitDownload = directAudio
-                                                )
-                                            }
-                                        }
-                                    }
-
-                                    @JavascriptInterface
-                                    fun onBlobCaptured(base64Data: String, fileName: String, mimeType: String) {
-                                        post {
-                                            if (capturedForSession) return@post
-                                            capturedForSession = true
-                                            stage = ExtractionStage.DOWNLOADING
-                                            showVerificationView = false
-                                            val cleanName = extractedSongTitle?.let { "$it.mp3" } ?: fileName
-                                            downloadManager.saveBase64Blob(
-                                                base64Payload = base64Data,
-                                                suggestedName = cleanName,
-                                                mimeType = mimeType,
-                                                youtubeVideoId = activeYoutubeId
-                                            )
-                                        }
-                                    }
-                                },
-                                "PulseExtractorBridge"
-                            )
-
                             setDownloadListener { dlUrl, ua, disp, mime, _ ->
                                 enqueueCapturedUrl(
                                     targetUrl = dlUrl,
@@ -812,6 +864,17 @@ fun PortalDownloaderScreen(
                                     view: WebView?,
                                     request: WebResourceRequest?
                                 ): WebResourceResponse? {
+                                    val reqUrl = request?.url?.toString()
+                                    if (!DownloadSecurity.isSafeHttpUrl(reqUrl)) {
+                                        return WebResourceResponse(
+                                            "text/plain",
+                                            "utf-8",
+                                            403,
+                                            "Forbidden",
+                                            emptyMap(),
+                                            ByteArrayInputStream(ByteArray(0))
+                                        )
+                                    }
                                     val host = request?.url?.host?.lowercase().orEmpty()
                                     if (BLOCKED_AD_HOSTS.any { host == it || host.endsWith(".$it") }) {
                                         return WebResourceResponse(
@@ -831,8 +894,8 @@ fun PortalDownloaderScreen(
                                     request: WebResourceRequest?
                                 ): Boolean {
                                     val target = request?.url?.toString() ?: return true
+                                    if (!DownloadSecurity.isSafeHttpUrl(target)) return true
                                     val lower = target.lowercase()
-                                    if (!lower.startsWith("http://") && !lower.startsWith("https://")) return true
                                     val host = request.url.host?.lowercase().orEmpty()
                                     if (BLOCKED_AD_HOSTS.any { host == it || host.endsWith(".$it") }) return true
                                     if (isDirectAudioUrl(lower)) {
@@ -846,6 +909,29 @@ fun PortalDownloaderScreen(
                                         return true
                                     }
                                     return false
+                                }
+
+                                override fun onReceivedSslError(
+                                    view: WebView?,
+                                    handler: SslErrorHandler?,
+                                    error: SslError?
+                                ) {
+                                    // Always reject invalid TLS certificates
+                                    handler?.cancel()
+                                    val failedHost = runCatching { android.net.Uri.parse(error?.url.orEmpty()).host?.lowercase() }.getOrNull()
+                                    val activeHost = runCatching { android.net.Uri.parse(view?.url.orEmpty()).host?.lowercase() }.getOrNull()
+                                    val expectedPortalHost = runCatching {
+                                        android.net.Uri.parse(PORTAL_ENDPOINTS.getOrElse(activeMirrorIndex) { PORTAL_ENDPOINT }).host?.lowercase()
+                                    }.getOrNull()
+                                    val isMainFrameError = failedHost.isNullOrBlank() ||
+                                        failedHost == activeHost ||
+                                        failedHost == expectedPortalHost
+                                    if (isMainFrameError) {
+                                        stage = ExtractionStage.IDLE
+                                        stageDetail = null
+                                        stageError = "Blocked insecure TLS connection."
+                                        buttonState = DownloadButtonState.ERROR
+                                    }
                                 }
 
                                 override fun onPageFinished(view: WebView?, loadedUrl: String?) {
@@ -1597,7 +1683,6 @@ private fun destroyWebViewSafely(
     runCatching {
         wv.stopLoading()
         wv.onPause()
-        wv.removeJavascriptInterface("PulseExtractorBridge")
         wv.setDownloadListener(null)
         wv.webChromeClient = null
         wv.webViewClient = WebViewClient()

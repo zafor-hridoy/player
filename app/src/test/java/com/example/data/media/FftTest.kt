@@ -84,4 +84,54 @@ class FftTest {
         }
         assertTrue("Expected no beats on silence", analysis.beats.isEmpty())
     }
+
+    @Test
+    fun `440 Hz sine with n = 1024 peaks in the correct bin`() {
+        val sampleRate = 44_100
+        val freqHz = 440.0
+        val n = 1024
+        val frame = FloatArray(n) { i ->
+            sin(2.0 * PI * freqHz * i.toDouble() / sampleRate.toDouble()).toFloat()
+        }
+        val magnitudes = FloatArray(n / 2 + 1)
+        Radix2Fft.computeMagnitudes(inputFrame = frame, outMagnitudes = magnitudes, n = n)
+
+        val expectedBin = ((freqHz * n.toDouble()) / sampleRate.toDouble()).toInt() // bin 10 (~430.66 Hz)
+        val peakBin = magnitudes.indices.maxByOrNull { magnitudes[it] } ?: -1
+        assertEquals(
+            "Expected peak at bin $expectedBin for 440 Hz sine with n=1024, got $peakBin",
+            expectedBin,
+            peakBin
+        )
+        assertTrue("Peak magnitude at bin $peakBin must be strong", magnitudes[peakBin] > 0.35f)
+    }
+
+    @Test
+    fun `signal with energy only in bass bands leaves the top bands near 0 and not boosted to 1`() {
+        val sampleRate = 44_100
+        val bassFreqHz = 80.0
+        val totalSamples = sampleRate * 2
+        val pcm = FloatArray(totalSamples) { i ->
+            sin(2.0 * PI * bassFreqHz * i.toDouble() / sampleRate.toDouble()).toFloat()
+        }
+
+        val analysis = AudioFftSpectrumBeatAnalyzer.analyzeMonoPcm(
+            monoSamples = pcm,
+            sampleRateHz = sampleRate,
+            songId = "bass_only_80hz"
+        )
+
+        val expectedBassBand = AudioFftSpectrumBeatAnalyzer.bandIndexForFrequency(bassFreqHz)
+        val midFrame = analysis.spectrum.frameCount / 2
+        assertEquals(1.0f, analysis.spectrum.bandAt(midFrame, expectedBassBand), 1e-4f)
+
+        // Top bands (bands 12..15) have no signal energy and must stay near 0 (never boosted to 1)
+        for (topBand in 12 until AudioFftSpectrumBeatAnalyzer.BAND_COUNT) {
+            val topVal = analysis.spectrum.bandAt(midFrame, topBand)
+            assertTrue(
+                "Top band $topBand ($topVal) must stay near 0 (< 0.05) and not be boosted to 1",
+                topVal < 0.05f
+            )
+        }
+    }
 }
