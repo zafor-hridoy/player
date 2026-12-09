@@ -47,13 +47,17 @@ jobs:
           gradle-version: "9.3.1"
 
       - name: Restore signing key
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
           set -euo pipefail
-          if [[ ! -f "./debug.keystore" ]]; then
-            if [[ -f "./debug.keystore.base64" ]]; then
+          if [[ ! -f "./debug.keystore" || ! -s "./debug.keystore" ]]; then
+            if [[ -n "${DEBUG_KEYSTORE_BASE64:-}" ]]; then
+              printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > ./debug.keystore
+            elif [[ -f "./debug.keystore.base64" && -s "./debug.keystore.base64" ]]; then
               tr -d '[:space:]' < ./debug.keystore.base64 | base64 -d > ./debug.keystore
             else
-              echo "::error::Neither ./debug.keystore nor ./debug.keystore.base64 exists in the repository."
+              echo "::error::Signing key is missing. Add the DEBUG_KEYSTORE_BASE64 repository secret in GitHub Settings -> Secrets and variables -> Actions."
               exit 1
             fi
           fi
