@@ -62,9 +62,6 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
@@ -107,13 +104,10 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathOperation
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -126,8 +120,6 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -147,6 +139,7 @@ import com.example.data.media.DeleteRequestResult
 import com.example.data.media.TrackAnalysisCoordinator
 import com.example.data.model.AudioTrack
 import com.example.data.model.AutoPlaylistKind
+import com.example.data.model.canonicalContentUri
 import com.example.diagnostics.JankStatsTracker
 import com.example.playback.PlaybackService
 import com.example.ui.AppDestination
@@ -174,6 +167,8 @@ import com.example.ui.screens.NowPlayingSheet
 import com.example.ui.screens.PermissionFlowHost
 import com.example.ui.screens.PlaylistsTabContent
 import com.example.ui.screens.PortalDownloaderScreen
+import com.example.ui.screens.RecentlyDeletedScreen
+import com.example.ui.screens.SearchInputField
 import com.example.ui.screens.SearchScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.SongsTabContent
@@ -342,6 +337,10 @@ private fun PulseWaveRoot(
     val pendingDeleteTracks by viewModel.pendingDeleteTracks.collectAsStateWithLifecycle()
     val searchResults by viewModel.searchResults.collectAsStateWithLifecycle()
     val searchFilter by viewModel.searchFilter.collectAsStateWithLifecycle()
+    val searchQuery by viewModel.searchQueryState.collectAsStateWithLifecycle()
+    val externalSearchCommand by viewModel.externalSearchCommand.collectAsStateWithLifecycle()
+    val trashedSongs by viewModel.trashedSongs.collectAsStateWithLifecycle()
+    val isLoadingTrashedSongs by viewModel.isLoadingTrashedSongs.collectAsStateWithLifecycle()
     val weeklyHistorySummary by viewModel.weeklyHistorySummary.collectAsStateWithLifecycle()
     val historyPagingItems = viewModel.historyPagingFlow.collectAsLazyPagingItems()
 
@@ -374,6 +373,8 @@ private fun PulseWaveRoot(
     var isSearchVisible by rememberSaveable { mutableStateOf(false) }
     var isSearchScrolled by remember { mutableStateOf(false) }
     var isSettingsOpen by rememberSaveable { mutableStateOf(false) }
+    var isRecentlyDeletedOpen by rememberSaveable { mutableStateOf(false) }
+    var pendingTrashActionUris by remember { mutableStateOf<List<String>>(emptyList()) }
     var isNowPlayingExpanded by rememberSaveable { mutableStateOf(false) }
     var savedTabName by rememberSaveable { mutableStateOf(selectedTab.name) }
     var savedDestinationName by rememberSaveable { mutableStateOf(destination.name) }
@@ -559,6 +560,58 @@ private fun PulseWaveRoot(
         }
     }
 
+    val trashRestoreLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { activityResult ->
+        val uris = pendingTrashActionUris
+        pendingTrashActionUris = emptyList()
+        viewModel.onRestoreTrashedCompleted(activityResult.resultCode, uris)
+    }
+
+    val trashPermanentDeleteLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { activityResult ->
+        val uris = pendingTrashActionUris
+        pendingTrashActionUris = emptyList()
+        viewModel.onPermanentDeleteTrashedCompleted(activityResult.resultCode, uris)
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.openRecentlyDeletedEvents.collect {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                isSettingsOpen = false
+                isNowPlayingExpanded = false
+                viewModel.clearRequestedArtist()
+                scope.launch { drawerState.close() }
+                isRecentlyDeletedOpen = true
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.trashRestoreIntentEvents.collect { (sender, uris) ->
+            pendingTrashActionUris = uris
+            runCatching {
+                trashRestoreLauncher.launch(IntentSenderRequest.Builder(sender).build())
+            }.onFailure {
+                pendingTrashActionUris = emptyList()
+                viewModel.showSnackbar("Couldn't restore selected songs")
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.trashPermanentDeleteIntentEvents.collect { (sender, uris) ->
+            pendingTrashActionUris = uris
+            runCatching {
+                trashPermanentDeleteLauncher.launch(IntentSenderRequest.Builder(sender).build())
+            }.onFailure {
+                pendingTrashActionUris = emptyList()
+                viewModel.showSnackbar("Couldn't delete selected songs")
+            }
+        }
+    }
+
     // Helper declared via lateinit holder to dispatch DeleteRequestResult cleanly
     lateinit var handleDeleteResult: (DeleteRequestResult) -> Unit
 
@@ -698,12 +751,12 @@ private fun PulseWaveRoot(
         }
     }
 
-    if (isSearchVisible && !drawerState.isOpen && !isNowPlayingExpanded && !isSettingsOpen && requestedArtistName == null && destination == AppDestination.LIBRARY) {
+    if (isSearchVisible && !drawerState.isOpen && !isNowPlayingExpanded && !isSettingsOpen && !isRecentlyDeletedOpen && requestedArtistName == null && destination == AppDestination.LIBRARY) {
         PredictiveBackHandler { progressFlow ->
             try {
                 progressFlow.collect { }
                 keyboardController?.hide()
-                viewModel.setSearchQuery("")
+                viewModel.applyExternalSearchQuery("")
                 isSearchVisible = false
             } catch (_: CancellationException) {
             }
@@ -724,6 +777,7 @@ private fun PulseWaveRoot(
         !libraryState.hasAudioPermission -> "Permission"
         isNowPlayingExpanded && playerState.currentTrack != null -> "NowPlaying"
         isEqSheetOpen -> "Equalizer"
+        isRecentlyDeletedOpen -> "RecentlyDeleted"
         isSettingsOpen -> "Settings"
         requestedArtistName != null -> "ArtistDetail"
         isSearchVisible && !selectionMode && destination == AppDestination.LIBRARY -> "Search"
@@ -771,7 +825,7 @@ private fun PulseWaveRoot(
             ModalNavigationDrawer(
                 drawerState = drawerState,
                 scrimColor = tokens.scrim,
-                gesturesEnabled = destination == AppDestination.LIBRARY && !isNowPlayingExpanded && !isSettingsOpen && requestedArtistName == null && !selectionMode,
+                gesturesEnabled = destination == AppDestination.LIBRARY && !isNowPlayingExpanded && !isSettingsOpen && !isRecentlyDeletedOpen && requestedArtistName == null && !selectionMode,
                 drawerContent = {
                     PulseSidebarDrawer(
                         isOpen = drawerState.isOpen,
@@ -787,6 +841,7 @@ private fun PulseWaveRoot(
                         onSelectDestination = { dest ->
                             // Section 12: Close drawer and navigate simultaneously
                             isSettingsOpen = false
+                            isRecentlyDeletedOpen = false
                             viewModel.clearRequestedArtist()
                             viewModel.navigateTo(dest)
                             scope.launch { drawerState.close() }
@@ -796,6 +851,7 @@ private fun PulseWaveRoot(
                             scope.launch { drawerState.close() }
                         },
                         onOpenSettings = {
+                            isRecentlyDeletedOpen = false
                             isSettingsOpen = true
                             scope.launch { drawerState.close() }
                         },
@@ -817,6 +873,7 @@ private fun PulseWaveRoot(
                         },
                         onSeeAllRecentlyPlayed = {
                             isSettingsOpen = false
+                            isRecentlyDeletedOpen = false
                             viewModel.clearRequestedArtist()
                             viewModel.navigateTo(AppDestination.HISTORY)
                             scope.launch { drawerState.close() }
@@ -950,7 +1007,7 @@ private fun PulseWaveRoot(
                                                 val onCloseSearchRemembered = remember(keyboardController, viewModel) {
                                                     {
                                                         keyboardController?.hide()
-                                                        viewModel.setSearchQuery("")
+                                                        viewModel.applyExternalSearchQuery("")
                                                         isSearchVisible = false
                                                     }
                                                 }
@@ -970,7 +1027,7 @@ private fun PulseWaveRoot(
                                                 LibraryTopBar(
                                                     isDrawerOpen = drawerState.isOpen,
                                                     isSearchVisible = isSearchVisible,
-                                                    searchQuery = libraryState.searchQuery,
+                                                    searchQuery = searchQuery,
                                                     isCurrentlyDark = isCurrentlyDark,
                                                     hasCurrentTrack = hasCurrentTrack,
                                                     eqEnabled = eqState.isEnabled,
@@ -980,7 +1037,7 @@ private fun PulseWaveRoot(
                                                     onSearchQueryChange = viewModel::setSearchQuery,
                                                     onSubmitSearch = {
                                                         keyboardController?.hide()
-                                                        viewModel.addRecentSearch(libraryState.searchQuery)
+                                                        viewModel.addRecentSearch(viewModel.searchQueryState.value)
                                                     },
                                                     onOpenSearch = onOpenSearchRemembered,
                                                     onCloseSearch = onCloseSearchRemembered,
@@ -992,7 +1049,12 @@ private fun PulseWaveRoot(
                                                     },
                                                     onOpenNowPlaying = onOpenNowPlayingRemembered,
                                                     onOpenEqualizer = onOpenEqualizerRemembered,
-                                                    onOpenSettings = onOpenSettingsRemembered
+                                                    onOpenSettings = onOpenSettingsRemembered,
+                                                    externalSearchCommand = externalSearchCommand,
+                                                    onSubmitSearchText = { submitted ->
+                                                        keyboardController?.hide()
+                                                        viewModel.addRecentSearch(submitted)
+                                                    }
                                                 )
                                             }
                                         }
@@ -1014,22 +1076,23 @@ private fun PulseWaveRoot(
                                         ) { showingSearch ->
                                             if (showingSearch) {
                                                 SearchScreen(
-                                                    query = libraryState.searchQuery,
+                                                    query = searchQuery,
                                                     results = searchResults,
                                                     activeFilter = searchFilter,
                                                     recentSearches = prefs.recentSearches,
                                                     recentlyPlayedTracks = libraryState.recentlyPlayedTracks,
+                                                    playCountByUri = libraryState.playCountByUri,
                                                     currentTrackUri = playerState.currentTrack?.contentUri,
                                                     isPlaying = playerState.isPlaying,
                                                     hasMiniPlayer = hasMiniPlayer,
                                                     onSelectFilter = viewModel::setSearchFilter,
                                                     onSelectRecentSearch = { recent ->
-                                                        viewModel.setSearchQuery(recent)
+                                                        viewModel.applyExternalSearchQuery(recent)
                                                     },
                                                     onRemoveRecentSearch = viewModel::removeRecentSearch,
                                                     onClearRecentSearches = viewModel::clearRecentSearches,
                                                     onPlaySongFromSearch = { track, queue ->
-                                                        viewModel.addRecentSearch(libraryState.searchQuery)
+                                                        viewModel.addRecentSearch(searchQuery)
                                                         viewModel.playTrack(track, queue, "Search")
                                                     },
                                                     onPlayRecentTrack = { track ->
@@ -1043,25 +1106,25 @@ private fun PulseWaveRoot(
                                                         trackMenuContext = TrackMenuContext(track)
                                                     },
                                                     onOpenArtist = { artist ->
-                                                        viewModel.addRecentSearch(libraryState.searchQuery)
+                                                        viewModel.addRecentSearch(searchQuery)
                                                         viewModel.openArtistDetail(artist.name)
                                                     },
                                                     onOpenAlbum = { album ->
-                                                        viewModel.addRecentSearch(libraryState.searchQuery)
+                                                        viewModel.addRecentSearch(searchQuery)
                                                         isSearchVisible = false
-                                                        viewModel.setSearchQuery("")
+                                                        viewModel.applyExternalSearchQuery("")
                                                         viewModel.openAlbumFromTrack(album.name)
                                                     },
                                                     onOpenFolder = { folder ->
-                                                        viewModel.addRecentSearch(libraryState.searchQuery)
+                                                        viewModel.addRecentSearch(searchQuery)
                                                         isSearchVisible = false
-                                                        viewModel.setSearchQuery("")
+                                                        viewModel.applyExternalSearchQuery("")
                                                         viewModel.openFolderFromSearch(folder.folderName)
                                                     },
                                                     onOpenPlaylist = { playlist ->
-                                                        viewModel.addRecentSearch(libraryState.searchQuery)
+                                                        viewModel.addRecentSearch(searchQuery)
                                                         isSearchVisible = false
-                                                        viewModel.setSearchQuery("")
+                                                        viewModel.applyExternalSearchQuery("")
                                                         viewModel.openPlaylistFromSearch(playlist.id)
                                                     },
                                                     onRescanAudio = {
@@ -1147,6 +1210,7 @@ private fun PulseWaveRoot(
                                                                 playlists = libraryState.playlists,
                                                                 autoPlaylists = libraryState.autoPlaylists,
                                                                 playCountByUri = libraryState.playCountByUri,
+                                                                mostPlayedCountByUri = libraryState.mostPlayedCountByUri,
                                                                 sortOrder = prefs.playlistsSort,
                                                                 onChangeSort = { field, dir ->
                                                                     viewModel.setSortForTab(SortTabKey.PLAYLISTS, field, dir)
@@ -1176,6 +1240,7 @@ private fun PulseWaveRoot(
 
                                                             LibraryTab.ALBUMS -> AlbumsTabContent(
                                                                 albums = libraryState.albums,
+                                                                playCountByUri = libraryState.playCountByUri,
                                                                 sortOrder = prefs.albumsSort,
                                                                 onChangeSort = { field, dir ->
                                                                     viewModel.setSortForTab(SortTabKey.ALBUMS, field, dir)
@@ -1198,6 +1263,7 @@ private fun PulseWaveRoot(
 
                                                             LibraryTab.FOLDERS -> FoldersTabContent(
                                                                 folders = libraryState.folders,
+                                                                playCountByUri = libraryState.playCountByUri,
                                                                 sortOrder = prefs.foldersSort,
                                                                 onChangeSort = { field, dir ->
                                                                     viewModel.setSortForTab(SortTabKey.FOLDERS, field, dir)
@@ -1237,6 +1303,7 @@ private fun PulseWaveRoot(
 
                                 AppDestination.FAVORITES -> FavoritesScreen(
                                     favoriteTracks = libraryState.favoriteTracks,
+                                    playCountByUri = libraryState.playCountByUri,
                                     currentTrackUri = playerState.currentTrack?.contentUri,
                                     isPlaying = playerState.isPlaying,
                                     hasMiniPlayer = hasMiniPlayer,
@@ -1253,6 +1320,7 @@ private fun PulseWaveRoot(
                                 AppDestination.HISTORY -> HistoryScreen(
                                     historyItems = historyPagingItems,
                                     weeklySummary = weeklyHistorySummary,
+                                    playCountByUri = libraryState.playCountByUri,
                                     currentTrackUri = playerState.currentTrack?.contentUri,
                                     hasMiniPlayer = hasMiniPlayer,
                                     onBack = { viewModel.navigateTo(AppDestination.LIBRARY) },
@@ -1327,6 +1395,7 @@ private fun PulseWaveRoot(
                         ArtistDetailScreen(
                             artistName = artist,
                             tracks = artistTracks,
+                            playCountByUri = libraryState.playCountByUri,
                             currentTrackUri = playerState.currentTrack?.contentUri,
                             isPlaying = playerState.isPlaying,
                             hasMiniPlayer = hasMiniPlayer,
@@ -1397,9 +1466,42 @@ private fun PulseWaveRoot(
                         onRestoreDefaultExcludedFolders = viewModel::restoreDefaultExcludedFolders,
                         onRestoreHiddenTrack = viewModel::restoreHiddenTrack,
                         onRestoreAllHiddenTracks = viewModel::restoreAllHiddenTracks,
+                        onOpenRecentlyDeleted = { viewModel.openRecentlyDeleted() },
                         onRescanLibrary = {
                             viewModel.refreshLibrary(forceLibraryUpdatedMessage = true)
                         }
+                    )
+                }
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                AnimatedVisibility(
+                    visible = isRecentlyDeletedOpen,
+                    enter = if (reducedMotion) {
+                        fadeIn(tween(MotionTokens.ReducedFade))
+                    } else {
+                        slideInHorizontally(
+                            animationSpec = tween(240, easing = FastOutSlowInEasing),
+                            initialOffsetX = { sharedAxisSlidePx }
+                        ) + fadeIn(tween(240, easing = FastOutSlowInEasing))
+                    },
+                    exit = if (reducedMotion) {
+                        fadeOut(tween(MotionTokens.ReducedFade))
+                    } else {
+                        slideOutHorizontally(
+                            animationSpec = tween(240, easing = FastOutSlowInEasing),
+                            targetOffsetX = { sharedAxisSlidePx }
+                        ) + fadeOut(tween(240, easing = FastOutSlowInEasing))
+                    }
+                ) {
+                    RecentlyDeletedScreen(
+                        trashedSongs = trashedSongs,
+                        isLoading = isLoadingTrashedSongs,
+                        hasMiniPlayer = hasMiniPlayer,
+                        onBack = { isRecentlyDeletedOpen = false },
+                        onRefresh = { viewModel.refreshTrashedSongs() },
+                        onRestoreSongs = { uris -> viewModel.requestRestoreTrashedSongs(uris) },
+                        onPermanentDeleteSongs = { uris -> viewModel.requestPermanentDeleteTrashedSongs(uris) }
                     )
                 }
             }
@@ -1461,12 +1563,17 @@ private fun PulseWaveRoot(
                         ?: t.relativePath.takeIf { it.isNotBlank() }
                     rel ?: t.folderName
                 }
+                val canonicalCurUri = curUri?.let { canonicalContentUri(it) }
                 NowPlayingSheet(
                     playerState = playerState,
                     playbackPositionFlow = viewModel.playbackPositionMs,
                     eqEnabled = eqState.isEnabled,
-                    playCount = curUri?.let { libraryState.playCountByUri[it] } ?: 0,
-                    lastPlayedAtMs = curUri?.let { libraryState.lastPlayedAtByUri[it] } ?: 0L,
+                    playCount = canonicalCurUri?.let {
+                        libraryState.playCountByUri[it] ?: libraryState.playCountByUri[curUri]
+                    } ?: 0,
+                    lastPlayedAtMs = canonicalCurUri?.let {
+                        libraryState.lastPlayedAtByUri[it] ?: libraryState.lastPlayedAtByUri[curUri]
+                    } ?: 0L,
                     fileLocation = resolvedLocation,
                     upNextStateFlow = viewModel.upNextState,
                     shuffleEnabledFlow = viewModel.shuffleEnabled,
@@ -1484,6 +1591,7 @@ private fun PulseWaveRoot(
                     onAddToPlaylist = { tracksForPlaylistDialog = listOf(it) },
                     onGoToAlbum = { album ->
                         isSettingsOpen = false
+                        isRecentlyDeletedOpen = false
                         viewModel.clearRequestedArtist()
                         viewModel.openAlbumFromTrack(album)
                     },
@@ -1632,10 +1740,13 @@ private fun PulseWaveRoot(
         val relLoc = libraryState.relativePathByUri[liveInfoTrack.contentUri]?.takeIf { it.isNotBlank() }
             ?: liveInfoTrack.relativePath.takeIf { it.isNotBlank() }
             ?: liveInfoTrack.folderName
+        val infoKey = canonicalContentUri(liveInfoTrack.contentUri)
         SongInfoDialog(
             track = liveInfoTrack,
-            playCount = libraryState.playCountByUri[liveInfoTrack.contentUri] ?: 0,
-            lastPlayedAtMs = libraryState.lastPlayedAtByUri[liveInfoTrack.contentUri] ?: 0L,
+            playCount = libraryState.playCountByUri[infoKey]
+                ?: libraryState.playCountByUri[liveInfoTrack.contentUri] ?: 0,
+            lastPlayedAtMs = libraryState.lastPlayedAtByUri[infoKey]
+                ?: libraryState.lastPlayedAtByUri[liveInfoTrack.contentUri] ?: 0L,
             fileLocation = relLoc,
             onToggleUseOriginalTitle = { viewModel.toggleUseOriginalTitle(liveInfoTrack) },
             onDismiss = { songInfoTrack = null }
@@ -1813,13 +1924,13 @@ internal fun LibraryTopBar(
     onToggleTheme: (Offset) -> Unit,
     onOpenNowPlaying: () -> Unit,
     onOpenEqualizer: () -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    externalSearchCommand: Pair<Int, String>? = null,
+    onSubmitSearchText: ((String) -> Unit)? = null
 ) {
     val tokens = EncordeThemeTokens
     val reducedMotion = LocalReducedMotion.current
     val haptic = LocalHapticFeedback.current
-    val focusRequester = remember { FocusRequester() }
-    val keyboardController = LocalSoftwareKeyboardController.current
     var overflowExpanded by remember { mutableStateOf(false) }
     var overflowBtnCenter by remember { mutableStateOf(Offset.Zero) }
 
@@ -1828,15 +1939,6 @@ internal fun LibraryTopBar(
         animationSpec = if (reducedMotion) tween(MotionTokens.ReducedFade) else MotionTokens.standardTween(MotionTokens.Base),
         label = "hamburger_morph"
     )
-
-    LaunchedEffect(isSearchVisible) {
-        if (isSearchVisible) {
-            runCatching {
-                focusRequester.requestFocus()
-                keyboardController?.show()
-            }
-        }
-    }
 
     val topCircleBg = if (tokens.isDark) tokens.glass else tokens.surfaceRaised
     val topCircleBorder = if (tokens.isDark) tokens.glassBorder else tokens.outline
@@ -1884,7 +1986,7 @@ internal fun LibraryTopBar(
             }
         }
 
-        // Section 11: Field expands from search icon into top bar (220ms)
+        // Section 11: Field expands from search icon into top bar (220ms); single stable TextField when open
         AnimatedContent(
             targetState = isSearchVisible,
             transitionSpec = {
@@ -1900,63 +2002,20 @@ internal fun LibraryTopBar(
             label = "topbar_search_expand"
         ) { searching ->
             if (searching) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 4.dp, end = 4.dp)
-                        .clip(RoundedCornerShape(PulseRadius.Field))
-                        .background(tokens.surfaceRaised)
-                        .border(1.dp, tokens.outlineStrong, RoundedCornerShape(PulseRadius.Field))
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Search,
-                        contentDescription = null,
-                        tint = tokens.accent,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Box(modifier = Modifier.weight(1f)) {
-                        if (searchQuery.isEmpty()) {
-                            Text(
-                                text = "Search songs, artists, albums, folders",
-                                style = PulseType.body,
-                                color = tokens.textSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                SearchInputField(
+                    initialQuery = searchQuery,
+                    externalQueryCommand = externalSearchCommand,
+                    onDebouncedQueryChange = onSearchQueryChange,
+                    onSubmitSearch = { submittedText ->
+                        onSearchQueryChange(submittedText)
+                        if (onSubmitSearchText != null) {
+                            onSubmitSearchText(submittedText)
+                        } else {
+                            onSubmitSearch()
                         }
-                        BasicTextField(
-                            value = searchQuery,
-                            onValueChange = onSearchQueryChange,
-                            textStyle = PulseType.body.copy(color = tokens.textPrimary),
-                            cursorBrush = SolidColor(tokens.accent),
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                            keyboardActions = KeyboardActions(
-                                onSearch = { onSubmitSearch() }
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .focusRequester(focusRequester)
-                                .testTag("search_input")
-                        )
-                    }
-                    if (searchQuery.isNotEmpty()) {
-                        IconButton(
-                            onClick = { onSearchQueryChange("") },
-                            modifier = Modifier.size(24.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = "Clear search",
-                                tint = tokens.textSecondary,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                    }
-                }
+                    },
+                    modifier = Modifier.padding(start = 4.dp, end = 4.dp)
+                )
             } else {
                 Row(
                     modifier = Modifier.fillMaxWidth(),

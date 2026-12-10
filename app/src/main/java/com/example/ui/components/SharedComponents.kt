@@ -249,8 +249,16 @@ fun AlbumArtThumb(
                             return if (effectiveOrigMin < NowPlayingArtworkProcessor.SMALL_SOURCE_THRESHOLD &&
                                 targetMaxPx > input.width
                             ) {
+                                val softwareInput = if (
+                                    android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
+                                    input.config == android.graphics.Bitmap.Config.HARDWARE
+                                ) {
+                                    input.copy(android.graphics.Bitmap.Config.ARGB_8888, false)
+                                } else {
+                                    input
+                                }
                                 NowPlayingArtworkProcessor.upscaleSmallSourceOnce(
-                                    source = input,
+                                    source = softwareInput,
                                     origShorterSide = effectiveOrigMin,
                                     targetSizePx = targetMaxPx
                                 )
@@ -266,7 +274,7 @@ fun AlbumArtThumb(
                     .data(uriToLoad)
                     .size(targetWidthPx.coerceAtLeast(1), targetHeightPx.coerceAtLeast(1))
                     .precision(Precision.EXACT)
-                    .allowHardware(true)
+                    .allowHardware(upscaleTransformation == null)
                     .crossfade(120)
                     .apply {
                         if (upscaleTransformation != null) {
@@ -765,15 +773,8 @@ fun TrackListItem(
                 overflow = TextOverflow.Ellipsis
             )
             Spacer(modifier = Modifier.height(2.dp))
-            val subtitleText = remember(track.artist, playCount) {
-                if (playCount != null && playCount > 0) {
-                    "${track.artist}  •  $playCount ${if (playCount == 1) "play" else "plays"}"
-                } else {
-                    track.artist
-                }
-            }
             Text(
-                text = subtitleText,
+                text = track.artist,
                 style = PulseType.caption,
                 color = tokens.textSecondary,
                 maxLines = 1,
@@ -783,18 +784,35 @@ fun TrackListItem(
 
         Spacer(modifier = Modifier.width(8.dp))
 
-        if (isCurrentTrack && !selectionMode) {
-            MiniRibbonIndicator(
-                isPlaying = isPlaying,
-                modifier = Modifier.padding(horizontal = 4.dp)
-            )
-        } else {
+        val resolvedPlayCount = playCount ?: 0
+        val playCountCaption = remember(resolvedPlayCount) {
+            com.example.data.model.formatPlayCountCaption(resolvedPlayCount)
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            if (isCurrentTrack && !selectionMode) {
+                MiniRibbonIndicator(
+                    isPlaying = isPlaying,
+                    modifier = Modifier.padding(end = 2.dp)
+                )
+            }
             Text(
                 text = track.formattedDuration,
                 style = PulseType.tabularLabel,
                 color = tokens.textSecondary,
                 maxLines = 1
             )
+            if (playCountCaption != null) {
+                Text(
+                    text = playCountCaption,
+                    style = PulseType.caption,
+                    color = tokens.textSecondary,
+                    maxLines = 1,
+                    modifier = Modifier.testTag("track_play_count_${track.id}")
+                )
+            }
         }
 
         if (!selectionMode) {

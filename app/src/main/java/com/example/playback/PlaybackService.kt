@@ -394,7 +394,7 @@ class PlaybackService : MediaSessionService() {
                     abortCrossfadeAndRestoreVolume()
                 }
                 artworkCoordinator.onTransition()
-                val mediaId = mediaItem?.mediaId
+                val mediaId = mediaItem?.mediaId?.let { com.example.data.model.canonicalContentUri(it) }
                 TrackAnalysisCoordinator.onTrackStarted(mediaId)
                 lastMonitoredUri = mediaId
                 lastMonitoredPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
@@ -420,8 +420,8 @@ class PlaybackService : MediaSessionService() {
                 newPosition: Player.PositionInfo,
                 reason: Int
             ) {
-                val oldUri = oldPosition.mediaItem?.mediaId
-                val newUri = newPosition.mediaItem?.mediaId
+                val oldUri = oldPosition.mediaItem?.mediaId?.let { com.example.data.model.canonicalContentUri(it) }
+                val newUri = newPosition.mediaItem?.mediaId?.let { com.example.data.model.canonicalContentUri(it) }
                 if (BuildConfig.DEBUG &&
                     oldUri != null &&
                     oldUri == newUri &&
@@ -576,7 +576,9 @@ class PlaybackService : MediaSessionService() {
         if (monitorJob?.isActive == true) return
         monitorJob = serviceScope.launch {
             var lastTickElapsed = SystemClock.elapsedRealtime()
-            lastMonitoredUri = exoPlayer.currentMediaItem?.mediaId
+            lastMonitoredUri = exoPlayer.currentMediaItem?.mediaId?.let {
+                com.example.data.model.canonicalContentUri(it)
+            }
             lastMonitoredPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
             lastMonitoredTickElapsedMs = lastTickElapsed
 
@@ -585,7 +587,9 @@ class PlaybackService : MediaSessionService() {
                 val deltaMs = (nowElapsed - lastTickElapsed).coerceIn(0L, 1200L)
                 lastTickElapsed = nowElapsed
 
-                val currentUri = exoPlayer.currentMediaItem?.mediaId
+                val currentUri = exoPlayer.currentMediaItem?.mediaId?.let {
+                    com.example.data.model.canonicalContentUri(it)
+                }
                 val currentPos = exoPlayer.currentPosition.coerceAtLeast(0L)
 
                 if (BuildConfig.DEBUG && currentUri != null && currentUri == lastMonitoredUri && lastMonitoredTickElapsedMs > 0L) {
@@ -1154,12 +1158,8 @@ class PlaybackService : MediaSessionService() {
             val item = delegate.currentMediaItem ?: return MediaMetadata.EMPTY
             val itemMeta = item.mediaMetadata
             val mediaId = item.mediaId
-            val resolvedArt = resolvedArtworkUris.get(mediaId) ?: itemMeta.artworkUri ?: Uri.parse(
-                NowPlayingArtworkProcessor.deterministicNotificationCoverUri(
-                    packageName = packageName,
-                    trackKey = mediaId
-                )
-            )
+            val resolvedArt = resolvedArtworkUris.get(mediaId)
+                ?: NowPlayingArtworkProcessor.getNotificationFileProviderUriMemoryOnly(mediaId)?.let(Uri::parse)
             val liveDuration = delegate.duration.takeIf { it > 0L } ?: itemMeta.durationMs
             val builder = itemMeta.buildUpon()
                 .setArtworkUri(resolvedArt)

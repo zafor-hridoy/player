@@ -129,6 +129,7 @@ data class LibraryUiState(
     val folders: ImmutableList<FolderGroup> = persistentListOf(),
     val discoveredFolders: ImmutableList<String> = persistentListOf(),
     val playCountByUri: ImmutableMap<String, Int> = persistentMapOf(),
+    val mostPlayedCountByUri: ImmutableMap<String, Int> = persistentMapOf(),
     val lastPlayedAtByUri: ImmutableMap<String, Long> = persistentMapOf(),
     val relativePathByUri: ImmutableMap<String, String> = persistentMapOf(),
     val copiesByGroupId: ImmutableMap<String, ImmutableList<AudioTrack>> = persistentMapOf(),
@@ -150,6 +151,7 @@ data class LibraryUiState(
         folders: List<FolderGroup> = emptyList(),
         discoveredFolders: List<String> = emptyList(),
         playCountByUri: Map<String, Int> = emptyMap(),
+        mostPlayedCountByUri: Map<String, Int> = emptyMap(),
         lastPlayedAtByUri: Map<String, Long> = emptyMap(),
         relativePathByUri: Map<String, String> = emptyMap(),
         copiesByGroupId: Map<String, List<AudioTrack>> = emptyMap(),
@@ -170,6 +172,7 @@ data class LibraryUiState(
         folders = folders.toImmutableList(),
         discoveredFolders = discoveredFolders.toImmutableList(),
         playCountByUri = playCountByUri.toImmutableMap(),
+        mostPlayedCountByUri = mostPlayedCountByUri.toImmutableMap(),
         lastPlayedAtByUri = lastPlayedAtByUri.toImmutableMap(),
         relativePathByUri = relativePathByUri.toImmutableMap(),
         copiesByGroupId = copiesByGroupId.mapValues { it.value.toImmutableList() }.toImmutableMap(),
@@ -231,6 +234,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val scannedTracks = MutableStateFlow<List<AudioTrack>>(emptyList())
     private val discoveredFolders = MutableStateFlow<List<String>>(emptyList())
     private val searchQuery = MutableStateFlow("")
+    val searchQueryState: StateFlow<String> = searchQuery.asStateFlow()
+    private val _externalSearchCommand = MutableStateFlow<Pair<Int, String>?>(null)
+    val externalSearchCommand: StateFlow<Pair<Int, String>?> = _externalSearchCommand.asStateFlow()
+    private var externalSearchSeq = 0
+
     private val isScanning = MutableStateFlow(false)
     private val _scanProgressCount = MutableStateFlow(0)
     val scanProgressCount: StateFlow<Int> = _scanProgressCount.asStateFlow()
@@ -284,6 +292,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _untrashIntentEvents = MutableSharedFlow<IntentSender>(extraBufferCapacity = 2)
     val untrashIntentEvents: SharedFlow<IntentSender> = _untrashIntentEvents.asSharedFlow()
+
+    // API 30+ Recently deleted (MediaStore trash) state & events
+    private val _trashedSongs = MutableStateFlow<List<com.example.data.media.TrashedSong>>(emptyList())
+    val trashedSongs: StateFlow<List<com.example.data.media.TrashedSong>> = _trashedSongs.asStateFlow()
+
+    private val _isLoadingTrashedSongs = MutableStateFlow(false)
+    val isLoadingTrashedSongs: StateFlow<Boolean> = _isLoadingTrashedSongs.asStateFlow()
+
+    private val _openRecentlyDeletedEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 2)
+    val openRecentlyDeletedEvents: SharedFlow<Unit> = _openRecentlyDeletedEvents.asSharedFlow()
+
+    private val _trashRestoreIntentEvents = MutableSharedFlow<Pair<IntentSender, List<String>>>(extraBufferCapacity = 2)
+    val trashRestoreIntentEvents: SharedFlow<Pair<IntentSender, List<String>>> = _trashRestoreIntentEvents.asSharedFlow()
+
+    private val _trashPermanentDeleteIntentEvents = MutableSharedFlow<Pair<IntentSender, List<String>>>(extraBufferCapacity = 2)
+    val trashPermanentDeleteIntentEvents: SharedFlow<Pair<IntentSender, List<String>>> = _trashPermanentDeleteIntentEvents.asSharedFlow()
 
     // Section 11: Search filter state
     private val _searchFilter = MutableStateFlow(SearchFilter.ALL)
@@ -391,7 +415,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private data class PlaylistAndFilterGroup(
         val playlistEntities: List<com.example.data.local.PlaylistEntity>,
         val playlistTrackEntities: List<com.example.data.local.PlaylistTrackEntity>,
-        val query: String,
         val hidden: Set<String>,
         val prefs: PlayerPreferences
     )
@@ -414,7 +437,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             mediaTracks = mediaTracks,
             persistedSongs = persistedSongs,
             importedEntities = importedEntities,
-            favUris = favList.toSet(),
+            favUris = favList.mapTo(HashSet()) { com.example.data.model.canonicalContentUri(it) },
             allDiscoveredFolders = allDiscoveredFolders
         )
     }
@@ -422,15 +445,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val playlistAndFilterFlow = combine(
         lazyPlaylistsFlow,
         lazyPlaylistTracksFlow,
-        searchQuery,
         hiddenTrackUrisFlow,
         preferences
-    ) { playlistEntities, playlistTrackEntities, query, hidden, prefs ->
+    ) { playlistEntities, playlistTrackEntities, hidden, prefs ->
         PlaylistAndFilterGroup(
             playlistEntities = playlistEntities,
             playlistTrackEntities = playlistTrackEntities,
-            query = query,
-            hidden = hidden,
+            hidden = hidden.mapTo(HashSet()) { com.example.data.model.canonicalContentUri(it) },
             prefs = prefs
         )
     }
@@ -461,7 +482,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val allDiscoveredFolders = sources.allDiscoveredFolders
         val playlistEntities = pf.playlistEntities
         val playlistTrackEntities = pf.playlistTrackEntities
-        val query = pf.query
         val hidden = pf.hidden
         val prefs = pf.prefs
         val scanning = status.scanning
@@ -469,7 +489,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val permitted = status.permitted
         val loadedOnce = status.loadedOnce
 
-        val persistedByUri = persistedSongs.associateBy { it.contentUri }
+        val persistedByUri = persistedSongs.associateBy { com.example.data.model.canonicalContentUri(it.contentUri) }
 
         val importedTracks = importedEntities.mapIndexed { idx, entity ->
             val stored = persistedByUri[entity.trackUri]
@@ -587,9 +607,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        val visibleSongsWithStats = persistedSongs.filter { it.contentUri !in hidden }
-        val rawPlayCountByUri = visibleSongsWithStats.associate { it.contentUri to it.playCount }
-        val rawLastPlayedAtByUri = visibleSongsWithStats.associate { it.contentUri to it.lastPlayedAt }
+        val visibleSongsWithStats = persistedSongs.filter {
+            com.example.data.model.canonicalContentUri(it.contentUri) !in hidden
+        }
+        val rawPlayCountByUri = HashMap<String, Int>(visibleSongsWithStats.size * 2)
+        val rawLastPlayedAtByUri = HashMap<String, Long>(visibleSongsWithStats.size * 2)
+        for (song in visibleSongsWithStats) {
+            val canonical = com.example.data.model.canonicalContentUri(song.contentUri)
+            rawPlayCountByUri[canonical] = (rawPlayCountByUri[canonical] ?: 0) + song.playCount
+            rawLastPlayedAtByUri[canonical] = maxOf(rawLastPlayedAtByUri[canonical] ?: 0L, song.lastPlayedAt)
+        }
 
         val rawAllCopies = rawCombinedMap.values.toList()
         val duplicateGroups = com.example.data.media.DuplicateSongGrouper.groupTracks(
@@ -708,32 +735,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .filter { it.dateAddedSec >= thirtyDaysAgoSec }
             .sortedByDescending { it.dateAddedSec }
 
-        val recentlyPlayedTracks: List<AudioTrack>
-        val mostPlayedTracks: List<AudioTrack>
-        if (prefs.showDuplicatesOnce) {
-            recentlyPlayedTracks = duplicateGroups
+        val recentlyPlayedTracks: List<AudioTrack> = if (prefs.showDuplicatesOnce) {
+            duplicateGroups
                 .filter { it.maxLastPlayedAt > 0L }
                 .sortedByDescending { it.maxLastPlayedAt }
                 .map { it.primary }
-            mostPlayedTracks = duplicateGroups
-                .filter { it.totalPlayCount > 0 }
-                .sortedWith(
-                    compareByDescending<com.example.data.media.DuplicateGroup> { it.totalPlayCount }
-                        .thenByDescending { it.maxLastPlayedAt }
-                )
-                .map { it.primary }
         } else {
-            recentlyPlayedTracks = visibleSongsWithStats
+            visibleSongsWithStats
                 .filter { it.lastPlayedAt > 0L }
                 .sortedByDescending { it.lastPlayedAt }
-                .mapNotNull { individualTrackByUri[it.contentUri] }
-            mostPlayedTracks = visibleSongsWithStats
-                .filter { it.playCount > 0 }
-                .sortedWith(
-                    compareByDescending<SongEntity> { it.playCount }
-                        .thenByDescending { it.lastPlayedAt }
-                )
-                .mapNotNull { individualTrackByUri[it.contentUri] }
+                .mapNotNull {
+                    individualTrackByUri[com.example.data.model.canonicalContentUri(it.contentUri)]
+                        ?: individualTrackByUri[it.contentUri]
+                }
+        }
+
+        val mostPlayedGroups = com.example.data.media.DuplicateSongGrouper.computeMostPlayedGroups(
+            duplicateGroups = duplicateGroups,
+            excludedUris = hidden
+        )
+        val mostPlayedTracks = mostPlayedGroups.map { it.primary }
+        val mostPlayedCountByUri = mostPlayedGroups.associate {
+            com.example.data.model.canonicalContentUri(it.primary.contentUri) to it.totalPlayCount
         }
 
         val autoPlaylists = listOf(
@@ -788,11 +811,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             folders = folders,
             discoveredFolders = effectiveDiscoveredFolders,
             playCountByUri = effectivePlayCountByUri,
+            mostPlayedCountByUri = mostPlayedCountByUri,
             lastPlayedAtByUri = effectiveLastPlayedAtByUri,
             relativePathByUri = relativePathMap,
             copiesByGroupId = copiesByGroupId,
             allCopiesByUri = resolvedTrackByUri,
-            searchQuery = query,
+            searchQuery = "",
             isScanning = scanning,
             scanProgressCount = progressCount,
             hasLoadedOnce = loadedOnce || persistedSongs.isNotEmpty(),
@@ -1326,6 +1350,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         searchQuery.value = query
     }
 
+    fun applyExternalSearchQuery(query: String) {
+        searchQuery.value = query
+        _externalSearchCommand.value = (++externalSearchSeq) to query
+    }
+
     fun setSearchFilter(filter: SearchFilter) {
         _searchFilter.value = filter
     }
@@ -1680,14 +1709,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (failedTrack != null) {
                 showSnackbar("Couldn't delete ${failedTrack.title}")
             } else if (canUndoTrash) {
+                refreshTrashedSongs()
                 showSnackbar(
                     text = "Moved to trash",
-                    actionLabel = "Undo",
+                    actionLabel = "View",
                     onAction = {
-                        val sender = deleteCoordinator.beginUntrashUndo(uris)
-                        if (sender != null) {
-                            _untrashIntentEvents.tryEmit(sender)
-                        }
+                        openRecentlyDeleted()
                     }
                 )
             } else {
@@ -1709,7 +1736,81 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onUntrashSucceeded() {
         refreshLibrary(announceResult = false)
+        refreshTrashedSongs()
         showSnackbar("Restored from trash")
+    }
+
+    // API 30+ Recently Deleted (Trash View)
+    fun openRecentlyDeleted() {
+        _openRecentlyDeletedEvents.tryEmit(Unit)
+        refreshTrashedSongs()
+    }
+
+    fun refreshTrashedSongs() {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.R) {
+            _trashedSongs.value = emptyList()
+            return
+        }
+        viewModelScope.launch {
+            _isLoadingTrashedSongs.value = true
+            val list = withContext(Dispatchers.IO) {
+                AndroidDeviceDeleteGateway.queryTrashedSongs(getApplication())
+            }
+            _trashedSongs.value = list
+            _isLoadingTrashedSongs.value = false
+        }
+    }
+
+    fun requestRestoreTrashedSongs(uris: List<String>) {
+        if (uris.isEmpty()) return
+        val sender = deleteCoordinator.beginUntrashUndo(uris)
+        if (sender != null) {
+            _trashRestoreIntentEvents.tryEmit(sender to uris)
+        } else {
+            showSnackbar("Couldn't restore selected songs")
+        }
+    }
+
+    fun onRestoreTrashedCompleted(resultCode: Int, uris: List<String>) {
+        if (resultCode == android.app.Activity.RESULT_OK) {
+            val uriSet = uris.mapTo(HashSet()) { com.example.data.model.canonicalContentUri(it) }
+            _trashedSongs.update { list -> list.filterNot { it.contentUri in uriSet } }
+            refreshTrashedSongs()
+            refreshLibrary(announceResult = false)
+            val count = uris.size
+            showSnackbar("Restored $count ${if (count == 1) "song" else "songs"}")
+        }
+    }
+
+    fun requestPermanentDeleteTrashedSongs(uris: List<String>) {
+        if (uris.isEmpty()) return
+        val sender = deleteCoordinator.beginPermanentDelete(uris)
+        if (sender != null) {
+            _trashPermanentDeleteIntentEvents.tryEmit(sender to uris)
+        } else {
+            showSnackbar("Couldn't delete selected songs")
+        }
+    }
+
+    fun onPermanentDeleteTrashedCompleted(resultCode: Int, uris: List<String>) {
+        if (resultCode == android.app.Activity.RESULT_OK) {
+            val uriSet = uris.mapTo(HashSet()) { com.example.data.model.canonicalContentUri(it) }
+            _trashedSongs.update { list -> list.filterNot { it.contentUri in uriSet } }
+            viewModelScope.launch {
+                repository.deleteTracksCompletely(uris)
+                val appContext = getApplication<Application>()
+                withContext(Dispatchers.IO) {
+                    uris.forEach { uri ->
+                        AlbumArtCache.deleteForTrack(appContext, uri)
+                        NowPlayingArtworkProcessor.deleteForTrack(appContext, uri)
+                        WaveformAnalyzer.deleteForTrack(appContext, uri)
+                    }
+                }
+                refreshTrashedSongs()
+                val count = uris.size
+                showSnackbar("Deleted $count ${if (count == 1) "song" else "songs"} permanently")
+            }
+        }
     }
 
     // Section 10: Multi-select management

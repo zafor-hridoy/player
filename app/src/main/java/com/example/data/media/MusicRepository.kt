@@ -324,31 +324,33 @@ class MusicRepository(
     }
 
     suspend fun addTrackToPlaylist(playlistId: Long, trackUri: String): Boolean {
-        return dao.addTracksToPlaylistBatch(playlistId, listOf(trackUri)) > 0
+        return dao.addTracksToPlaylistBatch(playlistId, listOf(com.example.data.model.canonicalContentUri(trackUri))) > 0
     }
 
     suspend fun addTracksToPlaylist(playlistId: Long, trackUris: List<String>): Int {
-        return dao.addTracksToPlaylistBatch(playlistId, trackUris)
+        return dao.addTracksToPlaylistBatch(playlistId, trackUris.map { com.example.data.model.canonicalContentUri(it) })
     }
 
     suspend fun removeTrackFromPlaylist(playlistId: Long, trackUri: String) {
-        dao.removeTrackFromPlaylist(playlistId, trackUri)
+        dao.removeTrackFromPlaylist(playlistId, com.example.data.model.canonicalContentUri(trackUri))
     }
 
     suspend fun reorderPlaylistTracks(playlistId: Long, orderedTrackUris: List<String>) {
-        dao.reorderPlaylistTracks(playlistId, orderedTrackUris)
+        dao.reorderPlaylistTracks(playlistId, orderedTrackUris.map { com.example.data.model.canonicalContentUri(it) })
     }
 
     suspend fun toggleFavorite(trackUri: String, currentlyFavorite: Boolean) {
+        val canonical = com.example.data.model.canonicalContentUri(trackUri)
         if (currentlyFavorite) {
-            dao.removeFavorite(trackUri)
+            dao.removeFavorite(canonical)
+            if (canonical != trackUri) dao.removeFavorite(trackUri)
         } else {
-            dao.addFavorite(FavoriteTrackEntity(trackUri = trackUri))
+            dao.addFavorite(FavoriteTrackEntity(trackUri = canonical))
         }
     }
 
     suspend fun setFavoritesBatch(trackUris: List<String>, makeFavorite: Boolean) {
-        dao.setFavoritesBatch(trackUris, makeFavorite)
+        dao.setFavoritesBatch(trackUris.map { com.example.data.model.canonicalContentUri(it) }, makeFavorite)
     }
 
     suspend fun recordDownload(id: String, fileName: String, savedUri: String, sourceUrl: String) {
@@ -356,7 +358,7 @@ class MusicRepository(
             DownloadRecordEntity(
                 id = id,
                 fileName = fileName,
-                savedUri = savedUri,
+                savedUri = com.example.data.model.canonicalContentUri(savedUri),
                 sourceUrl = sourceUrl
             )
         )
@@ -364,12 +366,18 @@ class MusicRepository(
 
     suspend fun hideTracks(tracks: List<HiddenTrackEntity>) {
         if (tracks.isEmpty()) return
-        dao.insertHiddenTracks(tracks)
+        dao.insertHiddenTracks(
+            tracks.map { it.copy(trackUri = com.example.data.model.canonicalContentUri(it.trackUri)) }
+        )
     }
 
     suspend fun unhideTracks(trackUris: List<String>) {
         if (trackUris.isEmpty()) return
-        trackUris.chunked(500).forEach { chunk ->
+        val normalized = trackUris.flatMap { uri ->
+            val canonical = com.example.data.model.canonicalContentUri(uri)
+            if (canonical == uri) listOf(canonical) else listOf(uri, canonical)
+        }.distinct()
+        normalized.chunked(500).forEach { chunk ->
             dao.deleteHiddenTracks(chunk)
         }
     }
@@ -379,7 +387,11 @@ class MusicRepository(
     }
 
     suspend fun deleteTracksCompletely(trackUris: List<String>) {
-        dao.deleteTracksCompletely(trackUris)
+        val normalized = trackUris.flatMap { uri ->
+            val canonical = com.example.data.model.canonicalContentUri(uri)
+            if (canonical == uri) listOf(canonical) else listOf(uri, canonical)
+        }.distinct()
+        dao.deleteTracksCompletely(normalized)
     }
 
     suspend fun replaceSearchIndex(entries: List<SearchIndexEntity>) {

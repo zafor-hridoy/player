@@ -50,9 +50,11 @@ class DeleteFlowCoordinatorTest {
         override val sdkInt: Int,
         var legacyWriteGranted: Boolean = true,
         var trashSenderFactory: (List<String>, Boolean) -> IntentSender? = { _, _ -> null },
+        var deleteSenderFactory: (List<String>) -> IntentSender? = { _ -> null },
         var directDeleteHandler: (String) -> DirectDeleteOutcome = { DirectDeleteOutcome.Deleted }
     ) : DeviceDeleteGateway {
         val trashCalls = mutableListOf<Pair<List<String>, Boolean>>()
+        val permanentDeleteCalls = mutableListOf<List<String>>()
         val directDeleteCalls = mutableListOf<String>()
 
         override fun hasLegacyWritePermission(): Boolean = legacyWriteGranted
@@ -60,6 +62,11 @@ class DeleteFlowCoordinatorTest {
         override fun createTrashIntentSender(uris: List<String>, isTrashed: Boolean): IntentSender? {
             trashCalls.add(uris to isTrashed)
             return trashSenderFactory(uris, isTrashed)
+        }
+
+        override fun createDeleteIntentSender(uris: List<String>): IntentSender? {
+            permanentDeleteCalls.add(uris)
+            return deleteSenderFactory(uris)
         }
 
         override fun deleteUriDirect(uri: String): DirectDeleteOutcome {
@@ -160,5 +167,32 @@ class DeleteFlowCoordinatorTest {
         val grantedResult = DeleteFlowCoordinator(grantedGateway).beginDeviceDelete(listOf(track))
         assertTrue(grantedResult is DeleteRequestResult.Completed)
         assertEquals(listOf(track.contentUri), grantedGateway.directDeleteCalls)
+    }
+
+    @Test
+    fun `API 30 plus beginPermanentDelete dispatches createDeleteRequest and formatDeletesInDays formats days`() {
+        val permSender = fakeIntentSender(99)
+        val gateway = FakeDeleteGateway(
+            sdkInt = Build.VERSION_CODES.R,
+            deleteSenderFactory = { permSender }
+        )
+        val coordinator = DeleteFlowCoordinator(gateway)
+        val uris = listOf(
+            "content://media/external/audio/media/10",
+            "content://media/external/audio/media/11"
+        )
+        val sender = coordinator.beginPermanentDelete(uris)
+        assertEquals(permSender, sender)
+        assertEquals(listOf(uris), gateway.permanentDeleteCalls)
+
+        val now = 1_700_000_000L
+        assertEquals(
+            "Deletes in 12 days",
+            AndroidDeviceDeleteGateway.formatDeletesInDays(dateExpiresSec = now + 12L * 86_400L, nowSec = now)
+        )
+        assertEquals(
+            "Deletes in 0 days",
+            AndroidDeviceDeleteGateway.formatDeletesInDays(dateExpiresSec = now - 60L, nowSec = now)
+        )
     }
 }

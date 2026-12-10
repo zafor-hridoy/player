@@ -3,15 +3,29 @@ package com.example.data.media
 import android.app.Activity
 import android.app.RecoverableSecurityException
 import android.content.ContentResolver
+import android.content.ContentUris
 import android.content.Context
 import android.content.IntentSender
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.provider.MediaStore
+import androidx.compose.runtime.Immutable
 import androidx.core.content.ContextCompat
 import com.example.data.model.AudioTrack
 import java.io.File
+
+@Immutable
+data class TrashedSong(
+    val id: Long,
+    val contentUri: String,
+    val title: String,
+    val artist: String,
+    val durationMs: Long,
+    val dateExpiresSec: Long,
+    val expiresLabel: String
+)
 
 /**
  * Pure platform-agnostic gateway for system delete/trash operations so Section 10's API 30+,
@@ -22,6 +36,7 @@ interface DeviceDeleteGateway {
     val sdkInt: Int
     fun hasLegacyWritePermission(): Boolean
     fun createTrashIntentSender(uris: List<String>, isTrashed: Boolean): IntentSender?
+    fun createDeleteIntentSender(uris: List<String>): IntentSender? = null
     fun deleteUriDirect(uri: String): DirectDeleteOutcome
 }
 
@@ -110,6 +125,13 @@ class DeleteFlowCoordinator(
         val mediaStoreUris = uris.filter(::isMediaStoreUri)
         if (mediaStoreUris.isEmpty()) return null
         return gateway.createTrashIntentSender(mediaStoreUris, isTrashed = false)
+    }
+
+    fun beginPermanentDelete(uris: List<String>): IntentSender? {
+        if (uris.isEmpty() || gateway.sdkInt < Build.VERSION_CODES.R) return null
+        val mediaStoreUris = uris.filter(::isMediaStoreUri)
+        if (mediaStoreUris.isEmpty()) return null
+        return gateway.createDeleteIntentSender(mediaStoreUris)
     }
 
     fun onIntentSenderResult(
@@ -240,6 +262,15 @@ class AndroidDeviceDeleteGateway(
         }.getOrNull()
     }
 
+    override fun createDeleteIntentSender(uris: List<String>): IntentSender? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        val parsed = uris.mapNotNull { runCatching { Uri.parse(it) }.getOrNull() }
+        if (parsed.isEmpty()) return null
+        return runCatching {
+            MediaStore.createDeleteRequest(appContext.contentResolver, parsed).intentSender
+        }.getOrNull()
+    }
+
     override fun deleteUriDirect(uri: String): DirectDeleteOutcome {
         return try {
             val parsed = Uri.parse(uri)
@@ -267,6 +298,91 @@ class AndroidDeviceDeleteGateway(
             }
         } catch (t: Throwable) {
             DirectDeleteOutcome.Failed(t.message ?: "Delete failed")
+        }
+    }
+
+    companion object {
+        fun formatDeletesInDays(
+            dateExpiresSec: Long,
+            nowSec: Long = System.currentTimeMillis() / 1000L
+        ): String {
+            val days = if (dateExpiresSec <= 0L) {
+                30
+            } else if (dateExpiresSec <= nowSec) {
+                0
+            } else {
+                ((dateExpiresSec - nowSec + 86_399L) / 86_400L).toInt().coerceAtLeast(1)
+            }
+            return "Deletes in $days days"
+        }
+
+        fun queryTrashedSongs(context: Context): List<TrashedSong> {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return emptyList()
+            val resolver = context.applicationContext?.contentResolver ?: context.contentResolver
+            val projection = arrayOf(
+                MediaStore.Audio.Media._ID,
+                MediaStore.Audio.Media.TITLE,
+                MediaStore.Audio.Media.ARTIST,
+                MediaStore.Audio.Media.DISPLAY_NAME,
+                MediaStore.Audio.Media.DURATION,
+                MediaStore.Audio.Media.DATE_EXPIRES
+            )
+            val queryArgs = Bundle().apply {
+                putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_ONLY)
+                putString(
+                    ContentResolver.QUERY_ARG_SQL_SORT_ORDER,
+                    "${MediaStore.Audio.Media.DATE_EXPIRES} ASC"
+                )
+            }
+            val nowSec = System.currentTimeMillis() / 1000L
+            val results = mutableListOf<TrashedSong>()
+            runCatching {
+                resolver.query(
+                    MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                    projection,
+                    queryArgs,
+                    null
+                )?.use { cursor ->
+                    val idCol = cursor.getColumnIndex(MediaStore.Audio.Media._ID)
+                    val titleCol = cursor.getColumnIndex(MediaStore.Audio.Media.TITLE)
+                    val artistCol = cursor.getColumnIndex(MediaStore.Audio.Media.ARTIST)
+                    val nameCol = cursor.getColumnIndex(MediaStore.Audio.Media.DISPLAY_NAME)
+                    val durCol = cursor.getColumnIndex(MediaStore.Audio.Media.DURATION)
+                    val expCol = cursor.getColumnIndex(MediaStore.Audio.Media.DATE_EXPIRES)
+                    if (idCol < 0) return@use
+
+                    while (cursor.moveToNext()) {
+                        val id = cursor.getLong(idCol)
+                        val contentUri = ContentUris.withAppendedId(
+                            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                            id
+                        ).toString()
+                        val displayName = if (nameCol >= 0) cursor.getString(nameCol).orEmpty() else ""
+                        val rawTitle = if (titleCol >= 0) cursor.getString(titleCol).orEmpty() else ""
+                        val rawArtist = if (artistCol >= 0) cursor.getString(artistCol).orEmpty().trim() else ""
+                        val parsed = TrackMetadataParser.parse(
+                            rawTitle = rawTitle.ifBlank { displayName.ifBlank { "Unknown track" } },
+                            rawArtist = rawArtist
+                        )
+                        val cleanedTitle = parsed.title.ifBlank { displayName.ifBlank { "Unknown track" } }
+                        val artist = parsed.artist.ifBlank { TrackMetadataParser.UNKNOWN_ARTIST }
+                        val durationMs = if (durCol >= 0) cursor.getLong(durCol).coerceAtLeast(0L) else 0L
+                        val expiresSec = if (expCol >= 0) cursor.getLong(expCol).coerceAtLeast(0L) else 0L
+                        results.add(
+                            TrashedSong(
+                                id = id,
+                                contentUri = com.example.data.model.canonicalContentUri(contentUri),
+                                title = cleanedTitle,
+                                artist = artist,
+                                durationMs = durationMs,
+                                dateExpiresSec = expiresSec,
+                                expiresLabel = formatDeletesInDays(expiresSec, nowSec)
+                            )
+                        )
+                    }
+                }
+            }
+            return results
         }
     }
 }

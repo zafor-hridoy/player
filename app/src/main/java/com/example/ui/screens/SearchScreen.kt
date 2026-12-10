@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -33,6 +34,9 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
@@ -56,21 +60,38 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
+import kotlin.math.abs
 import com.example.data.model.AlbumGroup
 import com.example.data.model.ArtistGroup
 import com.example.data.model.AudioTrack
@@ -99,6 +120,121 @@ import com.example.ui.theme.PulseType
 import com.example.ui.theme.pressScale
 
 /**
+ * Stable single-instance search input field that owns local [TextFieldValue] state to preserve IME
+ * composition and selection, requests focus once on mount, and debounces updates to the ViewModel
+ * without ever writing ViewModel state back mid-typing.
+ */
+@Composable
+internal fun SearchInputField(
+    initialQuery: String,
+    externalQueryCommand: Pair<Int, String>?,
+    onDebouncedQueryChange: (String) -> Unit,
+    onSubmitSearch: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val tokens = EncordeThemeTokens
+    val focusRequester = remember { FocusRequester() }
+    var textFieldValue by remember {
+        mutableStateOf(
+            TextFieldValue(
+                text = initialQuery,
+                selection = TextRange(initialQuery.length)
+            )
+        )
+    }
+
+    LaunchedEffect(Unit) {
+        runCatching { focusRequester.requestFocus() }
+    }
+
+    LaunchedEffect(externalQueryCommand?.first) {
+        if (externalQueryCommand != null) {
+            val externalText = externalQueryCommand.second
+            if (textFieldValue.text != externalText) {
+                textFieldValue = TextFieldValue(
+                    text = externalText,
+                    selection = TextRange(externalText.length)
+                )
+            }
+        }
+    }
+
+    LaunchedEffect(textFieldValue.text) {
+        val currentText = textFieldValue.text
+        if (currentText.isEmpty()) {
+            onDebouncedQueryChange("")
+        } else {
+            delay(80L)
+            onDebouncedQueryChange(currentText)
+        }
+    }
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(PulseRadius.Field))
+            .background(tokens.surfaceRaised)
+            .border(1.dp, tokens.outlineStrong, RoundedCornerShape(PulseRadius.Field))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Search,
+            contentDescription = null,
+            tint = tokens.accent,
+            modifier = Modifier.size(18.dp)
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        Box(modifier = Modifier.weight(1f)) {
+            if (textFieldValue.text.isEmpty()) {
+                Text(
+                    text = "Search songs, artists, albums, folders",
+                    style = PulseType.body,
+                    color = tokens.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            BasicTextField(
+                value = textFieldValue,
+                onValueChange = { next -> textFieldValue = next },
+                textStyle = PulseType.body.copy(color = tokens.textPrimary),
+                cursorBrush = SolidColor(tokens.accent),
+                singleLine = true,
+                enabled = true,
+                readOnly = false,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(
+                    onSearch = { onSubmitSearch(textFieldValue.text) }
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusRequester(focusRequester)
+                    .testTag("search_input")
+            )
+        }
+        if (textFieldValue.text.isNotEmpty()) {
+            IconButton(
+                onClick = {
+                    textFieldValue = TextFieldValue("")
+                    onDebouncedQueryChange("")
+                },
+                modifier = Modifier
+                    .size(24.dp)
+                    .testTag("search_clear_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Clear search",
+                    tint = tokens.textSecondary,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+    }
+}
+
+/**
  * Section 11 Search Screen:
  * - Before typing: Recent searches (last 8; tap, X to remove, "Clear") + Recently played cookie row.
  * - While typing: Filter chips (All · Songs · Artists · Albums · Folders · Playlists, 150ms crossfade).
@@ -107,7 +243,7 @@ import com.example.ui.theme.pressScale
  * - Matched characters highlighted (`bodyStrong` + primary; rest secondary).
  * - No results: "No matches for “{query}”." + "Check the spelling or try an artist or album name."
  *   + "Rescan device audio" text button.
- * - Scrolling hides keyboard; stable keys + contentType throughout.
+ * - Hides keyboard ONLY on real user vertical drag gesture past threshold; stable keys throughout.
  */
 @Composable
 fun SearchScreen(
@@ -116,6 +252,7 @@ fun SearchScreen(
     activeFilter: SearchFilter,
     recentSearches: List<String>,
     recentlyPlayedTracks: List<AudioTrack>,
+    playCountByUri: Map<String, Int> = emptyMap(),
     currentTrackUri: String?,
     isPlaying: Boolean,
     hasMiniPlayer: Boolean,
@@ -137,37 +274,69 @@ fun SearchScreen(
     val tokens = EncordeThemeTokens
     val reducedMotion = LocalReducedMotion.current
     val keyboardController = LocalSoftwareKeyboardController.current
+    val density = LocalDensity.current
     val bottomPad = if (hasMiniPlayer) 96.dp else 24.dp
 
-    if (query.isBlank()) {
-        val preTypeListState = rememberLazyListState()
-        val preTypeScrolled by remember(preTypeListState) {
-            derivedStateOf {
-                preTypeListState.firstVisibleItemIndex > 0 || preTypeListState.firstVisibleItemScrollOffset > 0
+    val dragDismissThresholdPx = remember(density) { with(density) { 24.dp.toPx() } }
+    var dragAccumPx by remember { mutableFloatStateOf(0f) }
+    var dismissedThisDrag by remember { mutableStateOf(false) }
+    val dragDismissKeyboardConnection = remember(keyboardController, dragDismissThresholdPx) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput) {
+                    val deltaY = abs(available.y)
+                    if (!dismissedThisDrag && deltaY > 0f) {
+                        dragAccumPx += deltaY
+                        if (dragAccumPx >= dragDismissThresholdPx) {
+                            dismissedThisDrag = true
+                            keyboardController?.hide()
+                        }
+                    }
+                } else {
+                    dragAccumPx = 0f
+                    dismissedThisDrag = false
+                }
+                return Offset.Zero
             }
-        }
-        LaunchedEffect(preTypeScrolled) {
-            onScrolledChanged(preTypeScrolled)
-        }
-        LaunchedEffect(preTypeListState.isScrollInProgress) {
-            if (preTypeListState.isScrollInProgress) {
-                keyboardController?.hide()
-            }
-        }
 
-        LazyColumn(
-            state = preTypeListState,
-            modifier = modifier
-                .fillMaxSize()
-                .testTag("search_empty_query_list"),
-            contentPadding = PaddingValues(
-                start = PulseSpace.Screen,
-                end = PulseSpace.Screen,
-                top = 12.dp,
-                bottom = bottomPad
-            ),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
-        ) {
+            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                dragAccumPx = 0f
+                dismissedThisDrag = false
+                return Velocity.Zero
+            }
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .imePadding()
+            .nestedScroll(dragDismissKeyboardConnection)
+    ) {
+        if (query.isBlank()) {
+            val preTypeListState = rememberLazyListState()
+            val preTypeScrolled by remember(preTypeListState) {
+                derivedStateOf {
+                    preTypeListState.firstVisibleItemIndex > 0 || preTypeListState.firstVisibleItemScrollOffset > 0
+                }
+            }
+            LaunchedEffect(preTypeScrolled) {
+                onScrolledChanged(preTypeScrolled)
+            }
+
+            LazyColumn(
+                state = preTypeListState,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .testTag("search_empty_query_list"),
+                contentPadding = PaddingValues(
+                    start = PulseSpace.Screen,
+                    end = PulseSpace.Screen,
+                    top = 12.dp,
+                    bottom = bottomPad
+                ),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
             if (recentSearches.isNotEmpty()) {
                 item(key = "recent_searches_header", contentType = "search_section_header") {
                     Row(
@@ -320,10 +489,10 @@ fun SearchScreen(
                 }
             }
         }
-        return
+        return@Box
     }
 
-    Column(modifier = modifier.fillMaxSize()) {
+    Column(modifier = Modifier.fillMaxSize()) {
         // Filter chips (All · Songs · Artists · Albums · Folders · Playlists, tab pill style)
         SearchFilterChipsRow(
             activeFilter = activeFilter,
@@ -365,11 +534,6 @@ fun SearchScreen(
                 }
                 LaunchedEffect(resultsScrolled) {
                     onScrolledChanged(resultsScrolled)
-                }
-                LaunchedEffect(resultsListState.isScrollInProgress) {
-                    if (resultsListState.isScrollInProgress) {
-                        keyboardController?.hide()
-                    }
                 }
 
                 LazyColumn(
@@ -444,9 +608,13 @@ fun SearchScreen(
                             key = { _, track -> "search_song_${track.contentUri}" },
                             contentType = { _, _ -> "search_song_row" }
                         ) { _, track ->
+                            val rowPlayCount = playCountByUri[
+                                com.example.data.model.canonicalContentUri(track.contentUri)
+                            ] ?: playCountByUri[track.contentUri] ?: 0
                             SearchSongRow(
                                 track = track,
                                 query = query,
+                                playCount = rowPlayCount,
                                 isCurrentTrack = track.contentUri == currentTrackUri,
                                 isPlaying = isPlaying,
                                 onClick = {
@@ -567,6 +735,7 @@ fun SearchScreen(
                 }
             }
         }
+    }
     }
 }
 
@@ -807,6 +976,7 @@ private fun TopResultCard(
 private fun SearchSongRow(
     track: AudioTrack,
     query: String,
+    playCount: Int = 0,
     isCurrentTrack: Boolean,
     isPlaying: Boolean,
     onClick: () -> Unit,
@@ -814,6 +984,9 @@ private fun SearchSongRow(
 ) {
     val tokens = EncordeThemeTokens
     val haptic = LocalHapticFeedback.current
+    val playCountCaption = remember(playCount) {
+        com.example.data.model.formatPlayCountCaption(playCount)
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -857,14 +1030,26 @@ private fun SearchSongRow(
             )
         }
         Spacer(modifier = Modifier.width(8.dp))
-        if (isCurrentTrack) {
-            MiniRibbonIndicator(isPlaying = isPlaying, modifier = Modifier.padding(horizontal = 4.dp))
-        } else {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            if (isCurrentTrack) {
+                MiniRibbonIndicator(isPlaying = isPlaying, modifier = Modifier.padding(end = 2.dp))
+            }
             Text(
                 text = formatDuration(track.durationMs),
                 style = PulseType.tabularCaption,
                 color = tokens.textSecondary
             )
+            if (playCountCaption != null) {
+                Text(
+                    text = playCountCaption,
+                    style = PulseType.caption,
+                    color = tokens.textSecondary,
+                    maxLines = 1
+                )
+            }
         }
         IconButton(
             onClick = onOpenMenu,
@@ -1192,6 +1377,7 @@ private fun rememberHighlightedText(
 fun ArtistDetailScreen(
     artistName: String,
     tracks: List<AudioTrack>,
+    playCountByUri: Map<String, Int> = emptyMap(),
     currentTrackUri: String?,
     isPlaying: Boolean,
     hasMiniPlayer: Boolean,
@@ -1345,11 +1531,15 @@ fun ArtistDetailScreen(
                         key = { _, t -> "artist_track_${t.contentUri}" },
                         contentType = { _, _ -> "artist_track_row" }
                     ) { idx, track ->
+                        val rowPlayCount = playCountByUri[
+                            com.example.data.model.canonicalContentUri(track.contentUri)
+                        ] ?: playCountByUri[track.contentUri] ?: 0
                         TrackListItem(
                             track = track,
                             trackNumber = idx + 1,
                             isCurrentTrack = track.contentUri == currentTrackUri,
                             isPlaying = isPlaying,
+                            playCount = rowPlayCount,
                             onClick = { onPlayTrack(track, tracks, artistName) },
                             onToggleFavorite = { onToggleFavorite(track) },
                             onOpenMenu = { onOpenTrackMenu(track) },

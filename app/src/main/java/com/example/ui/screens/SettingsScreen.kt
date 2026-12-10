@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import android.net.Uri
+import android.os.Build
 import android.provider.DocumentsContract
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -38,6 +39,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FolderOff
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Refresh
@@ -105,6 +107,7 @@ fun SettingsScreen(
     onRestoreDefaultExcludedFolders: () -> Unit = {},
     onRestoreHiddenTrack: (String) -> Unit = {},
     onRestoreAllHiddenTracks: () -> Unit = {},
+    onOpenRecentlyDeleted: () -> Unit = {},
     onRescanLibrary: () -> Unit
 ) {
     BackHandler(onBack = onBack)
@@ -504,6 +507,46 @@ fun SettingsScreen(
                             tint = tokens.accent,
                             modifier = Modifier.size(22.dp)
                         )
+                    }
+
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        HorizontalDivider(color = tokens.outline)
+
+                        // Recently deleted (API 30+ MediaStore Trash)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(PulseRadius.ListRow))
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onOpenRecentlyDeleted()
+                                }
+                                .padding(vertical = 2.dp)
+                                .testTag("settings_recently_deleted_row"),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Recently deleted",
+                                    style = PulseType.bodyStrong,
+                                    color = tokens.textPrimary
+                                )
+                                Text(
+                                    text = "Restore or permanently delete trashed songs",
+                                    style = PulseType.caption,
+                                    color = tokens.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = "Open recently deleted",
+                                tint = tokens.accent,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
                     }
                 }
             }

@@ -20,20 +20,23 @@ data class ParsedTrackMetadata(
  */
 object TrackMetadataParser {
 
-    const val METADATA_VERSION = 2
+    const val METADATA_VERSION = 3
     const val UNKNOWN_ARTIST = "Unknown artist"
 
     private val fileExtRegex = Regex("""\.(mp3|m4a|wav|flac|ogg|opus|aac|webm|wma|mp4)$""", RegexOption.IGNORE_CASE)
     private val pipeSuffixRegex = Regex("""\s*\|.*$""")
     private val noiseTagRegex = Regex(
-        """\s*[\(\[]\s*(?:official(?:\s+(?:music|lyric|lyrics|audio|hd|4k))?\s*(?:video|audio|visualizer|mv)?|""" +
-            """music\s+video|lyric(?:s)?\s*(?:video)?|audio\s*(?:only)?|full\s+(?:song|audio|video|hd)|""" +
-            """visualizer|mv|m/v|hd|hq|4k|uhd|320\s*kbps|256\s*kbps|192\s*kbps|128\s*kbps|mp3|""" +
+        """\s*[\(\[]\s*(?:official(?:\s+(?:music|lyric(?:s)?|audio|hd|4k))?\s*(?:video|audio|visuali[sz]er|mv)?|""" +
+            """music\s+video|lyric(?:s)?\s*(?:video|visuali[sz]er)?|audio\s*(?:only)?|full\s+(?:song|audio|video|hd)|""" +
+            """visuali[sz]er|mv|m/v|hd|hq|4k|uhd|320\s*kbps|256\s*kbps|192\s*kbps|128\s*kbps|mp3|""" +
             """download|y2mate[^\)\]]*|explicit|clean\s+version)\s*[\)\]]""",
         RegexOption.IGNORE_CASE
     )
     private val trailingTitleFillerBeforeSepOrEndRegex = Regex(
-        """(?<=\S)\s+\b(?:lyrical\s+video|full\s+song|full\s+video|audio\s+song|video\s+song|official\s+song|lyrical|lyrics|lyric)\b(?=\s+[-–—|]|\s*[–—|]|\s*$)""",
+        """(?<=\S)\s+\b(?:official\s+lyric(?:s)?\s+visuali[sz]er|official\s+lyric(?:s)?\s+video|""" +
+            """official\s+visuali[sz]er|lyric(?:s)?\s+visuali[sz]er|lyric(?:s)?\s+video|""" +
+            """lyrical\s+video|visuali[sz]er|full\s+song|full\s+video|audio\s+song|""" +
+            """video\s+song|official\s+song|lyrical|lyrics|lyric)\b(?=\s+[-–—|]|\s*[–—|]|\s*$)""",
         RegexOption.IGNORE_CASE
     )
     private val downloaderPrefixRegex = Regex(

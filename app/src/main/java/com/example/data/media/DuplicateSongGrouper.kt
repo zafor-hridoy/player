@@ -319,4 +319,28 @@ object DuplicateSongGrouper {
             )
         }
     }
+
+    /**
+     * Most Played ordering contract:
+     * - Only groups with `totalPlayCount >= 1`
+     * - One entry per duplicate group (group count = sum of copies)
+     * - `ORDER BY totalPlayCount DESC, maxLastPlayedAt DESC, title ASC` (case-insensitive)
+     * - Excludes hidden/deleted tracks (caller filters hidden/deleted before grouping or passes `excludedUris`)
+     */
+    fun computeMostPlayedGroups(
+        duplicateGroups: List<DuplicateGroup>,
+        excludedUris: Set<String> = emptySet()
+    ): List<DuplicateGroup> {
+        return duplicateGroups.asSequence()
+            .filter { group ->
+                group.totalPlayCount >= 1 &&
+                    group.copies.any { it.contentUri !in excludedUris }
+            }
+            .sortedWith(
+                compareByDescending<DuplicateGroup> { it.totalPlayCount }
+                    .thenByDescending { it.maxLastPlayedAt }
+                    .thenBy { it.primary.displayTitle.ifBlank { it.primary.title }.lowercase() }
+            )
+            .toList()
+    }
 }

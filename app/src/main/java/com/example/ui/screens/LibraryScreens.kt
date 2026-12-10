@@ -320,11 +320,15 @@ fun SongsTabContent(
                 contentType = { _, _ -> "track_row" }
             ) { idx, track ->
                 val isSelected = track.contentUri in selectedTrackUris
+                val rowPlayCount = libraryState.playCountByUri[
+                    com.example.data.model.canonicalContentUri(track.contentUri)
+                ] ?: libraryState.playCountByUri[track.contentUri] ?: 0
                 TrackListItem(
                     track = track,
                     trackNumber = idx + 1,
                     isCurrentTrack = track.contentUri == currentTrackUri,
                     isPlaying = isPlaying,
+                    playCount = rowPlayCount,
                     selectionMode = selectionMode,
                     isSelected = isSelected,
                     onClick = {
@@ -360,6 +364,7 @@ fun PlaylistsTabContent(
     playlists: List<PlaylistWithTracks>,
     autoPlaylists: List<AutoPlaylist>,
     playCountByUri: Map<String, Int> = emptyMap(),
+    mostPlayedCountByUri: Map<String, Int> = emptyMap(),
     sortOrder: TabSortOrder,
     onChangeSort: (SortField, SortDirection) -> Unit,
     requestedPlaylistId: Long? = null,
@@ -415,6 +420,7 @@ fun PlaylistsTabContent(
         UserPlaylistDetailView(
             playlist = activePlaylist,
             totalDurationMs = totalDurationMs,
+            playCountByUri = playCountByUri,
             currentTrackUri = currentTrackUri,
             isPlaying = isPlaying,
             bottomPad = bottomPad,
@@ -442,8 +448,11 @@ fun PlaylistsTabContent(
     if (activeAuto != null) {
         BackHandler { selectedAutoKind = null }
         val totalMs = remember(activeAuto.tracks) { activeAuto.tracks.sumOf { it.durationMs } }
-        val showCounts = activeAuto.kind == AutoPlaylistKind.RECENTLY_PLAYED ||
-            activeAuto.kind == AutoPlaylistKind.MOST_PLAYED
+        val activeCounts = if (activeAuto.kind == AutoPlaylistKind.MOST_PLAYED && mostPlayedCountByUri.isNotEmpty()) {
+            mostPlayedCountByUri
+        } else {
+            playCountByUri
+        }
         DetailTrackListView(
             title = activeAuto.kind.title,
             subtitle = "${activeAuto.tracks.size} ${if (activeAuto.tracks.size == 1) "song" else "songs"}  •  ${formatDuration(totalMs)}",
@@ -455,7 +464,7 @@ fun PlaylistsTabContent(
             isPlaying = isPlaying,
             bottomPad = bottomPad,
             scrollToTopTrigger = scrollToTopTrigger,
-            playCountByUri = if (showCounts) playCountByUri else emptyMap(),
+            playCountByUri = activeCounts,
             onBack = { selectedAutoKind = null },
             onPlayTrack = onPlayTrack,
             onPlayAllTracks = onPlayAllTracks,
@@ -738,6 +747,7 @@ fun PlaylistsTabContent(
 private fun UserPlaylistDetailView(
     playlist: PlaylistWithTracks,
     totalDurationMs: Long,
+    playCountByUri: Map<String, Int> = emptyMap(),
     currentTrackUri: String?,
     isPlaying: Boolean,
     bottomPad: Dp,
@@ -898,13 +908,33 @@ private fun UserPlaylistDetailView(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            Text(
-                                text = "${track.artist}  •  ${formatDuration(track.durationMs)}",
-                                style = TabularTimeStyle,
-                                color = tokens.textSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            val rowPlayCount = playCountByUri[
+                                com.example.data.model.canonicalContentUri(track.contentUri)
+                            ] ?: playCountByUri[track.contentUri] ?: 0
+                            val playCountCaption = remember(rowPlayCount) {
+                                com.example.data.model.formatPlayCountCaption(rowPlayCount)
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "${track.artist}  •  ${formatDuration(track.durationMs)}",
+                                    style = TabularTimeStyle,
+                                    color = tokens.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                if (playCountCaption != null) {
+                                    Text(
+                                        text = playCountCaption,
+                                        style = PulseType.caption,
+                                        color = tokens.textSecondary,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
                         }
                         IconButton(
                             onClick = { onToggleFavorite(track) },
@@ -1005,6 +1035,7 @@ private fun UserPlaylistDetailView(
 @Composable
 fun AlbumsTabContent(
     albums: List<AlbumGroup>,
+    playCountByUri: Map<String, Int> = emptyMap(),
     sortOrder: TabSortOrder,
     onChangeSort: (SortField, SortDirection) -> Unit,
     requestedAlbumName: String?,
@@ -1048,6 +1079,7 @@ fun AlbumsTabContent(
             isPlaying = isPlaying,
             bottomPad = bottomPad,
             scrollToTopTrigger = scrollToTopTrigger,
+            playCountByUri = playCountByUri,
             onBack = { selectedAlbumName = null },
             onPlayTrack = onPlayTrack,
             onPlayAllTracks = onPlayAllTracks,
@@ -1165,6 +1197,7 @@ fun AlbumsTabContent(
 @Composable
 fun FoldersTabContent(
     folders: List<FolderGroup>,
+    playCountByUri: Map<String, Int> = emptyMap(),
     sortOrder: TabSortOrder,
     onChangeSort: (SortField, SortDirection) -> Unit,
     requestedFolderName: String? = null,
@@ -1208,6 +1241,7 @@ fun FoldersTabContent(
             isPlaying = isPlaying,
             bottomPad = bottomPad,
             scrollToTopTrigger = scrollToTopTrigger,
+            playCountByUri = playCountByUri,
             onBack = { selectedFolderName = null },
             onPlayTrack = onPlayTrack,
             onPlayAllTracks = onPlayAllTracks,
@@ -1316,6 +1350,7 @@ fun FoldersTabContent(
 @Composable
 fun FavoritesScreen(
     favoriteTracks: List<AudioTrack>,
+    playCountByUri: Map<String, Int> = emptyMap(),
     currentTrackUri: String?,
     isPlaying: Boolean,
     hasMiniPlayer: Boolean,
@@ -1366,6 +1401,7 @@ fun FavoritesScreen(
         currentTrackUri = currentTrackUri,
         isPlaying = isPlaying,
         bottomPad = bottomPad,
+        playCountByUri = playCountByUri,
         onBack = onBack,
         onPlayTrack = onPlayTrack,
         onPlayAllTracks = onPlayAllTracks,
@@ -1461,12 +1497,15 @@ private fun DetailTrackListView(
                         key = { _, track -> track.contentUri },
                         contentType = { _, _ -> "detail_track_row" }
                     ) { idx, track ->
+                        val rowPlayCount = playCountByUri[
+                            com.example.data.model.canonicalContentUri(track.contentUri)
+                        ] ?: playCountByUri[track.contentUri] ?: 0
                         TrackListItem(
                             track = track,
                             trackNumber = idx + 1,
                             isCurrentTrack = track.contentUri == currentTrackUri,
                             isPlaying = isPlaying,
-                            playCount = playCountByUri[track.contentUri],
+                            playCount = rowPlayCount,
                             onClick = { onPlayTrack(track, tracks, sourceLabel) },
                             onToggleFavorite = { onToggleFavorite(track) },
                             onOpenMenu = { onOpenTrackMenu(track) },

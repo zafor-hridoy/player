@@ -83,12 +83,30 @@ interface MusicDao {
     @Transaction
     suspend fun upsertSongsPreservingStats(songs: List<SongEntity>) {
         if (songs.isEmpty()) return
-        val existingByUri = getAllSongsSync().associateBy { it.contentUri }
-        val playStatsByUri = getAllPlayEventStatsSync().associateBy { it.trackUri }
-        val merged = songs.map { song ->
-            val prev = existingByUri[song.contentUri]
+        val existingByUri = HashMap<String, SongEntity>(songs.size * 2)
+        for (existing in getAllSongsSync()) {
+            existingByUri[com.example.data.model.canonicalContentUri(existing.contentUri)] = existing
+        }
+        val playStatsByUri = HashMap<String, PlayHistoryEntity>()
+        for (stat in getAllPlayEventStatsSync()) {
+            val canonical = com.example.data.model.canonicalContentUri(stat.trackUri)
+            val prevStat = playStatsByUri[canonical]
+            playStatsByUri[canonical] = if (prevStat == null) {
+                stat.copy(trackUri = canonical)
+            } else {
+                PlayHistoryEntity(
+                    trackUri = canonical,
+                    playCount = prevStat.playCount + stat.playCount,
+                    lastPlayedAt = maxOf(prevStat.lastPlayedAt, stat.lastPlayedAt)
+                )
+            }
+        }
+        val merged = songs.map { rawSong ->
+            val canonicalUri = com.example.data.model.canonicalContentUri(rawSong.contentUri)
+            val song = if (canonicalUri == rawSong.contentUri) rawSong else rawSong.copy(contentUri = canonicalUri)
+            val prev = existingByUri[canonicalUri]
             val resolvedGroupId = song.groupId.ifBlank {
-                prev?.groupId?.ifBlank { song.contentUri } ?: song.contentUri
+                prev?.groupId?.ifBlank { canonicalUri } ?: canonicalUri
             }
             val resolvedUseOriginalTitle = song.useOriginalTitle || (prev?.useOriginalTitle == true)
             val resolvedDisplayTitle = if (prev?.useOriginalTitle == true && !song.useOriginalTitle && prev.displayTitle.isNotBlank()) {
@@ -101,7 +119,7 @@ interface MusicDao {
             } else {
                 song.displayArtist
             }
-            val playStat = playStatsByUri[song.contentUri]
+            val playStat = playStatsByUri[canonicalUri]
             if (playStat != null && playStat.playCount > 0) {
                 song.copy(
                     playCount = playStat.playCount,
@@ -368,17 +386,18 @@ interface MusicDao {
         listenedMs: Long = 0L,
         source: String = "library"
     ) {
+        val canonicalUri = com.example.data.model.canonicalContentUri(trackUri)
         insertPlayEvent(
             PlayEventEntity(
-                songId = trackUri,
+                songId = canonicalUri,
                 playedAt = playedAtMs,
                 listenedMs = listenedMs,
                 source = source.ifBlank { "library" }
             )
         )
-        val totalCount = countPlayEventsForSong(trackUri)
-        val latestPlayedAt = maxPlayedAtForSong(trackUri)
-        updateSongPlayStats(trackUri, totalCount, latestPlayedAt)
+        val totalCount = countPlayEventsForSong(canonicalUri)
+        val latestPlayedAt = maxPlayedAtForSong(canonicalUri)
+        updateSongPlayStats(canonicalUri, totalCount, latestPlayedAt)
     }
 
     // Hidden tracks ("Remove from library" without deleting files)

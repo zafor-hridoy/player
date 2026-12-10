@@ -62,6 +62,23 @@ internal fun formatEpochMonthYear(epochSeconds: Long): String {
     return fmt.format(Date(epochSeconds * 1000L))
 }
 
+/**
+ * Single canonical key for every song across MediaStore, Room (`songs`, `play_events`),
+ * Media3 queue (`MediaItem.mediaId`), and all UI play-count lookups.
+ */
+fun canonicalContentUri(uri: String): String {
+    if (uri.isEmpty()) return uri
+    return uri.replace("content://media/external_primary/", "content://media/external/")
+}
+
+/**
+ * Formats play count caption shown next to song duration ("1 play", "3 plays"); null when 0.
+ */
+fun formatPlayCountCaption(playCount: Int): String? {
+    if (playCount <= 0) return null
+    return if (playCount == 1) "1 play" else "$playCount plays"
+}
+
 enum class AutoPlaylistKind(val title: String, val subtitle: String) {
     FAVORITES("Favorites", "Liked songs"),
     RECENTLY_ADDED("Recently added", "Added in the last 30 days"),

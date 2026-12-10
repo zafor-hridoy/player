@@ -88,6 +88,26 @@ object AlbumArtCache {
         }
     }
 
+    /**
+     * Artwork URI policy: local `content://` (MediaStore, FileProvider, SAF) and `file://`
+     * (app-cache / app-files / local audio) URIs are always allowed without web URL validation.
+     * Only remote `http://` / `https://` URLs are validated with [DownloadSecurity.isSafeHttpUrl].
+     */
+    fun isAllowedArtworkUri(uriString: String?): Boolean {
+        val trimmed = uriString?.trim().orEmpty()
+        if (trimmed.isEmpty()) return false
+        val parsed = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return false
+        return when (parsed.scheme?.lowercase()) {
+            "content", "file", "android.resource" -> true
+            "http", "https" -> com.example.downloader.DownloadSecurity.isSafeHttpUrl(trimmed)
+            else -> false
+        }
+    }
+
+    fun clearNegativeCache() {
+        negativeCache.evictAll()
+    }
+
     private fun normalizeKey(key: String): String {
         return key.replace("content://media/external_primary/", "content://media/external/")
     }
@@ -109,7 +129,7 @@ object AlbumArtCache {
         fallbackArtUri: String?,
         targetPx: Int = DEFAULT_SMALL_THUMB_PX
     ): String? {
-        if (trackUri.isNullOrBlank()) return fallbackArtUri
+        if (trackUri.isNullOrBlank()) return fallbackArtUri?.takeIf { isAllowedArtworkUri(it) }
         val norm = normalizeKey(trackUri)
         thumbMemoryCache.get(norm)?.let { cached ->
             val parsed = Uri.parse(cached)
@@ -118,7 +138,7 @@ object AlbumArtCache {
             }
             thumbMemoryCache.remove(norm)
         }
-        if (negativeCache.get(norm) == true) return fallbackArtUri
+        if (negativeCache.get(norm) == true && fallbackArtUri.isNullOrBlank()) return null
 
         return withContext(Dispatchers.IO) {
             val thumbFile = thumbCoverFileForKey(context, norm)
@@ -130,7 +150,7 @@ object AlbumArtCache {
 
             val fullCoverUri = NowPlayingArtworkProcessor.getCroppedCachedFileUriMemoryOnly(norm)
                 ?: resolveCoverForTrack(context, trackUri, fallbackArtUri)
-                ?: return@withContext fallbackArtUri
+                ?: return@withContext null
 
             val parsedFull = Uri.parse(fullCoverUri)
             val sourcePath = parsedFull.path
@@ -213,10 +233,10 @@ object AlbumArtCache {
         trackUri: String?,
         fallbackArtUri: String?
     ): String? {
-        if (trackUri.isNullOrBlank()) return fallbackArtUri
+        if (trackUri.isNullOrBlank()) return fallbackArtUri?.takeIf { isAllowedArtworkUri(it) }
         val norm = normalizeKey(trackUri)
         getCachedFileUri(context, norm)?.let { return it }
-        if (negativeCache.get(norm) == true) return fallbackArtUri
+        if (negativeCache.get(norm) == true && fallbackArtUri.isNullOrBlank()) return null
 
         return withContext(Dispatchers.IO) {
             existingCoverFiles(context, norm).firstOrNull { it.exists() && it.length() > 0L }?.let { file ->
@@ -226,49 +246,75 @@ object AlbumArtCache {
             }
 
             val parsedTrackUri = Uri.parse(trackUri)
+            val candidateTrackUris = if (norm != trackUri) {
+                listOf(parsedTrackUri, Uri.parse(norm))
+            } else {
+                listOf(parsedTrackUri)
+            }
 
             // 1. Original full-resolution embedded picture (ID3v2 APIC/PIC first, then MediaMetadataRetriever)
-            val embeddedBytes = extractOriginalEmbeddedArtwork(context, parsedTrackUri)
+            val embeddedBytes = candidateTrackUris.firstNotNullOfOrNull { candidate ->
+                extractOriginalEmbeddedArtwork(context, candidate)
+            }
             if (embeddedBytes != null && embeddedBytes.isNotEmpty()) {
                 runCatching {
-                    val outFile = rawCoverFileForKey(context, norm)
+                    val ext = detectImageExtension(embeddedBytes)
+                    val outFile = coverFileWithExtension(context, norm, ext)
                     saveBytesAtomic(embeddedBytes, outFile)
                     val uriStr = Uri.fromFile(outFile).toString()
+                    negativeCache.remove(norm)
                     memoryCache.put(norm, uriStr)
                     return@withContext uriStr
                 }
             }
 
-            // 2. Only when NO embedded art exists: explicit fallbackArtUri or Android 10+ MediaStore thumbnail
-            if (!fallbackArtUri.isNullOrBlank()) {
-                val canOpen = runCatching {
-                    openUriStream(context, Uri.parse(fallbackArtUri))?.use { true } ?: false
+            // 2. Local fallbackArtUri (e.g. MediaStore content://media/external/audio/albumart/ID or app-cache file://)
+            if (!fallbackArtUri.isNullOrBlank() && isAllowedArtworkUri(fallbackArtUri)) {
+                val parsedFallback = Uri.parse(fallbackArtUri)
+                val validFallbackStream = runCatching {
+                    openUriStream(context, parsedFallback)?.use { isValidImageStream(it) } ?: false
                 }.getOrDefault(false)
-                if (canOpen) {
+                if (validFallbackStream) {
+                    negativeCache.remove(norm)
                     memoryCache.put(norm, fallbackArtUri)
                     return@withContext fallbackArtUri
                 }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && parsedFallback.scheme == "content") {
+                    loadMediaStoreThumbnail(context, parsedFallback)?.let { bitmap ->
+                        try {
+                            val outFile = losslessCoverFileForKey(context, norm)
+                            saveLosslessAtomic(bitmap, outFile)
+                            val uriStr = Uri.fromFile(outFile).toString()
+                            negativeCache.remove(norm)
+                            memoryCache.put(norm, uriStr)
+                            return@withContext uriStr
+                        } catch (_: Throwable) {
+                            // Fall through
+                        } finally {
+                            if (!bitmap.isRecycled) bitmap.recycle()
+                        }
+                    }
+                }
             }
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && parsedTrackUri.scheme == "content") {
-                val bitmap = runCatching {
-                    context.contentResolver.loadThumbnail(
-                        parsedTrackUri,
-                        Size(1440, 1440),
-                        null
-                    )
-                }.getOrNull()
-                if (bitmap != null) {
-                    try {
-                        val outFile = losslessCoverFileForKey(context, norm)
-                        saveLosslessAtomic(bitmap, outFile)
-                        val uriStr = Uri.fromFile(outFile).toString()
-                        memoryCache.put(norm, uriStr)
-                        return@withContext uriStr
-                    } catch (_: Throwable) {
-                        // Fall through
-                    } finally {
-                        if (!bitmap.isRecycled) bitmap.recycle()
+            // 3. Android 10+ MediaStore ContentResolver.loadThumbnail on the audio item itself
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                for (candidate in candidateTrackUris) {
+                    if (candidate.scheme != "content") continue
+                    val bitmap = loadMediaStoreThumbnail(context, candidate)
+                    if (bitmap != null) {
+                        try {
+                            val outFile = losslessCoverFileForKey(context, norm)
+                            saveLosslessAtomic(bitmap, outFile)
+                            val uriStr = Uri.fromFile(outFile).toString()
+                            negativeCache.remove(norm)
+                            memoryCache.put(norm, uriStr)
+                            return@withContext uriStr
+                        } catch (_: Throwable) {
+                            // Fall through
+                        } finally {
+                            if (!bitmap.isRecycled) bitmap.recycle()
+                        }
                     }
                 }
             }
@@ -276,6 +322,20 @@ object AlbumArtCache {
             negativeCache.put(norm, true)
             null
         }
+    }
+
+    private fun loadMediaStoreThumbnail(context: Context, uri: Uri): Bitmap? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        val sizes = arrayOf(Size(1024, 1024), Size(512, 512))
+        for (size in sizes) {
+            val bmp = runCatching {
+                context.contentResolver.loadThumbnail(uri, size, null)
+            }.getOrNull()
+            if (bmp != null && bmp.width > 0 && bmp.height > 0) {
+                return bmp
+            }
+        }
+        return null
     }
 
     /**
@@ -477,6 +537,43 @@ object AlbumArtCache {
         return opts.outWidth > 0 && opts.outHeight > 0
     }
 
+    private fun isValidImageStream(stream: InputStream): Boolean {
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeStream(stream, null, opts)
+        return opts.outWidth > 0 && opts.outHeight > 0
+    }
+
+    private fun detectImageExtension(bytes: ByteArray): String {
+        if (bytes.size >= 3 &&
+            (bytes[0].toInt() and 0xFF) == 0xFF &&
+            (bytes[1].toInt() and 0xFF) == 0xD8 &&
+            (bytes[2].toInt() and 0xFF) == 0xFF
+        ) {
+            return "jpg"
+        }
+        if (bytes.size >= 8 &&
+            (bytes[0].toInt() and 0xFF) == 0x89 &&
+            bytes[1] == 'P'.code.toByte() &&
+            bytes[2] == 'N'.code.toByte() &&
+            bytes[3] == 'G'.code.toByte()
+        ) {
+            return "png"
+        }
+        if (bytes.size >= 12 &&
+            bytes[0] == 'R'.code.toByte() &&
+            bytes[1] == 'I'.code.toByte() &&
+            bytes[2] == 'F'.code.toByte() &&
+            bytes[3] == 'F'.code.toByte() &&
+            bytes[8] == 'W'.code.toByte() &&
+            bytes[9] == 'E'.code.toByte() &&
+            bytes[10] == 'B'.code.toByte() &&
+            bytes[11] == 'P'.code.toByte()
+        ) {
+            return "webp"
+        }
+        return "img"
+    }
+
     private fun readExactBytes(stream: InputStream, count: Int): ByteArray? {
         val out = ByteArray(count)
         var readTotal = 0
@@ -538,19 +635,20 @@ object AlbumArtCache {
         return File(File(context.filesDir, COVERS_THUMB_FOLDER), "$hex.${losslessFileExtension()}")
     }
 
-    private fun rawCoverFileForKey(context: Context, key: String): File {
+    private fun coverFileWithExtension(context: Context, key: String, ext: String): File {
         val hex = hashKey(key)
-        return File(File(context.filesDir, COVERS_FOLDER), "$hex.img")
+        return File(File(context.filesDir, COVERS_FOLDER), "$hex.$ext")
     }
 
     private fun existingCoverFiles(context: Context, key: String): List<File> {
         val hex = hashKey(key)
         val dir = File(context.filesDir, COVERS_FOLDER)
         return listOf(
-            File(dir, "$hex.img"),
-            File(dir, "$hex.${losslessFileExtension()}"),
+            File(dir, "$hex.jpg"),
+            File(dir, "$hex.png"),
             File(dir, "$hex.webp"),
-            File(dir, "$hex.png")
+            File(dir, "$hex.img"),
+            File(dir, "$hex.${losslessFileExtension()}")
         ).distinctBy { it.name }
     }
 }

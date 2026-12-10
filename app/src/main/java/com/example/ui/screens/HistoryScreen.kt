@@ -71,6 +71,7 @@ import com.example.ui.theme.pressScale
 fun HistoryScreen(
     historyItems: LazyPagingItems<HistoryPagingItem>,
     weeklySummary: WeeklyHistorySummary,
+    playCountByUri: Map<String, Int> = emptyMap(),
     currentTrackUri: String?,
     hasMiniPlayer: Boolean,
     onBack: () -> Unit,
@@ -288,8 +289,12 @@ fun HistoryScreen(
                                     contentType = "history_event_row"
                                 ) {
                                     val loaded = (historyItems[index] as? HistoryPagingItem.Event) ?: peeked
+                                    val livePlayCount = playCountByUri[
+                                        com.example.data.model.canonicalContentUri(loaded.track.contentUri)
+                                    ] ?: loaded.row.playCount ?: 0
                                     HistoryEventRow(
                                         item = loaded,
+                                        playCount = livePlayCount,
                                         isCurrentTrack = loaded.track.contentUri == currentTrackUri,
                                         modifier = Modifier.then(encordeAnimateItem()),
                                         onClick = {
@@ -483,6 +488,7 @@ private fun HistoryDayHeaderRow(label: String) {
 @Composable
 private fun HistoryEventRow(
     item: HistoryPagingItem.Event,
+    playCount: Int,
     isCurrentTrack: Boolean,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
@@ -491,6 +497,9 @@ private fun HistoryEventRow(
     val tokens = EncordeThemeTokens
     val track = item.track
     val rowBg = if (isCurrentTrack) tokens.surface else tokens.transparent
+    val playCountCaption = remember(playCount) {
+        com.example.data.model.formatPlayCountCaption(playCount)
+    }
 
     Row(
         modifier = modifier
@@ -551,11 +560,33 @@ private fun HistoryEventRow(
 
         Spacer(modifier = Modifier.width(12.dp))
 
-        Text(
-            text = item.timeLabel,
-            style = PulseType.tabularCaption,
-            color = tokens.textTertiary,
-            maxLines = 1
-        )
+        Column(horizontalAlignment = Alignment.End) {
+            Text(
+                text = item.timeLabel,
+                style = PulseType.tabularCaption,
+                color = tokens.textTertiary,
+                maxLines = 1
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = track.formattedDuration,
+                    style = PulseType.tabularCaption,
+                    color = tokens.textSecondary,
+                    maxLines = 1
+                )
+                if (playCountCaption != null) {
+                    Text(
+                        text = playCountCaption,
+                        style = PulseType.caption,
+                        color = tokens.textSecondary,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
     }
 }

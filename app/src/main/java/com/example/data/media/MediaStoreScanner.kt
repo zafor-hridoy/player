@@ -206,7 +206,7 @@ class MediaStoreScanner(context: Context) {
                     }
 
                     val albumId = cursor.getLong(albumIdCol)
-                    val albumArtUri = if (albumId > 0L && album != "Single / Unknown") {
+                    val albumArtUri = if (albumId > 0L) {
                         ContentUris.withAppendedId(albumArtBase, albumId).toString()
                     } else null
 
@@ -363,8 +363,9 @@ class MediaStoreScanner(context: Context) {
             )
             val mime = appContext.contentResolver.getType(uri) ?: "audio/mpeg"
             val nowMs = System.currentTimeMillis()
+            val canonicalUri = com.example.data.model.canonicalContentUri(uri.toString())
             val imported = ImportedTrackEntity(
-                trackUri = uri.toString(),
+                trackUri = canonicalUri,
                 title = parsed.title,
                 artist = parsed.artist,
                 album = album,
@@ -375,7 +376,7 @@ class MediaStoreScanner(context: Context) {
                 addedAt = nowMs
             )
             val song = SongEntity(
-                contentUri = uri.toString(),
+                contentUri = canonicalUri,
                 mediaStoreId = 0L,
                 rawTitle = rawTitle,
                 rawArtist = rawArtist,
@@ -389,7 +390,8 @@ class MediaStoreScanner(context: Context) {
                 albumArtUri = null,
                 dateAddedSec = nowMs / 1000L,
                 relativePath = "",
-                metadataVersion = TrackMetadataParser.METADATA_VERSION
+                metadataVersion = TrackMetadataParser.METADATA_VERSION,
+                groupId = canonicalUri
             )
             imported to song
         }.getOrNull()
