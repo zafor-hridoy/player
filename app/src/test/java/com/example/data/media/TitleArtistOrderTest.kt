@@ -217,4 +217,62 @@ class TitleArtistOrderTest {
             roomDb.close()
         }
     }
+
+    @Test
+    fun `parses pipe separated titles, filler segments, and learned multi-artist prefixes`() {
+        // 1. Pipe-separated with trailing Official Audio filler
+        val pipeAudio = TrackMetadataParser.parse(
+            rawTitle = "Murtaza Qizilbash | Tum | Official Audio"
+        )
+        assertEquals("Tum", pipeAudio.title)
+        assertEquals("Murtaza Qizilbash", pipeAudio.artist)
+
+        // 2. No separator with known multi-artist library string -> learns 2+ word artist prefix
+        val knownMulti = TrackMetadataParser.collectKnownArtists(
+            items = listOf("Some Track" to "Murtaza Qizilbash Samar Jafri")
+        )
+        val noSepPrefix = TrackMetadataParser.parse(
+            rawTitle = "Murtaza Qizilbash Hum Official Audio.mp3",
+            knownArtists = knownMulti
+        )
+        assertEquals("Hum", noSepPrefix.title)
+        assertEquals("Murtaza Qizilbash", noSepPrefix.artist)
+
+        // 3. En-dash with collab "&" on right -> right is artist, left is title
+        val collabEnDash = TrackMetadataParser.parse(
+            rawTitle = "Khasara – Abdul Hannan & Samar Jafri.mp3"
+        )
+        assertEquals("Khasara", collabEnDash.title)
+        assertEquals("Abdul Hannan & Samar Jafri", collabEnDash.artist)
+
+        // 4. Pipe-separated with collab "&" and Lyrical Video filler segment
+        val pipeCollabFiller = TrackMetadataParser.parse(
+            rawTitle = "Song | Artist A & Artist B | Lyrical Video"
+        )
+        assertEquals("Song", pipeCollabFiller.title)
+        assertEquals("Artist A & Artist B", pipeCollabFiller.artist)
+
+        // 5. Learned individual artists from multi-artist strings (& / , / feat.)
+        val learnedIndividuals = TrackMetadataParser.collectKnownArtists(
+            items = listOf(
+                "Khasara" to "Abdul Hannan & Samar Jafri",
+                "Baarishein" to "Atif Aslam feat. Aima Baig"
+            )
+        )
+        val learnedMatch = TrackMetadataParser.parse(
+            rawTitle = "Bikhra - Abdul Hannan.mp3",
+            knownArtists = learnedIndividuals
+        )
+        assertEquals("Bikhra", learnedMatch.title)
+        assertEquals("Abdul Hannan", learnedMatch.artist)
+
+        // 6. Three+ non-filler segments where first known-artist segment is artist and next is title
+        val threeSegments = TrackMetadataParser.parse(
+            rawTitle = "Coke Studio | Atif Aslam | Tajdar-e-Haram | HD",
+            knownArtists = learnedIndividuals
+        )
+        assertEquals("Tajdar-e-Haram", threeSegments.title)
+        assertEquals("Atif Aslam", threeSegments.artist)
+    }
 }
+

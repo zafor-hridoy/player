@@ -7,6 +7,7 @@ import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import com.example.data.local.PreferencesRepository
 import com.example.data.local.PulseWaveDatabase
+import com.example.diagnostics.AppDiagnosticsLog
 import kotlinx.coroutines.Dispatchers
 import java.io.File
 
@@ -29,6 +30,7 @@ open class EncordeApplication : Application(), ImageLoaderFactory {
 
     override fun onCreate() {
         super.onCreate()
+        AppDiagnosticsLog.attach(this)
     }
 
     override fun newImageLoader(): ImageLoader {

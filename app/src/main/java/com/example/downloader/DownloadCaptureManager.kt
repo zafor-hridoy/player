@@ -12,8 +12,11 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
 import com.example.BuildConfig
 import com.example.data.media.AlbumArtCache
+import com.example.data.media.TrackMetadataParser
 import com.example.data.model.DownloadStatus
 import com.example.data.model.DownloadTask
+import com.example.diagnostics.AppDiagnosticsLog
+import com.example.diagnostics.DiagCategory
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -51,6 +54,25 @@ data class DownloadCompletedEvent(
     val sourceUrl: String
 )
 
+@Immutable
+data class NativeFetchFallbackRequest(
+    val id: String,
+    val url: String,
+    val suggestedName: String?,
+    val mimeType: String?,
+    val youtubeVideoId: String?,
+    val reason: String
+)
+
+enum class DownloadPipelinePhase {
+    IDLE,
+    CAPTURING,
+    DOWNLOADING,
+    VERIFYING,
+    SAVING,
+    DONE
+}
+
 @Stable
 class DownloadCaptureManager(context: Context) {
 
@@ -65,6 +87,74 @@ class DownloadCaptureManager(context: Context) {
 
         internal fun looksLikeTextOrHtmlHeader(bytes: ByteArray, length: Int): Boolean =
             DownloadSecurity.looksLikeTextOrHtmlHeader(bytes, length)
+
+        /**
+         * Builds the native OkHttp request matching the WebView's User-Agent, cookies, Referer, and Origin.
+         */
+        internal fun buildNativeFetchRequest(
+            url: HttpUrl,
+            userAgent: String,
+            refererUrl: String?,
+            cookies: String?
+        ): Request {
+            val cleanUa = userAgent.ifBlank { "Mozilla/5.0 (Linux; Android 14)" }
+            val reqBuilder = Request.Builder()
+                .url(url)
+                .header("User-Agent", cleanUa)
+                .header("Accept", "audio/*, application/octet-stream;q=0.9, */*;q=0.5")
+                .header("Accept-Encoding", "identity")
+            if (!cookies.isNullOrBlank()) {
+                reqBuilder.header("Cookie", cookies)
+            }
+            val safeReferer = refererUrl?.takeIf { DownloadSecurity.isSafeHttpUrl(it) }
+            if (!safeReferer.isNullOrBlank()) {
+                reqBuilder.header("Referer", safeReferer)
+                DownloadSecurity.extractOriginHeader(safeReferer)?.let { origin ->
+                    reqBuilder.header("Origin", origin)
+                }
+            }
+            return reqBuilder.build()
+        }
+
+        internal data class ResolvedDownloadMetadata(
+            val fileName: String,
+            val mediaTitle: String,
+            val mediaArtist: String?
+        )
+
+        /**
+         * Parses a captured/converter title with [TrackMetadataParser] and builds the sanitized
+         * `"{Artist} - {Title}.{ext}"` (or `"{Title}.{ext}"`) filename and MediaStore fields.
+         */
+        internal fun resolveSaveMetadata(
+            candidateTitle: String?,
+            fallbackName: String,
+            ext: String,
+            mimeType: String?
+        ): ResolvedDownloadMetadata {
+            val rawSource = candidateTitle?.takeIf { it.isNotBlank() } ?: fallbackName
+            val parsed = TrackMetadataParser.parse(
+                rawTitle = rawSource,
+                rawArtist = ""
+            )
+            val cleanTitle = parsed.title.trim().ifBlank { "Encorde track" }
+            val cleanArtist = parsed.artist.trim().takeIf {
+                it.isNotBlank() &&
+                    !it.equals(TrackMetadataParser.UNKNOWN_ARTIST, ignoreCase = true) &&
+                    !it.equals("<unknown>", ignoreCase = true)
+            }
+            val fileName = DownloadSecurity.formatDownloadFileName(
+                parsedTitle = cleanTitle,
+                parsedArtist = cleanArtist,
+                ext = ext,
+                mimeType = mimeType
+            )
+            return ResolvedDownloadMetadata(
+                fileName = fileName,
+                mediaTitle = cleanTitle,
+                mediaArtist = cleanArtist
+            )
+        }
 
         /**
          * Streams base64-encoded chunks from a WebView blob into an atomic temp file without holding
@@ -470,6 +560,12 @@ class DownloadCaptureManager(context: Context) {
     private val _completedEvents = MutableSharedFlow<DownloadCompletedEvent>(extraBufferCapacity = 8)
     val completedEvents: SharedFlow<DownloadCompletedEvent> = _completedEvents.asSharedFlow()
 
+    private val _nativeFallbackRequests = MutableSharedFlow<NativeFetchFallbackRequest>(extraBufferCapacity = 8)
+    val nativeFallbackRequests: SharedFlow<NativeFetchFallbackRequest> = _nativeFallbackRequests.asSharedFlow()
+
+    private val _activePhase = MutableStateFlow(DownloadPipelinePhase.IDLE)
+    val activePhase: StateFlow<DownloadPipelinePhase> = _activePhase.asStateFlow()
+
     fun enqueueHttpDownload(
         url: String,
         userAgent: String,
@@ -478,12 +574,17 @@ class DownloadCaptureManager(context: Context) {
         refererUrl: String?,
         preferredTitle: String? = null,
         youtubeVideoId: String? = null,
-        isExplicitDownload: Boolean = true
+        isExplicitDownload: Boolean = true,
+        allowInPageFallback: Boolean = false
     ) {
         val taskId = UUID.randomUUID().toString()
         val initialUrl = when (val validated = DownloadSecurity.validateDownloadUrl(url)) {
             is DownloadSecurity.UrlValidationResult.Valid -> validated.url
             is DownloadSecurity.UrlValidationResult.Invalid -> {
+                AppDiagnosticsLog.log(
+                    DiagCategory.DOWNLOAD,
+                    "blocked native url domain=${AppDiagnosticsLog.safeDomain(url)} reason=${validated.reason}"
+                )
                 if (isExplicitDownload) {
                     upsertTask(
                         DownloadTask(
@@ -504,6 +605,7 @@ class DownloadCaptureManager(context: Context) {
         val guessedName = DownloadSecurity.sanitizeFileName(initialGuess, mimeType)
 
         if (isExplicitDownload) {
+            _activePhase.value = DownloadPipelinePhase.DOWNLOADING
             upsertTask(
                 DownloadTask(
                     id = taskId,
@@ -515,15 +617,25 @@ class DownloadCaptureManager(context: Context) {
         }
 
         val safeReferer = refererUrl?.takeIf { DownloadSecurity.isSafeHttpUrl(it) }
+        val domain = AppDiagnosticsLog.safeDomain(safeUrlString)
 
         val job = scope.launch {
+            AppDiagnosticsLog.log(
+                DiagCategory.DOWNLOAD,
+                "native fetch start domain=$domain scheme=${initialUrl.scheme} fallback=$allowInPageFallback"
+            )
             runCatching {
-                val (finalUrl, response) = executeWithSafeRedirects(
+                val (finalUrl, response) = executeWithHttpsUpgradeAndRedirects(
                     initialUrl = initialUrl,
                     userAgent = userAgent,
                     refererUrl = safeReferer
                 )
                 response.use { resp ->
+                    val finalDomain = AppDiagnosticsLog.safeDomain(finalUrl.toString())
+                    AppDiagnosticsLog.log(
+                        DiagCategory.DOWNLOAD,
+                        "native fetch HTTP ${resp.code} domain=$finalDomain len=${resp.body?.contentLength() ?: -1}"
+                    )
                     if (!resp.isSuccessful) {
                         error("HTTP ${resp.code}")
                     }
@@ -541,7 +653,6 @@ class DownloadCaptureManager(context: Context) {
                         lowerMime.contains("application/json") ||
                         lowerMime.startsWith("image/")
                     ) {
-                        if (!isExplicitDownload) return@launch
                         error("Converter returned non-audio content ($lowerMime)")
                     }
 
@@ -557,11 +668,19 @@ class DownloadCaptureManager(context: Context) {
                     }
                     val detectedFormat = DownloadSecurity.sniffAudioFormat(headerPeek, peekRead)
                     if (detectedFormat == null) {
-                        if (!isExplicitDownload) return@launch
+                        AppDiagnosticsLog.log(
+                            DiagCategory.DOWNLOAD,
+                            "audio check failed domain=$finalDomain mime=$lowerMime"
+                        )
                         error("Downloaded content is not valid audio")
                     }
+                    AppDiagnosticsLog.log(
+                        DiagCategory.DOWNLOAD,
+                        "audio check ok domain=$finalDomain format=${detectedFormat.ext}"
+                    )
 
                     if (!isExplicitDownload) {
+                        _activePhase.value = DownloadPipelinePhase.DOWNLOADING
                         upsertTask(
                             DownloadTask(
                                 id = taskId,
@@ -575,35 +694,45 @@ class DownloadCaptureManager(context: Context) {
                     val finalUrlStr = finalUrl.toString()
                     val rawGuessed = URLUtil.guessFileName(finalUrlStr, serverDisposition, detectedFormat.mime)
                     val preferredBase = preferredTitle?.takeIf { it.isNotBlank() }
-                    val chosenName = if (preferredBase != null &&
-                        (rawGuessed.startsWith("download", true) || rawGuessed.length > 80 || !rawGuessed.contains("."))
-                    ) {
-                        "$preferredBase.${detectedFormat.ext}"
-                    } else {
+                    val metadataSource = if (preferredBase != null) {
+                        preferredBase
+                    } else if (!rawGuessed.startsWith("download", true) && rawGuessed.length <= 100) {
                         rawGuessed
+                    } else {
+                        "Encorde track"
                     }
-
-                    val finalName = DownloadSecurity.sanitizeFileName(
-                        rawName = chosenName,
-                        mimeType = detectedFormat.mime,
-                        forcedExt = detectedFormat.ext
+                    val resolvedMeta = resolveSaveMetadata(
+                        candidateTitle = metadataSource,
+                        fallbackName = rawGuessed,
+                        ext = detectedFormat.ext,
+                        mimeType = detectedFormat.mime
                     )
+                    val finalName = resolvedMeta.fileName
                     updateTask(taskId) { it.copy(fileName = finalName) }
 
+                    var bytesWritten = 0L
                     val savedUri = writeStreamToMusicMediaStore(
                         fileName = finalName,
+                        mediaTitle = resolvedMeta.mediaTitle,
+                        mediaArtist = resolvedMeta.mediaArtist,
                         mimeType = detectedFormat.mime,
                         totalBytes = contentLength,
                         inputStream = bufferedStream,
+                        onBytesWritten = { bytesWritten = it },
                         onProgress = { pct ->
                             updateTask(taskId) { it.copy(progressPercent = pct) }
                         }
+                    )
+                    AppDiagnosticsLog.log(
+                        DiagCategory.DOWNLOAD,
+                        "MediaStore save ok domain=$finalDomain bytes=$bytesWritten"
                     )
 
                     if (!youtubeVideoId.isNullOrBlank()) {
                         AlbumArtCache.cacheCoverFromYoutubeId(appContext, savedUri, youtubeVideoId)
                     }
 
+                    _activePhase.value = DownloadPipelinePhase.DONE
                     updateTask(taskId) {
                         it.copy(
                             fileName = finalName,
@@ -622,7 +751,30 @@ class DownloadCaptureManager(context: Context) {
                     )
                 }
             }.onFailure { err ->
-                if (isExplicitDownload) {
+                val reason = "${err.javaClass.simpleName}: ${err.message.orEmpty().take(90)}"
+                AppDiagnosticsLog.log(
+                    DiagCategory.DOWNLOAD,
+                    "native fetch error domain=$domain err=$reason"
+                )
+                if (allowInPageFallback && err !is kotlinx.coroutines.CancellationException) {
+                    AppDiagnosticsLog.log(
+                        DiagCategory.DOWNLOAD,
+                        "fallback path=in-page-fetch domain=$domain"
+                    )
+                    removeTask(taskId)
+                    _activePhase.value = DownloadPipelinePhase.CAPTURING
+                    _nativeFallbackRequests.tryEmit(
+                        NativeFetchFallbackRequest(
+                            id = taskId,
+                            url = safeUrlString,
+                            suggestedName = preferredTitle,
+                            mimeType = mimeType,
+                            youtubeVideoId = youtubeVideoId,
+                            reason = err.localizedMessage ?: err.javaClass.simpleName
+                        )
+                    )
+                } else if (isExplicitDownload) {
+                    _activePhase.value = DownloadPipelinePhase.IDLE
                     val friendlyError = when (err) {
                         is UnknownHostException, is ConnectException -> "No internet connection"
                         is SocketTimeoutException -> "Download timed out"
@@ -641,6 +793,43 @@ class DownloadCaptureManager(context: Context) {
         activeHttpJobs[taskId] = job
     }
 
+    private fun executeWithHttpsUpgradeAndRedirects(
+        initialUrl: HttpUrl,
+        userAgent: String,
+        refererUrl: String?
+    ): Pair<HttpUrl, Response> {
+        if (initialUrl.scheme == "http") {
+            val httpsCandidate = initialUrl.newBuilder().scheme("https").build()
+            val upgraded = runCatching {
+                executeWithSafeRedirects(httpsCandidate, userAgent, refererUrl)
+            }
+            val pair = upgraded.getOrNull()
+            if (pair != null) {
+                if (pair.second.isSuccessful) {
+                    AppDiagnosticsLog.log(
+                        DiagCategory.DOWNLOAD,
+                        "https upgrade ok domain=${AppDiagnosticsLog.safeDomain(httpsCandidate.toString())}"
+                    )
+                    return pair
+                } else {
+                    val code = pair.second.code
+                    pair.second.close()
+                    AppDiagnosticsLog.log(
+                        DiagCategory.DOWNLOAD,
+                        "https upgrade HTTP $code domain=${AppDiagnosticsLog.safeDomain(httpsCandidate.toString())}"
+                    )
+                }
+            } else {
+                val err = upgraded.exceptionOrNull()
+                AppDiagnosticsLog.log(
+                    DiagCategory.DOWNLOAD,
+                    "https upgrade err=${err?.javaClass?.simpleName} domain=${AppDiagnosticsLog.safeDomain(httpsCandidate.toString())}"
+                )
+            }
+        }
+        return executeWithSafeRedirects(initialUrl, userAgent, refererUrl)
+    }
+
     private fun executeWithSafeRedirects(
         initialUrl: HttpUrl,
         userAgent: String,
@@ -648,24 +837,17 @@ class DownloadCaptureManager(context: Context) {
     ): Pair<HttpUrl, Response> {
         var currentUrl = initialUrl
         var redirects = 0
-        val cleanUa = userAgent.ifBlank { "Mozilla/5.0 (Linux; Android 14)" }
 
         while (true) {
-            val reqBuilder = Request.Builder()
-                .url(currentUrl)
-                .header("User-Agent", cleanUa)
-                .header("Accept", "audio/*, application/octet-stream;q=0.9, */*;q=0.5")
-                .header("Accept-Encoding", "identity")
-
             val cookies = runCatching { CookieManager.getInstance().getCookie(currentUrl.toString()) }.getOrNull()
-            if (!cookies.isNullOrBlank()) {
-                reqBuilder.header("Cookie", cookies)
-            }
-            if (redirects == 0 && !refererUrl.isNullOrBlank()) {
-                reqBuilder.header("Referer", refererUrl)
-            }
+            val request = buildNativeFetchRequest(
+                url = currentUrl,
+                userAgent = userAgent,
+                refererUrl = refererUrl,
+                cookies = cookies
+            )
 
-            val response = okHttpClient.newCall(reqBuilder.build()).execute()
+            val response = okHttpClient.newCall(request).execute()
             if (response.code in REDIRECT_STATUS_CODES) {
                 val location = response.header("Location")
                 response.close()
@@ -674,10 +856,24 @@ class DownloadCaptureManager(context: Context) {
                 }
                 when (val next = DownloadSecurity.resolveAndValidateRedirect(currentUrl, location)) {
                     is DownloadSecurity.UrlValidationResult.Valid -> {
-                        currentUrl = next.url
+                        val nextUrl = if (next.url.scheme == "http") {
+                            // Keep hop scheme; cleartext will trigger automatic in-page fallback if blocked
+                            next.url
+                        } else {
+                            next.url
+                        }
+                        AppDiagnosticsLog.log(
+                            DiagCategory.DOWNLOAD,
+                            "redirect hop=${redirects + 1} domain=${AppDiagnosticsLog.safeDomain(nextUrl.toString())}"
+                        )
+                        currentUrl = nextUrl
                         redirects++
                     }
                     is DownloadSecurity.UrlValidationResult.Invalid -> {
+                        AppDiagnosticsLog.log(
+                            DiagCategory.DOWNLOAD,
+                            "redirect blocked reason=${next.reason}"
+                        )
                         throw IOException(next.reason)
                     }
                 }
@@ -716,15 +912,19 @@ class DownloadCaptureManager(context: Context) {
                 }
                 val detected = DownloadSecurity.sniffAudioFormat(bytes, bytes.size)
                     ?: error("Captured payload is not valid audio")
-                val resolvedName = DownloadSecurity.sanitizeFileName(
-                    rawName = suggestedName ?: "track_${System.currentTimeMillis()}.${detected.ext}",
-                    mimeType = detected.mime,
-                    forcedExt = detected.ext
+                val resolvedMeta = resolveSaveMetadata(
+                    candidateTitle = suggestedName,
+                    fallbackName = "track_${System.currentTimeMillis()}.${detected.ext}",
+                    ext = detected.ext,
+                    mimeType = detected.mime
                 )
+                val resolvedName = resolvedMeta.fileName
                 updateTask(taskId) { it.copy(fileName = resolvedName) }
                 val savedUri = bytes.inputStream().use { stream ->
                     writeStreamToMusicMediaStore(
                         fileName = resolvedName,
+                        mediaTitle = resolvedMeta.mediaTitle,
+                        mediaArtist = resolvedMeta.mediaArtist,
                         mimeType = detected.mime,
                         totalBytes = bytes.size.toLong(),
                         inputStream = stream,
@@ -736,6 +936,7 @@ class DownloadCaptureManager(context: Context) {
                 if (!youtubeVideoId.isNullOrBlank()) {
                     AlbumArtCache.cacheCoverFromYoutubeId(appContext, savedUri, youtubeVideoId)
                 }
+                _activePhase.value = DownloadPipelinePhase.DONE
                 updateTask(taskId) {
                     it.copy(
                         progressPercent = 100,
@@ -752,6 +953,7 @@ class DownloadCaptureManager(context: Context) {
                     )
                 )
             }.onFailure { err ->
+                _activePhase.value = DownloadPipelinePhase.IDLE
                 updateTask(taskId) {
                     it.copy(
                         status = DownloadStatus.FAILED,
@@ -784,6 +986,10 @@ class DownloadCaptureManager(context: Context) {
                 expectedTotalBytes = expectedTotalBytes
             )
         } catch (t: Throwable) {
+            AppDiagnosticsLog.log(
+                DiagCategory.DOWNLOAD,
+                "blob session init failed err=${t.javaClass.simpleName}: ${t.message.orEmpty().take(80)}"
+            )
             upsertTask(
                 DownloadTask(
                     id = taskId,
@@ -803,6 +1009,7 @@ class DownloadCaptureManager(context: Context) {
             youtubeVideoId = youtubeVideoId,
             writer = writer
         )
+        _activePhase.value = DownloadPipelinePhase.DOWNLOADING
         upsertTask(
             DownloadTask(
                 id = taskId,
@@ -828,6 +1035,11 @@ class DownloadCaptureManager(context: Context) {
             } catch (t: Throwable) {
                 activeBlobSessions.remove(sessionId)
                 session.writer.abortAndDelete()
+                _activePhase.value = DownloadPipelinePhase.IDLE
+                AppDiagnosticsLog.log(
+                    DiagCategory.DOWNLOAD,
+                    "blob chunk error err=${t.javaClass.simpleName}: ${t.message.orEmpty().take(80)}"
+                )
                 updateTask(sessionId) {
                     it.copy(
                         status = DownloadStatus.FAILED,
@@ -843,24 +1055,40 @@ class DownloadCaptureManager(context: Context) {
         val session = activeBlobSessions.remove(sessionId) ?: return
         kotlinx.coroutines.withContext(Dispatchers.IO) {
             runCatching {
+                _activePhase.value = DownloadPipelinePhase.VERIFYING
                 val (tempFile, detected) = session.writer.finish()
-                val resolvedName = DownloadSecurity.sanitizeFileName(
-                    rawName = session.suggestedName ?: "track_${System.currentTimeMillis()}.${detected.ext}",
-                    mimeType = detected.mime,
-                    forcedExt = detected.ext
+                val writtenBytes = tempFile.length()
+                AppDiagnosticsLog.log(
+                    DiagCategory.DOWNLOAD,
+                    "blob audio check ok format=${detected.ext} bytes=$writtenBytes"
                 )
+                val resolvedMeta = resolveSaveMetadata(
+                    candidateTitle = session.suggestedName,
+                    fallbackName = "track_${System.currentTimeMillis()}.${detected.ext}",
+                    ext = detected.ext,
+                    mimeType = detected.mime
+                )
+                val resolvedName = resolvedMeta.fileName
                 updateTask(sessionId) { it.copy(fileName = resolvedName) }
+                _activePhase.value = DownloadPipelinePhase.SAVING
                 val savedUri = commitTempFileToMusicMediaStore(
                     tempFile = tempFile,
                     fileName = resolvedName,
+                    mediaTitle = resolvedMeta.mediaTitle,
+                    mediaArtist = resolvedMeta.mediaArtist,
                     mimeType = detected.mime,
                     onProgress = { pct ->
                         updateTask(sessionId) { it.copy(progressPercent = pct) }
                     }
                 )
+                AppDiagnosticsLog.log(
+                    DiagCategory.DOWNLOAD,
+                    "MediaStore save ok source=blob bytes=$writtenBytes"
+                )
                 if (!session.youtubeVideoId.isNullOrBlank()) {
                     AlbumArtCache.cacheCoverFromYoutubeId(appContext, savedUri, session.youtubeVideoId)
                 }
+                _activePhase.value = DownloadPipelinePhase.DONE
                 updateTask(sessionId) {
                     it.copy(
                         fileName = resolvedName,
@@ -879,6 +1107,11 @@ class DownloadCaptureManager(context: Context) {
                 )
             }.onFailure { err ->
                 session.writer.abortAndDelete()
+                _activePhase.value = DownloadPipelinePhase.IDLE
+                AppDiagnosticsLog.log(
+                    DiagCategory.DOWNLOAD,
+                    "MediaStore save failed source=blob err=${err.javaClass.simpleName}: ${err.message.orEmpty().take(80)}"
+                )
                 updateTask(sessionId) {
                     it.copy(
                         status = DownloadStatus.FAILED,
@@ -892,6 +1125,8 @@ class DownloadCaptureManager(context: Context) {
     fun failBlobSession(sessionId: String, errorMessage: String) {
         val session = activeBlobSessions.remove(sessionId)
         session?.writer?.abortAndDelete()
+        _activePhase.value = DownloadPipelinePhase.IDLE
+        AppDiagnosticsLog.log(DiagCategory.DOWNLOAD, "blob failed msg=${errorMessage.take(80)}")
         updateTask(sessionId) {
             it.copy(
                 status = DownloadStatus.FAILED,
@@ -901,6 +1136,8 @@ class DownloadCaptureManager(context: Context) {
     }
 
     fun cancelActiveDownloadsAndCleanupTemp(errorMessage: String = STALL_ERROR_MESSAGE) {
+        AppDiagnosticsLog.log(DiagCategory.DOWNLOAD, "stall/cancel cleanup reason=${errorMessage.take(80)}")
+        _activePhase.value = DownloadPipelinePhase.IDLE
         val blobIds = activeBlobSessions.keys.toList()
         blobIds.forEach { id ->
             activeBlobSessions.remove(id)?.writer?.abortAndDelete()
@@ -934,9 +1171,12 @@ class DownloadCaptureManager(context: Context) {
      */
     private fun writeStreamToMusicMediaStore(
         fileName: String,
+        mediaTitle: String,
+        mediaArtist: String?,
         mimeType: String,
         totalBytes: Long,
         inputStream: InputStream,
+        onBytesWritten: (Long) -> Unit = {},
         onProgress: (Int) -> Unit
     ): String {
         val safeName = DownloadSecurity.sanitizeFileName(fileName, mimeType)
@@ -947,9 +1187,14 @@ class DownloadCaptureManager(context: Context) {
             totalBytes = totalBytes,
             onProgress = { pct -> onProgress(((pct * 95) / 100).coerceIn(0, 95)) }
         )
+        onBytesWritten(tempFile.length())
+        _activePhase.value = DownloadPipelinePhase.VERIFYING
+        _activePhase.value = DownloadPipelinePhase.SAVING
         return commitTempFileToMusicMediaStore(
             tempFile = tempFile,
             fileName = safeName,
+            mediaTitle = mediaTitle,
+            mediaArtist = mediaArtist,
             mimeType = mimeType,
             onProgress = onProgress
         )
@@ -959,16 +1204,27 @@ class DownloadCaptureManager(context: Context) {
     private fun commitTempFileToMusicMediaStore(
         tempFile: File,
         fileName: String,
+        mediaTitle: String,
+        mediaArtist: String?,
         mimeType: String,
         onProgress: (Int) -> Unit
     ): String {
         val safeName = DownloadSecurity.sanitizeFileName(fileName, mimeType)
+        val cleanTitle = mediaTitle.trim().ifBlank { safeName.substringBeforeLast('.') }
+        val cleanArtist = mediaArtist?.trim()?.takeIf {
+            it.isNotBlank() &&
+                !it.equals(TrackMetadataParser.UNKNOWN_ARTIST, ignoreCase = true) &&
+                !it.equals("<unknown>", ignoreCase = true)
+        }
         try {
             val resolver = appContext.contentResolver
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val values = ContentValues().apply {
                     put(MediaStore.Audio.Media.DISPLAY_NAME, safeName)
-                    put(MediaStore.Audio.Media.TITLE, safeName.substringBeforeLast('.'))
+                    put(MediaStore.Audio.Media.TITLE, cleanTitle)
+                    if (cleanArtist != null) {
+                        put(MediaStore.Audio.Media.ARTIST, cleanArtist)
+                    }
                     put(MediaStore.Audio.Media.MIME_TYPE, mimeType)
                     put(MediaStore.Audio.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MUSIC}/Encorde")
                     put(MediaStore.Audio.Media.IS_MUSIC, 1)
@@ -1013,7 +1269,10 @@ class DownloadCaptureManager(context: Context) {
 
                 val values = ContentValues().apply {
                     put(MediaStore.Audio.Media.DISPLAY_NAME, safeName)
-                    put(MediaStore.Audio.Media.TITLE, safeName.substringBeforeLast('.'))
+                    put(MediaStore.Audio.Media.TITLE, cleanTitle)
+                    if (cleanArtist != null) {
+                        put(MediaStore.Audio.Media.ARTIST, cleanArtist)
+                    }
                     put(MediaStore.Audio.Media.MIME_TYPE, mimeType)
                     put(MediaStore.Audio.Media.IS_MUSIC, 1)
                     put(MediaStore.Audio.Media.DATA, canonicalTarget)
@@ -1045,6 +1304,10 @@ class DownloadCaptureManager(context: Context) {
 
     private fun upsertTask(task: DownloadTask) {
         _tasks.update { list -> listOf(task) + list }
+    }
+
+    private fun removeTask(id: String) {
+        _tasks.update { list -> list.filterNot { it.id == id } }
     }
 
     private fun updateTask(id: String, transform: (DownloadTask) -> DownloadTask) {

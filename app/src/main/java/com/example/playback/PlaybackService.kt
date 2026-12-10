@@ -34,6 +34,7 @@ import androidx.media3.exoplayer.audio.DefaultAudioTrackBufferSizeProvider
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.ShuffleOrder
 import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.ExtractorsFactory
 import androidx.media3.extractor.metadata.id3.TextInformationFrame
 import androidx.media3.extractor.metadata.vorbis.VorbisComment
 import androidx.media3.extractor.mp3.Mp3Extractor
@@ -52,6 +53,8 @@ import com.example.data.local.PulseWaveDatabase
 import com.example.data.media.NowPlayingArtworkProcessor
 import com.example.data.media.ReplayGainReader
 import com.example.data.media.TrackAnalysisCoordinator
+import com.example.diagnostics.AppDiagnosticsLog
+import com.example.diagnostics.DiagCategory
 import com.example.ui.theme.AppThemeMode
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
@@ -91,6 +94,41 @@ class PlaybackService : MediaSessionService() {
         const val ARG_SEEK_TO_FIRST_SHUFFLED = "seek_to_first_shuffled"
         const val CMD_SET_SHUFFLE_ORDER = "com.example.playback.CMD_SET_SHUFFLE_ORDER"
         const val ARG_SHUFFLE_ORDER_INDICES = "shuffle_order_indices"
+
+        /**
+         * Creates the exact extractor factory used by [PlaybackService].
+         * Keeps Xing/VBRI seek tables when present and uses [AccurateMp3Extractor]
+         * so CBR-without-Xing and headerless VBR MP3s report exact duration and seek accurately.
+         */
+        internal fun createExtractorsFactory(): ExtractorsFactory =
+            AccurateMp3Extractor.wrapFactory(
+                DefaultExtractorsFactory()
+                    .setConstantBitrateSeekingEnabled(true)
+                    .setConstantBitrateSeekingAlwaysEnabled(true)
+            )
+
+        /**
+         * Creates the exact renderers factory used by [PlaybackService].
+         */
+        internal fun createRenderersFactory(context: Context): DefaultRenderersFactory =
+            object : DefaultRenderersFactory(context) {
+                override fun buildAudioSink(
+                    context: Context,
+                    enableFloatOutput: Boolean,
+                    enableAudioTrackPlaybackParams: Boolean
+                ): AudioSink {
+                    return DefaultAudioSink.Builder(context)
+                        .setEnableFloatOutput(enableFloatOutput)
+                        .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                        .setAudioTrackBufferSizeProvider(
+                            DefaultAudioTrackBufferSizeProvider.Builder()
+                                .setMinPcmBufferDurationUs(500_000)
+                                .setMaxPcmBufferDurationUs(1_000_000)
+                                .build()
+                        )
+                        .build()
+                }
+            }
     }
 
     private val serviceExceptionHandler = CoroutineExceptionHandler { _, throwable ->
@@ -109,7 +147,7 @@ class PlaybackService : MediaSessionService() {
     private val prefsRepo by lazy { PreferencesRepository(this) }
 
     private lateinit var exoPlayer: ExoPlayer
-    private lateinit var extractors: DefaultExtractorsFactory
+    private lateinit var extractors: ExtractorsFactory
     private lateinit var audioAttributes: AudioAttributes
     private lateinit var sessionPlayer: PulseSessionPlayer
     private var mediaSession: MediaSession? = null
@@ -159,35 +197,14 @@ class PlaybackService : MediaSessionService() {
         super.onCreate()
         createNotificationChannel()
 
-        // Enable CBR seeking fallback (still prefers Xing/VBRI seek tables when present)
-        // so MP3 files without seek tables can seek forward immediately without scanning linearly.
-        extractors = DefaultExtractorsFactory()
-            .setConstantBitrateSeekingEnabled(true)
-            .setConstantBitrateSeekingAlwaysEnabled(true)
+        extractors = createExtractorsFactory()
 
         audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
             .build()
 
-        val renderersFactory = object : DefaultRenderersFactory(this) {
-            override fun buildAudioSink(
-                context: Context,
-                enableFloatOutput: Boolean,
-                enableAudioTrackPlaybackParams: Boolean
-            ): AudioSink {
-                return DefaultAudioSink.Builder(context)
-                    .setEnableFloatOutput(enableFloatOutput)
-                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
-                    .setAudioTrackBufferSizeProvider(
-                        DefaultAudioTrackBufferSizeProvider.Builder()
-                            .setMinPcmBufferDurationUs(500_000)
-                            .setMaxPcmBufferDurationUs(1_000_000)
-                            .build()
-                    )
-                    .build()
-            }
-        }
+        val renderersFactory = createRenderersFactory(this)
 
         exoPlayer = ExoPlayer.Builder(this)
             .setRenderersFactory(renderersFactory)
@@ -424,20 +441,25 @@ class PlaybackService : MediaSessionService() {
             ) {
                 val oldUri = oldPosition.mediaItem?.mediaId?.let { com.example.data.model.canonicalContentUri(it) }
                 val newUri = newPosition.mediaItem?.mediaId?.let { com.example.data.model.canonicalContentUri(it) }
-                if (BuildConfig.DEBUG &&
-                    oldUri != null &&
+                if (oldUri != null &&
                     oldUri == newUri &&
                     reason != Player.DISCONTINUITY_REASON_SEEK
                 ) {
                     val jumpMs = abs(newPosition.positionMs - oldPosition.positionMs)
                     val sinceUserSeekMs = SystemClock.elapsedRealtime() - lastUserSeekElapsedMs
                     if (jumpMs > 1500L && sinceUserSeekMs > 1200L) {
-                        Log.w(
-                            SKIP_LOG_TAG,
-                            "discontinuity reason=$reason timeMs=${System.currentTimeMillis()} " +
-                                "oldPos=${oldPosition.positionMs} newPos=${newPosition.positionMs} track=$newUri",
-                            Throwable("PulseWaveSkip stack")
+                        AppDiagnosticsLog.log(
+                            DiagCategory.SEEK,
+                            "service unexpected jump reason=$reason old=${oldPosition.positionMs}ms new=${newPosition.positionMs}ms"
                         )
+                        if (BuildConfig.DEBUG) {
+                            Log.w(
+                                SKIP_LOG_TAG,
+                                "discontinuity reason=$reason timeMs=${System.currentTimeMillis()} " +
+                                    "oldPos=${oldPosition.positionMs} newPos=${newPosition.positionMs} track=$newUri",
+                                Throwable("PulseWaveSkip stack")
+                            )
+                        }
                     }
                 }
                 if (reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION ||
@@ -1035,127 +1057,46 @@ class PlaybackService : MediaSessionService() {
      * Supplies item-scoped MediaMetadata (`displayTitle`, `displayArtist`, `album`, `durationMs`,
      * and per-song FileProvider `artworkUri`) to MediaSession / Lock Screen / notification
      * without inheriting ExoPlayer's raw ID3/Vorbis stream tags or modifying the audio pipeline.
+     *
+     * Uses Kotlin interface delegation (`object : Player.Listener by listener`) so EVERY Media3
+     * callback—especially `onAvailableCommandsChanged`—is forwarded intact to `MediaSession`
+     * and connected `MediaController`s.
      */
+    private var seekDiagJob: Job? = null
+
+    private fun logServiceSeekVerification(targetMs: Long) {
+        val seekable = exoPlayer.isCurrentMediaItemSeekable
+        val canSeek = exoPlayer.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
+        AppDiagnosticsLog.log(
+            DiagCategory.SEEK,
+            "service seekTo target=${targetMs}ms dur=${exoPlayer.duration}ms seekable=$seekable cmdSeek=$canSeek"
+        )
+        seekDiagJob?.cancel()
+        seekDiagJob = serviceScope.launch {
+            delay(300L)
+            AppDiagnosticsLog.log(
+                DiagCategory.SEEK,
+                "service pos +300ms=${exoPlayer.currentPosition}ms state=${exoPlayer.playbackState} playing=${exoPlayer.isPlaying}"
+            )
+            delay(1_200L)
+            AppDiagnosticsLog.log(
+                DiagCategory.SEEK,
+                "service pos +1500ms=${exoPlayer.currentPosition}ms state=${exoPlayer.playbackState} playing=${exoPlayer.isPlaying}"
+            )
+        }
+    }
+
     private inner class PulseSessionPlayer(
         private val delegate: ExoPlayer
-    ) : ForwardingPlayer(delegate) {
-        private val wrappedListeners = IdentityHashMap<Player.Listener, Player.Listener>()
-
-        override fun addListener(listener: Player.Listener) {
-            val wrapper = object : Player.Listener {
-                override fun onEvents(player: Player, events: Player.Events) {
-                    listener.onEvents(this@PulseSessionPlayer, events)
-                }
-
-                override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
-                    listener.onMediaMetadataChanged(this@PulseSessionPlayer.mediaMetadata)
-                }
-
-                override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-                    listener.onMediaItemTransition(mediaItem, reason)
-                }
-
-                override fun onIsPlayingChanged(isPlaying: Boolean) {
-                    listener.onIsPlayingChanged(isPlaying)
-                }
-
-                override fun onPlaybackStateChanged(playbackState: Int) {
-                    listener.onPlaybackStateChanged(playbackState)
-                }
-
-                override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
-                    listener.onPlayWhenReadyChanged(playWhenReady, reason)
-                }
-
-                override fun onRepeatModeChanged(repeatMode: Int) {
-                    listener.onRepeatModeChanged(repeatMode)
-                }
-
-                override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
-                    listener.onShuffleModeEnabledChanged(shuffleModeEnabled)
-                }
-
-                override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
-                    listener.onTimelineChanged(timeline, reason)
-                }
-
-                override fun onPositionDiscontinuity(
-                    oldPosition: Player.PositionInfo,
-                    newPosition: Player.PositionInfo,
-                    reason: Int
-                ) {
-                    listener.onPositionDiscontinuity(oldPosition, newPosition, reason)
-                }
-
-                override fun onPlayerError(error: PlaybackException) {
-                    listener.onPlayerError(error)
-                }
-
-                override fun onPlayerErrorChanged(error: PlaybackException?) {
-                    listener.onPlayerErrorChanged(error)
-                }
+    ) : PulseSessionForwardingPlayer(
+        delegate = delegate,
+        onSeekRequested = { posMs ->
+            lastUserSeekElapsedMs = SystemClock.elapsedRealtime()
+            if (posMs >= 0L) {
+                logServiceSeekVerification(posMs)
             }
-            synchronized(wrappedListeners) {
-                wrappedListeners[listener] = wrapper
-            }
-            super.addListener(wrapper)
         }
-
-        override fun removeListener(listener: Player.Listener) {
-            val wrapper = synchronized(wrappedListeners) { wrappedListeners.remove(listener) }
-            super.removeListener(wrapper ?: listener)
-        }
-
-        override fun seekTo(positionMs: Long) {
-            lastUserSeekElapsedMs = SystemClock.elapsedRealtime()
-            super.seekTo(positionMs)
-        }
-
-        override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
-            lastUserSeekElapsedMs = SystemClock.elapsedRealtime()
-            super.seekTo(mediaItemIndex, positionMs)
-        }
-
-        override fun seekToDefaultPosition() {
-            lastUserSeekElapsedMs = SystemClock.elapsedRealtime()
-            super.seekToDefaultPosition()
-        }
-
-        override fun seekToDefaultPosition(mediaItemIndex: Int) {
-            lastUserSeekElapsedMs = SystemClock.elapsedRealtime()
-            super.seekToDefaultPosition(mediaItemIndex)
-        }
-
-        override fun seekToNext() {
-            lastUserSeekElapsedMs = SystemClock.elapsedRealtime()
-            super.seekToNext()
-        }
-
-        override fun seekToNextMediaItem() {
-            lastUserSeekElapsedMs = SystemClock.elapsedRealtime()
-            super.seekToNextMediaItem()
-        }
-
-        override fun seekToPrevious() {
-            lastUserSeekElapsedMs = SystemClock.elapsedRealtime()
-            super.seekToPrevious()
-        }
-
-        override fun seekToPreviousMediaItem() {
-            lastUserSeekElapsedMs = SystemClock.elapsedRealtime()
-            super.seekToPreviousMediaItem()
-        }
-
-        override fun setMediaItems(mediaItems: MutableList<MediaItem>, startIndex: Int, startPositionMs: Long) {
-            lastUserSeekElapsedMs = SystemClock.elapsedRealtime()
-            super.setMediaItems(mediaItems, startIndex, startPositionMs)
-        }
-
-        override fun setMediaItems(mediaItems: MutableList<MediaItem>, resetPosition: Boolean) {
-            lastUserSeekElapsedMs = SystemClock.elapsedRealtime()
-            super.setMediaItems(mediaItems, resetPosition)
-        }
-
+    ) {
         override fun getMediaMetadata(): MediaMetadata {
             val item = delegate.currentMediaItem ?: return MediaMetadata.EMPTY
             val itemMeta = item.mediaMetadata
@@ -1172,11 +1113,95 @@ class PlaybackService : MediaSessionService() {
         }
 
         fun notifySessionMetadata() {
-            val updated = mediaMetadata
-            val snapshot = synchronized(wrappedListeners) { wrappedListeners.keys.toList() }
-            snapshot.forEach { listener ->
-                listener.onMediaMetadataChanged(updated)
+            notifyMetadataChanged(mediaMetadata)
+        }
+    }
+}
+
+/**
+ * ForwardingPlayer wrapper used by [PlaybackService] (extracted as `internal` so unit tests
+ * verify exact listener delegation, including [Player.Listener.onAvailableCommandsChanged]).
+ */
+@OptIn(UnstableApi::class)
+internal open class PulseSessionForwardingPlayer(
+    delegate: Player,
+    private val onSeekRequested: (positionMs: Long) -> Unit = {}
+) : ForwardingPlayer(delegate) {
+    private val registeredListeners = ArrayList<Player.Listener>()
+
+    override fun addListener(listener: Player.Listener) {
+        synchronized(registeredListeners) {
+            if (!registeredListeners.contains(listener)) {
+                registeredListeners.add(listener)
             }
         }
+        // Delegate directly to ForwardingPlayer.addListener so ALL 40+ Player.Listener
+        // callbacks (including onAvailableCommandsChanged, onPositionDiscontinuity, etc.)
+        // are forwarded faithfully by Media3's own ForwardingListener.
+        super.addListener(listener)
+    }
+
+    override fun removeListener(listener: Player.Listener) {
+        synchronized(registeredListeners) {
+            registeredListeners.remove(listener)
+        }
+        super.removeListener(listener)
+    }
+
+    protected fun notifyMetadataChanged(metadata: MediaMetadata) {
+        val listenersSnapshot = synchronized(registeredListeners) { registeredListeners.toList() }
+        listenersSnapshot.forEach { listener ->
+            runCatching { listener.onMediaMetadataChanged(metadata) }
+        }
+    }
+
+    override fun seekTo(positionMs: Long) {
+        onSeekRequested(positionMs)
+        super.seekTo(positionMs)
+    }
+
+    override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
+        onSeekRequested(positionMs)
+        super.seekTo(mediaItemIndex, positionMs)
+    }
+
+    override fun seekToDefaultPosition() {
+        onSeekRequested(-1L)
+        super.seekToDefaultPosition()
+    }
+
+    override fun seekToDefaultPosition(mediaItemIndex: Int) {
+        onSeekRequested(-1L)
+        super.seekToDefaultPosition(mediaItemIndex)
+    }
+
+    override fun seekToNext() {
+        onSeekRequested(-1L)
+        super.seekToNext()
+    }
+
+    override fun seekToNextMediaItem() {
+        onSeekRequested(-1L)
+        super.seekToNextMediaItem()
+    }
+
+    override fun seekToPrevious() {
+        onSeekRequested(-1L)
+        super.seekToPrevious()
+    }
+
+    override fun seekToPreviousMediaItem() {
+        onSeekRequested(-1L)
+        super.seekToPreviousMediaItem()
+    }
+
+    override fun setMediaItems(mediaItems: MutableList<MediaItem>, startIndex: Int, startPositionMs: Long) {
+        onSeekRequested(-1L)
+        super.setMediaItems(mediaItems, startIndex, startPositionMs)
+    }
+
+    override fun setMediaItems(mediaItems: MutableList<MediaItem>, resetPosition: Boolean) {
+        onSeekRequested(-1L)
+        super.setMediaItems(mediaItems, resetPosition)
     }
 }

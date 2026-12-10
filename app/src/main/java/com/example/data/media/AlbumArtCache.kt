@@ -371,6 +371,19 @@ object AlbumArtCache {
         }
     }
 
+    /**
+     * Crops a bitmap to a centered square (`minOf(width, height)`), removing 16:9 letterbox/side margins.
+     */
+    internal fun centerCropSquare(bitmap: Bitmap): Bitmap {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w <= 0 || h <= 0 || w == h) return bitmap
+        val side = minOf(w, h)
+        val x = ((w - side) / 2).coerceAtLeast(0)
+        val y = ((h - side) / 2).coerceAtLeast(0)
+        return Bitmap.createBitmap(bitmap, x, y, side, side)
+    }
+
     suspend fun cacheCoverFromYoutubeId(
         context: Context,
         trackUri: String,
@@ -383,8 +396,18 @@ object AlbumArtCache {
         )
         for (url in candidates) {
             val saved = cacheCoverFromUrl(context, trackUri, url)
-            if (saved != null) return@withContext saved
+            if (saved != null) {
+                com.example.diagnostics.AppDiagnosticsLog.log(
+                    com.example.diagnostics.DiagCategory.DOWNLOAD,
+                    "cover cached domain=${com.example.diagnostics.AppDiagnosticsLog.safeDomain(url)}"
+                )
+                return@withContext saved
+            }
         }
+        com.example.diagnostics.AppDiagnosticsLog.log(
+            com.example.diagnostics.DiagCategory.DOWNLOAD,
+            "cover fetch failed domain=i.ytimg.com"
+        )
         null
     }
 
@@ -404,13 +427,18 @@ object AlbumArtCache {
                 val bytes = resp.body?.bytes() ?: return@runCatching null
                 if (bytes.isEmpty() || !isValidImageBytes(bytes)) return@runCatching null
                 val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@runCatching null
-                val file = losslessCoverFileForKey(context, norm)
-                saveLosslessAtomic(bmp, file)
-                bmp.recycle()
-                negativeCache.remove(norm)
-                val uriStr = Uri.fromFile(file).toString()
-                memoryCache.put(norm, uriStr)
-                uriStr
+                val square = centerCropSquare(bmp)
+                try {
+                    val file = losslessCoverFileForKey(context, norm)
+                    saveLosslessAtomic(square, file)
+                    negativeCache.remove(norm)
+                    val uriStr = Uri.fromFile(file).toString()
+                    memoryCache.put(norm, uriStr)
+                    uriStr
+                } finally {
+                    if (square !== bmp && !square.isRecycled) square.recycle()
+                    if (!bmp.isRecycled) bmp.recycle()
+                }
             }
         }.getOrNull()
     }

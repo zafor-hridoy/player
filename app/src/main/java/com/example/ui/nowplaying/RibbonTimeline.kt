@@ -342,7 +342,8 @@ fun RibbonTimeline(
     var isScrubbing by remember(trackUri) { mutableStateOf(false) }
     var scrubProgress by remember(trackUri) { mutableFloatStateOf(0f) }
     var lastHapticBucket by remember(trackUri) { mutableLongStateOf(-1L) }
-    var holdSeekProgress by remember(trackUri) { mutableStateOf<Float?>(null) }
+    var holdSeekTargetMs by remember(trackUri) { mutableStateOf<Long?>(null) }
+    var holdSeekSetAtMs by remember(trackUri) { mutableLongStateOf(0L) }
 
     val tapAnimProgress = remember(trackUri) { Animatable(0f) }
     var isTapAnimating by remember(trackUri) { mutableStateOf(false) }
@@ -415,29 +416,34 @@ fun RibbonTimeline(
     val fingerBubbleGapPx = with(density) { 12.dp.toPx() }
 
     val activePlaybackProgress = (positionMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
-    val heldSeek = holdSeekProgress
+    val heldTargetMs = holdSeekTargetMs
+    val heldProgress = heldTargetMs?.let { (it.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f) }
     val shownProgress = when {
         isScrubbing -> scrubProgress
         isTapAnimating -> tapAnimProgress.value
-        heldSeek != null -> heldSeek
+        heldProgress != null -> heldProgress
         else -> activePlaybackProgress
     }
-    val displayedPosMs = if (isScrubbing || isTapAnimating || holdSeekProgress != null) {
-        (shownProgress * safeDuration).toLong().coerceIn(0L, safeDuration)
+    val displayedPosMs = if (isScrubbing || isTapAnimating || heldTargetMs != null) {
+        heldTargetMs?.takeIf { !isScrubbing && !isTapAnimating }
+            ?: (shownProgress * safeDuration).toLong().coerceIn(0L, safeDuration)
     } else {
         positionMs.coerceIn(0L, safeDuration)
     }
 
-    LaunchedEffect(positionMs, holdSeekProgress) {
-        val held = holdSeekProgress ?: return@LaunchedEffect
-        if (abs(activePlaybackProgress - held) < 0.02f) {
-            holdSeekProgress = null
+    LaunchedEffect(positionMs, holdSeekTargetMs) {
+        val held = holdSeekTargetMs ?: return@LaunchedEffect
+        val elapsedSinceRelease = android.os.SystemClock.elapsedRealtime() - holdSeekSetAtMs
+        // Require brief settle grace (200ms) so optimistic frame-0 writes don't clear the hold prematurely;
+        // once the player actually reports within 1s of target, release the hold.
+        if (elapsedSinceRelease >= 200L && abs(positionMs - held) <= 1_000L) {
+            holdSeekTargetMs = null
         }
     }
-    LaunchedEffect(holdSeekProgress) {
-        if (holdSeekProgress != null) {
-            kotlinx.coroutines.delay(1200L)
-            holdSeekProgress = null
+    LaunchedEffect(holdSeekTargetMs, holdSeekSetAtMs) {
+        if (holdSeekTargetMs != null) {
+            kotlinx.coroutines.delay(3_000L)
+            holdSeekTargetMs = null
         }
     }
 
@@ -489,7 +495,12 @@ fun RibbonTimeline(
                         } else {
                             (clamped * latestDuration).toLong().coerceIn(0L, latestDuration)
                         }
-                        holdSeekProgress = (targetMs.toFloat() / latestDuration.toFloat()).coerceIn(0f, 1f)
+                        holdSeekTargetMs = targetMs
+                        holdSeekSetAtMs = android.os.SystemClock.elapsedRealtime()
+                        com.example.diagnostics.AppDiagnosticsLog.log(
+                            com.example.diagnostics.DiagCategory.SEEK,
+                            "ui a11y seek target=${targetMs}ms dur=${latestDuration}ms"
+                        )
                         latestOnSeekTo(targetMs)
                         true
                     }
@@ -517,8 +528,13 @@ fun RibbonTimeline(
                                 if (dragged) {
                                     val finalProg = computeScrubProgress(latestX, trackInsetPx, usableW)
                                     val targetMs = (finalProg * latestDuration).toLong().coerceIn(0L, latestDuration)
-                                    holdSeekProgress = finalProg
+                                    holdSeekTargetMs = targetMs
+                                    holdSeekSetAtMs = android.os.SystemClock.elapsedRealtime()
                                     isScrubbing = false
+                                    com.example.diagnostics.AppDiagnosticsLog.log(
+                                        com.example.diagnostics.DiagCategory.SEEK,
+                                        "ui drag release target=${targetMs}ms dur=${latestDuration}ms"
+                                    )
                                     latestOnScrubProgressChanged(finalProg)
                                     latestOnScrubChanged(false)
                                     latestOnScrubReleased(finalProg)
@@ -528,7 +544,12 @@ fun RibbonTimeline(
                                     val tapProg = computeScrubProgress(latestX, trackInsetPx, usableW)
                                     val targetMs = (tapProg * latestDuration).toLong().coerceIn(0L, latestDuration)
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    holdSeekProgress = tapProg
+                                    holdSeekTargetMs = targetMs
+                                    holdSeekSetAtMs = android.os.SystemClock.elapsedRealtime()
+                                    com.example.diagnostics.AppDiagnosticsLog.log(
+                                        com.example.diagnostics.DiagCategory.SEEK,
+                                        "ui tap seek target=${targetMs}ms dur=${latestDuration}ms"
+                                    )
                                     latestOnScrubProgressChanged(tapProg)
                                     latestOnScrubReleased(tapProg)
                                     latestOnSeekTo(targetMs)
@@ -640,7 +661,9 @@ fun RibbonTimeline(
                             val endX = startX + usableW
                             val centerY = size.height / 2f
 
-                            val heldLive = holdSeekProgress
+                            val heldLive = holdSeekTargetMs?.let {
+                                (it.toFloat() / latestDuration.toFloat()).coerceIn(0f, 1f)
+                            }
                             val liveProgress = when {
                                 isScrubbingState.value -> scrubProgress
                                 isTapAnimating -> tapAnimProgress.value

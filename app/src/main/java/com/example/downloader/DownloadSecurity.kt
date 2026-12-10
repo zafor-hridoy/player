@@ -22,8 +22,10 @@ object DownloadSecurity {
     const val WRITE_TIMEOUT_SECONDS = 30L
 
     private val SCHEME_PREFIX_REGEX = Regex("^[a-zA-Z][a-zA-Z0-9+.-]*:")
-    private val FORBIDDEN_NAME_CHARS = Regex("[\\\\/:*?\"<>|\\u0000-\\u001F\\u007F]")
+    private val FORBIDDEN_NAME_CHARS = Regex("[\\\\/:*?\"<>\\u0000-\\u001F\\u007F]")
     private val MULTI_UNDERSCORE = Regex("_+")
+    private val MULTI_SPACE = Regex("\\s+")
+    private val MULTI_DASH_SEP = Regex("\\s*-\\s*-\\s*")
     private val ALLOWED_AUDIO_EXTENSIONS = setOf("mp3", "m4a", "aac", "ogg", "wav", "flac", "webm")
 
     sealed class UrlValidationResult {
@@ -155,8 +157,40 @@ object DownloadSecurity {
     }
 
     /**
+     * Extracts a safe `Origin` header (`scheme://host[:port]`) from a validated http/https referer URL.
+     */
+    fun extractOriginHeader(refererUrl: String?): String? {
+        if (refererUrl.isNullOrBlank()) return null
+        val valid = validateDownloadUrl(refererUrl) as? UrlValidationResult.Valid ?: return null
+        val url = valid.url
+        val isDefaultPort = (url.scheme == "https" && url.port == 443) || (url.scheme == "http" && url.port == 80)
+        return if (isDefaultPort) "${url.scheme}://${url.host}" else "${url.scheme}://${url.host}:${url.port}"
+    }
+
+    /**
+     * Formats a clean audio filename from parsed artist and title:
+     * `"{Artist} - {Title}.{ext}"` when artist is known, or `"{Title}.{ext}"` when unknown,
+     * replacing `|` with `" - "` and sanitizing all unsafe characters.
+     */
+    fun formatDownloadFileName(
+        parsedTitle: String,
+        parsedArtist: String?,
+        ext: String,
+        mimeType: String? = null
+    ): String {
+        val cleanTitle = parsedTitle.trim().ifBlank { "Encorde_track" }
+        val cleanArtist = parsedArtist?.trim().orEmpty()
+        val hasKnownArtist = cleanArtist.isNotBlank() &&
+            !cleanArtist.equals("Unknown artist", ignoreCase = true) &&
+            !cleanArtist.equals("<unknown>", ignoreCase = true)
+        val raw = if (hasKnownArtist) "$cleanArtist - $cleanTitle.$ext" else "$cleanTitle.$ext"
+        return sanitizeFileName(rawName = raw, mimeType = mimeType, forcedExt = ext)
+    }
+
+    /**
      * Sanitizes a downloaded audio filename:
-     * - Removes path separators, traversal sequences (`..`), control chars, and reserved chars (`/ \ : * ? " < > |`)
+     * - Replaces `|` with `" - "` instead of deleting or collapsing into underscores
+     * - Removes path separators, traversal sequences (`..`), control chars, and reserved chars (`/ \ : * ? " < >`)
      * - Preserves Unicode scripts (e.g. Bangla) and emoji
      * - Caps total length at 120 characters while preserving the audio extension
      */
@@ -166,8 +200,10 @@ object DownloadSecurity {
         forcedExt: String? = null
     ): String {
         var cleaned = rawName
+            .replace("|", " - ")
             .replace(File.separatorChar, '_')
             .replace(FORBIDDEN_NAME_CHARS, "_")
+            .replace(MULTI_SPACE, " ")
             .trim()
 
         while (cleaned.contains("..")) {
@@ -192,7 +228,9 @@ object DownloadSecurity {
         }
         base = base
             .replace(MULTI_UNDERSCORE, "_")
-            .trim { it.isWhitespace() || it == '.' || it == '_' }
+            .replace(MULTI_DASH_SEP, " - ")
+            .replace(MULTI_SPACE, " ")
+            .trim { it.isWhitespace() || it == '.' || it == '_' || it == '-' }
 
         if (base.isEmpty()) {
             base = "Encorde_track"
@@ -202,7 +240,7 @@ object DownloadSecurity {
         val maxBaseLen = (MAX_FILENAME_LENGTH - suffix.length).coerceAtLeast(1)
         if (base.length > maxBaseLen) {
             base = truncateUtf16Safely(base, maxBaseLen)
-                .trimEnd { it.isWhitespace() || it == '.' || it == '_' }
+                .trimEnd { it.isWhitespace() || it == '.' || it == '_' || it == '-' }
                 .ifEmpty { "Encorde_track" }
         }
 

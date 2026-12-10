@@ -117,6 +117,14 @@ fun SettingsScreen(
     val isScrolled by remember { derivedStateOf { scrollState.value > 0 } }
     var showExcludedDialog by remember { mutableStateOf(false) }
     var showHiddenSongsDialog by remember { mutableStateOf(false) }
+    var showDiagnostics by remember { mutableStateOf(false) }
+    var versionTapCount by remember { mutableStateOf(0) }
+    var lastVersionTapMs by remember { mutableStateOf(0L) }
+
+    if (showDiagnostics) {
+        DiagnosticsScreen(onBack = { showDiagnostics = false })
+        return
+    }
 
     val bottomClearance = if (hasMiniPlayer) 96.dp else 24.dp
 
@@ -483,13 +491,29 @@ fun SettingsScreen(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         EncordeWordmark(height = 24.dp)
-                        Text(
-                            text = "v${BuildConfig.VERSION_NAME}",
-                            style = PulseType.tabularCaption,
-                            color = tokens.textSecondary,
-                            modifier = Modifier.testTag("settings_about_version")
-                        )
                     }
+                    Text(
+                        text = "v${BuildConfig.VERSION_NAME} · built ${BuildConfig.BUILD_TIME}",
+                        style = PulseType.tabularCaption,
+                        color = tokens.textSecondary,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(PulseRadius.Chip))
+                            .clickable(role = Role.Button) {
+                                val now = android.os.SystemClock.elapsedRealtime()
+                                val nextCount = if (now - lastVersionTapMs <= 2_500L) versionTapCount + 1 else 1
+                                lastVersionTapMs = now
+                                if (nextCount >= 5) {
+                                    versionTapCount = 0
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    showDiagnostics = true
+                                } else {
+                                    versionTapCount = nextCount
+                                }
+                            }
+                            .padding(vertical = 4.dp)
+                            .testTag("settings_about_version")
+                    )
                     Text(
                         text = "Every chord played well earns an encore.",
                         style = PulseType.body,

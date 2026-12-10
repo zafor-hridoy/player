@@ -23,6 +23,8 @@ import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionToken
 import com.example.data.media.TrackAnalysisCoordinator
 import com.example.data.model.AudioTrack
+import com.example.diagnostics.AppDiagnosticsLog
+import com.example.diagnostics.DiagCategory
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentListOf
@@ -202,7 +204,10 @@ class PlaybackController(
     private var activeQueue: List<AudioTrack> = emptyList()
     private var activeSourceLabel: String = "Songs"
     private var isDarkTheme: Boolean = true
-    private var seekHoldUntilElapsedMs: Long = 0L
+    private var pendingSeekTargetMs: Long? = null
+    private var pendingSeekSetElapsedMs: Long = 0L
+    private var hasUserInteractedWithPlayback: Boolean = false
+    private var hasCompletedStartupRestore: Boolean = false
     private var lastFavoriteUris: Set<String> = emptySet()
     private var stoppedSnapshot: StoppedSessionSnapshot? = null
 
@@ -397,6 +402,10 @@ class PlaybackController(
             }
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                pendingSeekTargetMs = null
+                if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) {
+                    hasUserInteractedWithPlayback = true
+                }
                 TrackAnalysisCoordinator.onTrackStarted(mediaItem?.mediaId)
                 if (_uiState.value.sleepAfterCurrentTrack &&
                     reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO
@@ -446,9 +455,32 @@ class PlaybackController(
                 newPosition: Player.PositionInfo,
                 reason: Int
             ) {
+                val newPos = newPosition.positionMs.coerceAtLeast(0L)
+                if (reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION ||
+                    reason == Player.DISCONTINUITY_REASON_REMOVE ||
+                    reason == Player.DISCONTINUITY_REASON_SKIP
+                ) {
+                    pendingSeekTargetMs = null
+                    _playbackPositionMs.value = newPos
+                    return
+                }
                 if (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT) {
-                    seekHoldUntilElapsedMs = 0L
-                    _playbackPositionMs.value = newPosition.positionMs.coerceAtLeast(0L)
+                    val target = pendingSeekTargetMs
+                    if (target != null && kotlin.math.abs(newPos - target) > PENDING_SEEK_TOLERANCE_MS) {
+                        AppDiagnosticsLog.log(
+                            DiagCategory.SEEK,
+                            "discontinuity mismatch reason=$reason new=${newPos}ms pending=${target}ms"
+                        )
+                        // Accept only if this is a SEEK_ADJUSTMENT or elapsed > 1500ms; otherwise let real seek arrive
+                        val elapsed = SystemClock.elapsedRealtime() - pendingSeekSetElapsedMs
+                        if (reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT || elapsed > 1_500L) {
+                            pendingSeekTargetMs = null
+                            _playbackPositionMs.value = newPos
+                        }
+                    } else {
+                        pendingSeekTargetMs = null
+                        _playbackPositionMs.value = newPos
+                    }
                 }
             }
 
@@ -609,7 +641,8 @@ class PlaybackController(
         }
         val track = activeQueue.firstOrNull { it.contentUri == currentItemUri }
             ?: activeQueue.getOrNull(resolvedIndex)
-        val pos = exo.currentPosition.coerceAtLeast(0L)
+        val rawPos = exo.currentPosition.coerceAtLeast(0L)
+        val pos = resolveEffectivePositionMs(rawPos)
         val duration = exo.duration.takeIf { it > 0L } ?: track?.durationMs ?: 0L
         val nextState = if (isSplicingQueue && exo.mediaItemCount < activeQueue.size) {
             buildOptimisticUpNext(activeQueue, resolvedIndex, exo.repeatMode)
@@ -635,6 +668,24 @@ class PlaybackController(
             )
         }
         if (exo.isPlaying) startTicker()
+    }
+
+    private fun resolveEffectivePositionMs(playerPosMs: Long): Long {
+        val target = pendingSeekTargetMs ?: return playerPosMs
+        if (kotlin.math.abs(playerPosMs - target) <= PENDING_SEEK_TOLERANCE_MS) {
+            pendingSeekTargetMs = null
+            return playerPosMs
+        }
+        val elapsed = SystemClock.elapsedRealtime() - pendingSeekSetElapsedMs
+        if (elapsed >= PENDING_SEEK_TIMEOUT_MS) {
+            pendingSeekTargetMs = null
+            AppDiagnosticsLog.log(
+                DiagCategory.SEEK,
+                "pending seek timeout target=${target}ms playerPos=${playerPosMs}ms"
+            )
+            return playerPosMs
+        }
+        return target
     }
 
     private fun buildOptimisticUpNext(
@@ -696,6 +747,8 @@ class PlaybackController(
         lastPlayTapElapsedMs = nowElapsed
 
         resetErrorBurstState()
+        pendingSeekTargetMs = null
+        hasUserInteractedWithPlayback = true
         queueBuildJob?.cancel()
         val gen = ++queueBuildGeneration
         pendingReseedShuffleAfterSplice = false
@@ -929,9 +982,20 @@ class PlaybackController(
         tracks: List<AudioTrack>,
         startIndex: Int,
         positionMs: Long,
-        sourceLabel: String
+        sourceLabel: String,
+        isExplicitUndo: Boolean = false
     ) {
         if (tracks.isEmpty() || _uiState.value.currentTrack != null) return
+        if (!isExplicitUndo && (hasUserInteractedWithPlayback || hasCompletedStartupRestore)) {
+            AppDiagnosticsLog.log(
+                DiagCategory.SEEK,
+                "restorePausedSession skipped (interacted=$hasUserInteractedWithPlayback restored=$hasCompletedStartupRestore)"
+            )
+            return
+        }
+        if (!isExplicitUndo) {
+            hasCompletedStartupRestore = true
+        }
         val safeIndex = startIndex.coerceIn(0, tracks.lastIndex)
         val safePos = positionMs.coerceAtLeast(0L)
         val resolvedLabel = sourceLabel.ifBlank { "Songs" }
@@ -941,6 +1005,10 @@ class PlaybackController(
         activeQueue = tracks
         activeSourceLabel = resolvedLabel
 
+        AppDiagnosticsLog.log(
+            DiagCategory.SEEK,
+            "restorePausedSession pos=${safePos}ms idx=$safeIndex undo=$isExplicitUndo"
+        )
         _playbackPositionMs.value = safePos
         _uiState.update {
             it.copy(
@@ -966,6 +1034,13 @@ class PlaybackController(
                 attempts++
             }
             if (gen != queueBuildGeneration) return@launch
+            if (!isExplicitUndo && hasUserInteractedWithPlayback) {
+                AppDiagnosticsLog.log(
+                    DiagCategory.SEEK,
+                    "restorePausedSession async aborted (user interacted)"
+                )
+                return@launch
+            }
             activePlayer()?.let { exo ->
                 if (exo.mediaItemCount == 0 && activeQueue.isNotEmpty()) {
                     exo.setMediaItems(mediaItems, safeIndex, safePos)
@@ -1207,7 +1282,13 @@ class PlaybackController(
     fun restoreStoppedSession() {
         val snap = stoppedSnapshot ?: return
         stoppedSnapshot = null
-        restorePausedSession(snap.queue, snap.currentIndex, snap.positionMs, snap.sourceLabel)
+        restorePausedSession(
+            tracks = snap.queue,
+            startIndex = snap.currentIndex,
+            positionMs = snap.positionMs,
+            sourceLabel = snap.sourceLabel,
+            isExplicitUndo = true
+        )
         persistSnapshotNow()
     }
 
@@ -1215,6 +1296,8 @@ class PlaybackController(
         val exo = activePlayer() ?: return
         if (index in 0 until exo.mediaItemCount) {
             resetErrorBurstState()
+            pendingSeekTargetMs = null
+            hasUserInteractedWithPlayback = true
             val dir = if (index >= _uiState.value.currentIndex) 1 else -1
             _uiState.update { it.copy(lastSkipDirection = dir, playbackError = null) }
             exo.seekToDefaultPosition(index)
@@ -1228,6 +1311,7 @@ class PlaybackController(
 
     fun togglePlayPause() {
         val exo = activePlayer() ?: return
+        hasUserInteractedWithPlayback = true
         if (exo.isPlaying) {
             exo.pause()
         } else {
@@ -1244,6 +1328,8 @@ class PlaybackController(
         val exo = activePlayer() ?: return
         if (exo.mediaItemCount <= 0) return
         resetErrorBurstState()
+        pendingSeekTargetMs = null
+        hasUserInteractedWithPlayback = true
         _uiState.update { it.copy(lastSkipDirection = 1, playbackError = null) }
         if (exo.hasNextMediaItem()) {
             exo.seekToNextMediaItem()
@@ -1265,6 +1351,8 @@ class PlaybackController(
         val exo = activePlayer() ?: return
         if (exo.mediaItemCount <= 0) return
         resetErrorBurstState()
+        pendingSeekTargetMs = null
+        hasUserInteractedWithPlayback = true
         _uiState.update { it.copy(lastSkipDirection = -1, playbackError = null) }
         if (exo.currentPosition > 3500L) {
             exo.seekTo(0L)
@@ -1283,23 +1371,39 @@ class PlaybackController(
     }
 
     fun readLivePositionMs(): Long {
-        if (SystemClock.elapsedRealtime() < seekHoldUntilElapsedMs) {
-            return _playbackPositionMs.value
-        }
-        return activePlayer()?.currentPosition?.coerceAtLeast(0L) ?: _playbackPositionMs.value
+        val playerPos = activePlayer()?.currentPosition?.coerceAtLeast(0L) ?: _playbackPositionMs.value
+        return resolveEffectivePositionMs(playerPos)
     }
 
     fun seekTo(positionMs: Long) {
         val exo = activePlayer() ?: return
+        hasUserInteractedWithPlayback = true
+        val resolvedDuration = when {
+            exo.duration > 0L && exo.duration != C.TIME_UNSET -> exo.duration
+            _uiState.value.durationMs > 0L -> _uiState.value.durationMs
+            else -> _uiState.value.currentTrack?.durationMs ?: 0L
+        }
         val clamped = clampSeekPosition(
             positionMs = positionMs,
             playerDurationMs = exo.duration,
             uiDurationMs = _uiState.value.durationMs,
             trackDurationMs = _uiState.value.currentTrack?.durationMs ?: 0L
         )
-        seekHoldUntilElapsedMs = SystemClock.elapsedRealtime() + 380L
+        val seekable = exo.isCurrentMediaItemSeekable
+        val canSeek = exo.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
+        AppDiagnosticsLog.log(
+            DiagCategory.SEEK,
+            "controller.seekTo req=${positionMs}ms clamped=${clamped}ms dur=${resolvedDuration}ms seekable=$seekable cmdSeek=$canSeek"
+        )
+        pendingSeekTargetMs = clamped
+        pendingSeekSetElapsedMs = SystemClock.elapsedRealtime()
         _playbackPositionMs.value = clamped
+        _uiState.update { it.copy(positionMs = clamped) }
         exo.seekTo(clamped)
+        AppDiagnosticsLog.log(
+            DiagCategory.SEEK,
+            "mediaController.seekTo sent target=${clamped}ms"
+        )
         schedulePersistSnapshot()
     }
 
@@ -1430,10 +1534,8 @@ class PlaybackController(
             while (isActive) {
                 val exo = activePlayer()
                 if (exo != null && exo.isPlaying) {
-                    if (SystemClock.elapsedRealtime() >= seekHoldUntilElapsedMs) {
-                        val pos = exo.currentPosition.coerceAtLeast(0L)
-                        _playbackPositionMs.value = pos
-                    }
+                    val rawPos = exo.currentPosition.coerceAtLeast(0L)
+                    _playbackPositionMs.value = resolveEffectivePositionMs(rawPos)
                     val dur = exo.duration
                     if (dur > 0L && dur != _uiState.value.durationMs) {
                         _uiState.update { it.copy(durationMs = dur) }
@@ -1473,6 +1575,9 @@ class PlaybackController(
     }
 
     companion object {
+        internal const val PENDING_SEEK_TOLERANCE_MS = 1_000L
+        internal const val PENDING_SEEK_TIMEOUT_MS = 3_000L
+
         /**
          * Clamps a requested seek position using the best known positive duration across
          * player, UI state, and track metadata. When duration is unknown (0 or C.TIME_UNSET),
