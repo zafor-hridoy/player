@@ -315,238 +315,145 @@ fun SettingsScreen(
                     verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
                     // Show duplicates once (Section 10)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onShowDuplicatesOnceChange(!preferences.showDuplicatesOnce)
-                            },
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Show duplicates once",
-                                style = PulseType.bodyStrong,
-                                color = tokens.textPrimary
-                            )
-                            Text(
-                                text = "Group identical and duplicate copies under the highest-quality file",
-                                style = PulseType.caption,
-                                color = tokens.textSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                    SettingsLibraryRow(
+                        title = "Show duplicates once",
+                        description = "Group identical and duplicate copies under the highest-quality file",
+                        rowTestTag = "settings_show_duplicates_row",
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onShowDuplicatesOnceChange(!preferences.showDuplicatesOnce)
+                        },
+                        trailing = {
+                            PulseSwitch(
+                                checked = preferences.showDuplicatesOnce,
+                                onCheckedChange = { checked ->
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onShowDuplicatesOnceChange(checked)
+                                },
+                                modifier = Modifier.testTag("switch_show_duplicates_once")
                             )
                         }
-                        Spacer(modifier = Modifier.width(12.dp))
-                        PulseSwitch(
-                            checked = preferences.showDuplicatesOnce,
-                            onCheckedChange = { checked ->
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onShowDuplicatesOnceChange(checked)
-                            },
-                            modifier = Modifier.testTag("switch_show_duplicates_once")
-                        )
-                    }
+                    )
 
                     HorizontalDivider(color = tokens.outline)
 
                     // Hide short audio (< 30s)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onHideShortAudioChange(!preferences.hideShortAudio)
-                            },
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Hide short audio",
-                                style = PulseType.bodyStrong,
-                                color = tokens.textPrimary
-                            )
-                            Text(
-                                text = "Hide clips under 30 seconds from Songs",
-                                style = PulseType.caption,
-                                color = tokens.textSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                    SettingsLibraryRow(
+                        title = "Hide short audio",
+                        description = "Hide clips under 30 seconds from Songs",
+                        rowTestTag = "settings_hide_short_audio_row",
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onHideShortAudioChange(!preferences.hideShortAudio)
+                        },
+                        trailing = {
+                            PulseSwitch(
+                                checked = preferences.hideShortAudio,
+                                onCheckedChange = { checked ->
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onHideShortAudioChange(checked)
+                                },
+                                modifier = Modifier.testTag("switch_hide_short_audio")
                             )
                         }
-                        Spacer(modifier = Modifier.width(12.dp))
-                        PulseSwitch(
-                            checked = preferences.hideShortAudio,
-                            onCheckedChange = { checked ->
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onHideShortAudioChange(checked)
-                            },
-                            modifier = Modifier.testTag("switch_hide_short_audio")
-                        )
-                    }
+                    )
 
                     HorizontalDivider(color = tokens.outline)
 
                     // Hide audio from messaging apps
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onHideMessagingAudioChange(!preferences.hideMessagingAudio)
-                            },
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Hide audio from messaging apps",
-                                style = PulseType.bodyStrong,
-                                color = tokens.textPrimary
-                            )
-                            Text(
-                                text = "Hide WhatsApp, Telegram, voice notes, and system sounds",
-                                style = PulseType.caption,
-                                color = tokens.textSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                    SettingsLibraryRow(
+                        title = "Hide audio from messaging apps",
+                        description = "Hide WhatsApp, Telegram, voice notes, and system sounds",
+                        rowTestTag = "settings_hide_messaging_audio_row",
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onHideMessagingAudioChange(!preferences.hideMessagingAudio)
+                        },
+                        trailing = {
+                            PulseSwitch(
+                                checked = preferences.hideMessagingAudio,
+                                onCheckedChange = { checked ->
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onHideMessagingAudioChange(checked)
+                                },
+                                modifier = Modifier.testTag("switch_hide_messaging_audio")
                             )
                         }
-                        Spacer(modifier = Modifier.width(12.dp))
-                        PulseSwitch(
-                            checked = preferences.hideMessagingAudio,
-                            onCheckedChange = { checked ->
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onHideMessagingAudioChange(checked)
-                            },
-                            modifier = Modifier.testTag("switch_hide_messaging_audio")
-                        )
-                    }
+                    )
 
                     HorizontalDivider(color = tokens.outline)
 
                     // Excluded folders
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(PulseRadius.ListRow))
-                            .clickable {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                showExcludedDialog = true
-                            }
-                            .padding(vertical = 2.dp)
-                            .testTag("settings_excluded_folders_row"),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Excluded folders",
-                                style = PulseType.bodyStrong,
-                                color = tokens.textPrimary
-                            )
-                            val count = preferences.excludedFolders.size
-                            Text(
-                                text = if (count == 0) {
-                                    "Choose folders ignored on rescan"
-                                } else {
-                                    "$count ${if (count == 1) "folder" else "folders"} excluded on rescan"
-                                },
-                                style = PulseType.caption,
-                                color = tokens.textSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                    val excludedCount = preferences.excludedFolders.size
+                    SettingsLibraryRow(
+                        title = "Excluded folders",
+                        description = if (excludedCount == 0) {
+                            "Choose folders ignored on rescan"
+                        } else {
+                            "$excludedCount ${if (excludedCount == 1) "folder" else "folders"} excluded on rescan"
+                        },
+                        rowTestTag = "settings_excluded_folders_row",
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            showExcludedDialog = true
+                        },
+                        trailing = {
+                            Icon(
+                                imageVector = Icons.Rounded.FolderOff,
+                                contentDescription = "Manage excluded folders",
+                                tint = tokens.accent,
+                                modifier = Modifier.size(22.dp)
                             )
                         }
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Icon(
-                            imageVector = Icons.Rounded.FolderOff,
-                            contentDescription = "Manage excluded folders",
-                            tint = tokens.accent,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
+                    )
 
                     HorizontalDivider(color = tokens.outline)
 
                     // Hidden songs (Section 10a)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(PulseRadius.ListRow))
-                            .clickable {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                showHiddenSongsDialog = true
-                            }
-                            .padding(vertical = 2.dp)
-                            .testTag("settings_hidden_songs_row"),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Hidden songs",
-                                style = PulseType.bodyStrong,
-                                color = tokens.textPrimary
-                            )
-                            val hiddenCount = hiddenTracks.size
-                            Text(
-                                text = if (hiddenCount == 0) {
-                                    "No songs hidden from library"
-                                } else {
-                                    "$hiddenCount ${if (hiddenCount == 1) "song" else "songs"} hidden · Tap to restore"
-                                },
-                                style = PulseType.caption,
-                                color = tokens.textSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                    val hiddenCount = hiddenTracks.size
+                    SettingsLibraryRow(
+                        title = "Hidden songs",
+                        description = if (hiddenCount == 0) {
+                            "No songs hidden from library"
+                        } else {
+                            "$hiddenCount ${if (hiddenCount == 1) "song" else "songs"} hidden · Tap to restore"
+                        },
+                        rowTestTag = "settings_hidden_songs_row",
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            showHiddenSongsDialog = true
+                        },
+                        trailing = {
+                            Icon(
+                                imageVector = Icons.Rounded.VisibilityOff,
+                                contentDescription = "Manage hidden songs",
+                                tint = tokens.accent,
+                                modifier = Modifier.size(22.dp)
                             )
                         }
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Icon(
-                            imageVector = Icons.Rounded.VisibilityOff,
-                            contentDescription = "Manage hidden songs",
-                            tint = tokens.accent,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
+                    )
 
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                         HorizontalDivider(color = tokens.outline)
 
                         // Recently deleted (API 30+ MediaStore Trash)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(PulseRadius.ListRow))
-                                .clickable {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onOpenRecentlyDeleted()
-                                }
-                                .padding(vertical = 2.dp)
-                                .testTag("settings_recently_deleted_row"),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Recently deleted",
-                                    style = PulseType.bodyStrong,
-                                    color = tokens.textPrimary
-                                )
-                                Text(
-                                    text = "Restore or permanently delete trashed songs",
-                                    style = PulseType.caption,
-                                    color = tokens.textSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                        SettingsLibraryRow(
+                            title = "Recently deleted",
+                            description = "Restore or permanently delete trashed songs",
+                            rowTestTag = "settings_recently_deleted_row",
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onOpenRecentlyDeleted()
+                            },
+                            trailing = {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteOutline,
+                                    contentDescription = "Open recently deleted",
+                                    tint = tokens.accent,
+                                    modifier = Modifier.size(22.dp)
                                 )
                             }
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Icon(
-                                imageVector = Icons.Rounded.DeleteOutline,
-                                contentDescription = "Open recently deleted",
-                                tint = tokens.accent,
-                                modifier = Modifier.size(22.dp)
-                            )
-                        }
+                        )
                     }
                 }
             }
@@ -1127,6 +1034,41 @@ private fun ExcludedFoldersDialog(
             }
         }
     )
+}
+
+@Composable
+private fun SettingsLibraryRow(
+    title: String,
+    description: String,
+    rowTestTag: String? = null,
+    onClick: () -> Unit,
+    trailing: @Composable () -> Unit
+) {
+    val tokens = EncordeThemeTokens
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .let { mod -> if (rowTestTag != null) mod.testTag(rowTestTag) else mod },
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = PulseType.bodyStrong,
+                color = tokens.textPrimary
+            )
+            Text(
+                text = description,
+                style = PulseType.caption,
+                color = tokens.textSecondary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Spacer(modifier = Modifier.width(12.dp))
+        trailing()
+    }
 }
 
 private fun extractReadableFolderFromTreeUri(uri: Uri): String {

@@ -57,11 +57,210 @@ class DownloadCaptureManager(context: Context) {
     companion object {
         internal const val MAX_DOWNLOAD_BYTES = DownloadSecurity.MAX_DOWNLOAD_BYTES
         internal const val MIN_FREE_STORAGE_MARGIN_BYTES = 4L * 1024L * 1024L
+        const val STALL_TIMEOUT_MS = 45_000L
+        const val STALL_ERROR_MESSAGE = "Download stalled — tap to retry"
+        const val BLOB_CHUNK_SIZE_BYTES = 512 * 1024
 
         private val REDIRECT_STATUS_CODES = setOf(301, 302, 303, 307, 308)
 
         internal fun looksLikeTextOrHtmlHeader(bytes: ByteArray, length: Int): Boolean =
             DownloadSecurity.looksLikeTextOrHtmlHeader(bytes, length)
+
+        /**
+         * Streams base64-encoded chunks from a WebView blob into an atomic temp file without holding
+         * the entire audio payload in memory. Enforces the 300 MB cap, free-space margin, and audio
+         * magic-byte check, and deletes the temp file on any error or stall.
+         */
+        internal class ChunkedBlobWriter(
+            private val tempDir: File,
+            private val expectedTotalBytes: Long = -1L,
+            private val minFreeMarginBytes: Long = MIN_FREE_STORAGE_MARGIN_BYTES,
+            private val maxBytes: Long = MAX_DOWNLOAD_BYTES
+        ) {
+            val tempFile: File
+            private val outputStream: FileOutputStream
+            private val headerBuffer = ByteArray(64)
+            private var headerFilled = 0
+            private var headerValidated = false
+            var detectedFormat: DownloadSecurity.DetectedAudioFormat? = null
+                private set
+            var bytesWritten: Long = 0L
+                private set
+            private var bytesSinceSpaceCheck: Long = 0L
+            private var closed = false
+
+            init {
+                if (!tempDir.exists()) {
+                    tempDir.mkdirs()
+                }
+                if (expectedTotalBytes > maxBytes) {
+                    throw IOException("Audio file exceeds maximum supported size (300 MB)")
+                }
+                val usableBefore = tempDir.usableSpace
+                val requiredBytes = (if (expectedTotalBytes > 0L) expectedTotalBytes else 0L) + minFreeMarginBytes
+                if (usableBefore > 0L && usableBefore < requiredBytes) {
+                    throw IOException("Not enough storage space")
+                }
+                tempFile = File(tempDir, "dl_blob_${UUID.randomUUID()}.tmp")
+                outputStream = FileOutputStream(tempFile)
+            }
+
+            @Synchronized
+            fun appendBase64Chunk(base64Chunk: String): Long {
+                if (closed) throw IOException("Blob writer already closed")
+                val pure = base64Chunk.substringAfter("base64,", base64Chunk).trim()
+                if (pure.isEmpty()) return bytesWritten
+                val decoded = try {
+                    java.util.Base64.getMimeDecoder().decode(pure)
+                } catch (_: Throwable) {
+                    Base64.decode(pure, Base64.DEFAULT)
+                }
+                return appendBytes(decoded)
+            }
+
+            @Synchronized
+            fun appendBytes(chunk: ByteArray, length: Int = chunk.size): Long {
+                if (closed) throw IOException("Blob writer already closed")
+                if (length <= 0) return bytesWritten
+                try {
+                    if (!headerValidated) {
+                        val copyLen = minOf(length, headerBuffer.size - headerFilled)
+                        System.arraycopy(chunk, 0, headerBuffer, headerFilled, copyLen)
+                        headerFilled += copyLen
+                        if (headerFilled >= 12) {
+                            val fmt = DownloadSecurity.sniffAudioFormat(headerBuffer, headerFilled)
+                                ?: throw IOException("Downloaded content is not valid audio")
+                            detectedFormat = fmt
+                            headerValidated = true
+                        }
+                    }
+                    bytesWritten += length
+                    if (bytesWritten > maxBytes) {
+                        throw IOException("Audio file exceeds maximum supported size (300 MB)")
+                    }
+                    bytesSinceSpaceCheck += length
+                    if (bytesSinceSpaceCheck >= 2L * 1024L * 1024L) {
+                        bytesSinceSpaceCheck = 0L
+                        val remaining = tempDir.usableSpace
+                        if (remaining > 0L && remaining < minFreeMarginBytes) {
+                            throw IOException("Not enough storage space")
+                        }
+                    }
+                    outputStream.write(chunk, 0, length)
+                    return bytesWritten
+                } catch (t: Throwable) {
+                    abortAndDelete()
+                    throw t
+                }
+            }
+
+            @Synchronized
+            fun finish(): Pair<File, DownloadSecurity.DetectedAudioFormat> {
+                if (closed) throw IOException("Blob writer already closed")
+                try {
+                    outputStream.flush()
+                    runCatching { outputStream.fd.sync() }
+                    outputStream.close()
+                    closed = true
+                    if (bytesWritten <= 0L) {
+                        throw IOException("Downloaded audio stream was empty")
+                    }
+                    val fmt = detectedFormat ?: DownloadSecurity.sniffAudioFormat(headerBuffer, headerFilled)
+                        ?: throw IOException("Downloaded content is not valid audio")
+                    detectedFormat = fmt
+                    return tempFile to fmt
+                } catch (t: Throwable) {
+                    abortAndDelete()
+                    throw t
+                }
+            }
+
+            @Synchronized
+            fun abortAndDelete() {
+                if (!closed) {
+                    closed = true
+                    runCatching { outputStream.close() }
+                }
+                if (tempFile.exists()) {
+                    runCatching { tempFile.delete() }
+                }
+            }
+        }
+
+        /**
+         * Pulls base64 chunks sequentially via [nextChunkBase64] with a per-progress stall watchdog
+         * (default 45s), streams them into an atomic temp file, verifies audio magic bytes, and
+         * commits to [targetDir]. On stall or error, deletes the temp file cleanly.
+         */
+        internal suspend fun streamBlobChunksAtomicallyToDir(
+            targetDir: File,
+            tempDir: File,
+            fileName: String,
+            expectedTotalBytes: Long = -1L,
+            chunkSizeBytes: Int = BLOB_CHUNK_SIZE_BYTES,
+            stallTimeoutMs: Long = STALL_TIMEOUT_MS,
+            minFreeMarginBytes: Long = MIN_FREE_STORAGE_MARGIN_BYTES,
+            onProgress: (Int) -> Unit = {},
+            nextChunkBase64: suspend (offset: Long, chunkSize: Int) -> String?
+        ): File {
+            val writer = ChunkedBlobWriter(
+                tempDir = tempDir,
+                expectedTotalBytes = expectedTotalBytes,
+                minFreeMarginBytes = minFreeMarginBytes
+            )
+            var offset = 0L
+            var lastPct = -1
+            try {
+                while (true) {
+                    val wrapped = kotlinx.coroutines.withTimeoutOrNull(stallTimeoutMs) {
+                        Pair(true, nextChunkBase64(offset, chunkSizeBytes))
+                    } ?: throw IOException(STALL_ERROR_MESSAGE)
+
+                    val chunkResult = wrapped.second
+                    if (chunkResult.isNullOrEmpty()) {
+                        break
+                    }
+                    val beforeBytes = writer.bytesWritten
+                    val afterBytes = writer.appendBase64Chunk(chunkResult)
+                    val delta = afterBytes - beforeBytes
+                    if (delta <= 0L) {
+                        break
+                    }
+                    offset += delta
+                    if (expectedTotalBytes > 0L) {
+                        val pct = ((afterBytes * 100L) / expectedTotalBytes).toInt().coerceIn(0, 99)
+                        if (pct != lastPct) {
+                            lastPct = pct
+                            onProgress(pct)
+                        }
+                        if (afterBytes >= expectedTotalBytes) {
+                            break
+                        }
+                    }
+                }
+                val (tempFile, fmt) = writer.finish()
+                val resolvedName = DownloadSecurity.sanitizeFileName(
+                    rawName = fileName,
+                    mimeType = fmt.mime,
+                    forcedExt = fmt.ext
+                )
+                return try {
+                    commitTempFileToDirectory(
+                        tempFile = tempFile,
+                        targetDir = targetDir,
+                        fileName = resolvedName,
+                        minFreeMarginBytes = minFreeMarginBytes
+                    )
+                } finally {
+                    if (tempFile.exists()) {
+                        runCatching { tempFile.delete() }
+                    }
+                }
+            } catch (t: Throwable) {
+                writer.abortAndDelete()
+                throw t
+            }
+        }
 
         internal fun downloadStreamAtomicallyToTempFile(
             inputStream: InputStream,
@@ -228,6 +427,15 @@ class DownloadCaptureManager(context: Context) {
         }
     }
 
+    private data class ActiveBlobSession(
+        val taskId: String,
+        val suggestedName: String?,
+        val mimeType: String?,
+        val expectedTotalBytes: Long,
+        val youtubeVideoId: String?,
+        val writer: ChunkedBlobWriter
+    )
+
     private val appContext: Context = context.applicationContext ?: context
     private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
         if (BuildConfig.DEBUG) {
@@ -237,8 +445,11 @@ class DownloadCaptureManager(context: Context) {
         }
     }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
+    private val activeBlobSessions = java.util.concurrent.ConcurrentHashMap<String, ActiveBlobSession>()
+    private val activeHttpJobs = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Job>()
 
     fun close() {
+        cancelActiveDownloadsAndCleanupTemp("Download cancelled")
         scope.cancel()
     }
 
@@ -305,7 +516,7 @@ class DownloadCaptureManager(context: Context) {
 
         val safeReferer = refererUrl?.takeIf { DownloadSecurity.isSafeHttpUrl(it) }
 
-        scope.launch {
+        val job = scope.launch {
             runCatching {
                 val (finalUrl, response) = executeWithSafeRedirects(
                     initialUrl = initialUrl,
@@ -425,7 +636,9 @@ class DownloadCaptureManager(context: Context) {
                     }
                 }
             }
+            activeHttpJobs.remove(taskId)
         }
+        activeHttpJobs[taskId] = job
     }
 
     private fun executeWithSafeRedirects(
@@ -550,10 +763,175 @@ class DownloadCaptureManager(context: Context) {
     }
 
     /**
+     * Begins a chunked WebView blob download into an atomic cache temp file.
+     * Each ~512 KB base64 chunk is appended via [appendBlobChunk] and committed via [finishBlobSession].
+     */
+    fun startBlobSession(
+        suggestedName: String?,
+        mimeType: String?,
+        expectedTotalBytes: Long,
+        youtubeVideoId: String? = null
+    ): String {
+        val taskId = UUID.randomUUID().toString()
+        val finalName = DownloadSecurity.sanitizeFileName(
+            suggestedName ?: "track_${System.currentTimeMillis()}.mp3",
+            mimeType
+        )
+        val tempDir = File(appContext.cacheDir, "dl_tmp")
+        val writer = try {
+            ChunkedBlobWriter(
+                tempDir = tempDir,
+                expectedTotalBytes = expectedTotalBytes
+            )
+        } catch (t: Throwable) {
+            upsertTask(
+                DownloadTask(
+                    id = taskId,
+                    fileName = finalName,
+                    progressPercent = 0,
+                    status = DownloadStatus.FAILED,
+                    errorMessage = t.localizedMessage ?: "Could not start download"
+                )
+            )
+            throw t
+        }
+        activeBlobSessions[taskId] = ActiveBlobSession(
+            taskId = taskId,
+            suggestedName = suggestedName,
+            mimeType = mimeType,
+            expectedTotalBytes = expectedTotalBytes,
+            youtubeVideoId = youtubeVideoId,
+            writer = writer
+        )
+        upsertTask(
+            DownloadTask(
+                id = taskId,
+                fileName = finalName,
+                progressPercent = 0,
+                status = DownloadStatus.DOWNLOADING
+            )
+        )
+        return taskId
+    }
+
+    suspend fun appendBlobChunk(sessionId: String, base64Chunk: String): Long {
+        val session = activeBlobSessions[sessionId]
+            ?: throw IOException("Blob download session not found")
+        return kotlinx.coroutines.withContext(Dispatchers.IO) {
+            try {
+                val written = session.writer.appendBase64Chunk(base64Chunk)
+                if (session.expectedTotalBytes > 0L) {
+                    val pct = ((written * 95L) / session.expectedTotalBytes).toInt().coerceIn(0, 95)
+                    updateTask(sessionId) { it.copy(progressPercent = pct) }
+                }
+                written
+            } catch (t: Throwable) {
+                activeBlobSessions.remove(sessionId)
+                session.writer.abortAndDelete()
+                updateTask(sessionId) {
+                    it.copy(
+                        status = DownloadStatus.FAILED,
+                        errorMessage = t.localizedMessage ?: "Failed to read audio chunk"
+                    )
+                }
+                throw t
+            }
+        }
+    }
+
+    suspend fun finishBlobSession(sessionId: String) {
+        val session = activeBlobSessions.remove(sessionId) ?: return
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
+            runCatching {
+                val (tempFile, detected) = session.writer.finish()
+                val resolvedName = DownloadSecurity.sanitizeFileName(
+                    rawName = session.suggestedName ?: "track_${System.currentTimeMillis()}.${detected.ext}",
+                    mimeType = detected.mime,
+                    forcedExt = detected.ext
+                )
+                updateTask(sessionId) { it.copy(fileName = resolvedName) }
+                val savedUri = commitTempFileToMusicMediaStore(
+                    tempFile = tempFile,
+                    fileName = resolvedName,
+                    mimeType = detected.mime,
+                    onProgress = { pct ->
+                        updateTask(sessionId) { it.copy(progressPercent = pct) }
+                    }
+                )
+                if (!session.youtubeVideoId.isNullOrBlank()) {
+                    AlbumArtCache.cacheCoverFromYoutubeId(appContext, savedUri, session.youtubeVideoId)
+                }
+                updateTask(sessionId) {
+                    it.copy(
+                        fileName = resolvedName,
+                        progressPercent = 100,
+                        status = DownloadStatus.SAVED,
+                        savedUri = savedUri
+                    )
+                }
+                _completedEvents.tryEmit(
+                    DownloadCompletedEvent(
+                        id = sessionId,
+                        fileName = resolvedName,
+                        savedUri = savedUri,
+                        sourceUrl = "portal-blob"
+                    )
+                )
+            }.onFailure { err ->
+                session.writer.abortAndDelete()
+                updateTask(sessionId) {
+                    it.copy(
+                        status = DownloadStatus.FAILED,
+                        errorMessage = err.localizedMessage ?: "Failed to save audio blob"
+                    )
+                }
+            }
+        }
+    }
+
+    fun failBlobSession(sessionId: String, errorMessage: String) {
+        val session = activeBlobSessions.remove(sessionId)
+        session?.writer?.abortAndDelete()
+        updateTask(sessionId) {
+            it.copy(
+                status = DownloadStatus.FAILED,
+                errorMessage = errorMessage
+            )
+        }
+    }
+
+    fun cancelActiveDownloadsAndCleanupTemp(errorMessage: String = STALL_ERROR_MESSAGE) {
+        val blobIds = activeBlobSessions.keys.toList()
+        blobIds.forEach { id ->
+            activeBlobSessions.remove(id)?.writer?.abortAndDelete()
+        }
+        val httpIds = activeHttpJobs.keys.toList()
+        httpIds.forEach { id ->
+            activeHttpJobs.remove(id)?.cancel()
+        }
+        _tasks.update { list ->
+            list.map { task ->
+                if (task.status == DownloadStatus.DOWNLOADING) {
+                    task.copy(status = DownloadStatus.FAILED, errorMessage = errorMessage)
+                } else {
+                    task
+                }
+            }
+        }
+        val tempDir = File(appContext.cacheDir, "dl_tmp")
+        if (tempDir.exists() && tempDir.isDirectory) {
+            tempDir.listFiles()?.forEach { file ->
+                if (file.name.endsWith(".tmp") || file.name.endsWith(".part")) {
+                    runCatching { file.delete() }
+                }
+            }
+        }
+    }
+
+    /**
      * Saves validated audio bytes ONLY via MediaStore into `Music/Encorde`.
      * Writes atomically to a private cache temp file first, then commits through ContentResolver.
      */
-    @Suppress("DEPRECATION")
     private fun writeStreamToMusicMediaStore(
         fileName: String,
         mimeType: String,
@@ -569,7 +947,22 @@ class DownloadCaptureManager(context: Context) {
             totalBytes = totalBytes,
             onProgress = { pct -> onProgress(((pct * 95) / 100).coerceIn(0, 95)) }
         )
+        return commitTempFileToMusicMediaStore(
+            tempFile = tempFile,
+            fileName = safeName,
+            mimeType = mimeType,
+            onProgress = onProgress
+        )
+    }
 
+    @Suppress("DEPRECATION")
+    private fun commitTempFileToMusicMediaStore(
+        tempFile: File,
+        fileName: String,
+        mimeType: String,
+        onProgress: (Int) -> Unit
+    ): String {
+        val safeName = DownloadSecurity.sanitizeFileName(fileName, mimeType)
         try {
             val resolver = appContext.contentResolver
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

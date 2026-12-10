@@ -72,26 +72,27 @@ class MusicRepository(
         val existingSongs = dao.getAllSongsSync()
         val existingByUri = existingSongs.associateBy { it.contentUri }
         val grouped = if (songs.isNotEmpty()) {
-            val knownArtists = buildSet {
-                songs.forEach { song ->
-                    if (!TrackMetadataParser.isMissingArtist(song.rawArtist)) add(song.rawArtist)
-                }
-            }
+            val knownArtists = TrackMetadataParser.collectKnownArtists(
+                songs.map { it.rawTitle.ifBlank { it.displayTitle } to it.rawArtist }
+            )
             cachedKnownArtists = knownArtists
             val reconciled = songs.map { song ->
                 val prev = existingByUri[song.contentUri]
                 val effectiveUseOriginal = song.useOriginalTitle || (prev?.useOriginalTitle == true)
-                if (effectiveUseOriginal) {
+                val effectiveSwap = song.swapTitleArtist || (prev?.swapTitleArtist == true)
+                if (effectiveUseOriginal || effectiveSwap) {
                     val parsed = TrackMetadataParser.parse(
                         rawTitle = song.rawTitle.ifBlank { song.displayTitle },
                         rawArtist = song.rawArtist,
                         album = song.album,
                         folderName = song.folderName,
                         knownArtists = knownArtists,
-                        useOriginalTitle = true
+                        useOriginalTitle = effectiveUseOriginal,
+                        swapTitleArtist = effectiveSwap
                     )
                     song.copy(
-                        useOriginalTitle = true,
+                        useOriginalTitle = effectiveUseOriginal,
+                        swapTitleArtist = effectiveSwap,
                         displayTitle = parsed.title,
                         displayArtist = parsed.artist,
                         metadataVersion = TrackMetadataParser.METADATA_VERSION
@@ -128,21 +129,17 @@ class MusicRepository(
     /**
      * Backfills displayTitle and displayArtist in Room for any existing songs or imported tracks
      * whose stored metadata is missing, uses old casing, or was parsed with an older parser version,
-     * while respecting each song's [SongEntity.useOriginalTitle] flag.
+     * while respecting each song's [SongEntity.useOriginalTitle] and [SongEntity.swapTitleArtist] flags.
      */
     suspend fun backfillSongMetadata() {
         val existingSongs = dao.getAllSongsSync()
         val imported = dao.observeImportedTracks().first()
         val byUri = existingSongs.associateBy { it.contentUri }.toMutableMap()
 
-        val knownArtists = buildSet {
-            existingSongs.forEach { song ->
-                if (!TrackMetadataParser.isMissingArtist(song.rawArtist)) add(song.rawArtist)
-            }
-            imported.forEach { imp ->
-                if (!TrackMetadataParser.isMissingArtist(imp.artist)) add(imp.artist)
-            }
-        }
+        val knownArtists = TrackMetadataParser.collectKnownArtists(
+            existingSongs.map { it.rawTitle.ifBlank { it.displayTitle } to it.rawArtist } +
+                imported.map { it.title to it.artist }
+        )
         cachedKnownArtists = knownArtists
 
         val toUpsert = mutableListOf<SongEntity>()
@@ -154,7 +151,8 @@ class MusicRepository(
                 album = song.album,
                 folderName = song.folderName,
                 knownArtists = knownArtists,
-                useOriginalTitle = song.useOriginalTitle
+                useOriginalTitle = song.useOriginalTitle,
+                swapTitleArtist = song.swapTitleArtist
             )
             val needsUpdate = song.displayTitle != parsed.title ||
                 song.displayArtist != parsed.artist ||
@@ -218,17 +216,17 @@ class MusicRepository(
 
     private suspend fun getOrLoadKnownArtists(): Set<String> {
         cachedKnownArtists?.let { return it }
-        val loaded = dao.getDistinctRawArtistsSync()
-            .filterNot { TrackMetadataParser.isMissingArtist(it) }
-            .toSet()
+        val allSongs = dao.getAllSongsSync()
+        val loaded = TrackMetadataParser.collectKnownArtists(
+            allSongs.map { it.rawTitle.ifBlank { it.displayTitle } to it.rawArtist }
+        )
         cachedKnownArtists = loaded
         return loaded
     }
 
     /**
      * Sets the per-song [useOriginalTitle] flag in Room and recomputes [SongEntity.displayTitle]
-     * and [SongEntity.displayArtist] immediately using a targeted single-row lookup
-     * (`dao.getSongByUriSync`) rather than loading the entire songs table.
+     * and [SongEntity.displayArtist] immediately while preserving [SongEntity.swapTitleArtist].
      */
     suspend fun setUseOriginalTitle(
         contentUri: String,
@@ -244,7 +242,8 @@ class MusicRepository(
                 album = existing.album,
                 folderName = existing.folderName,
                 knownArtists = knownArtists,
-                useOriginalTitle = useOriginalTitle
+                useOriginalTitle = useOriginalTitle,
+                swapTitleArtist = existing.swapTitleArtist
             )
             dao.updateSongOriginalTitlePreference(
                 contentUri = contentUri,
@@ -266,7 +265,8 @@ class MusicRepository(
                 album = fallbackTrack.album,
                 folderName = fallbackTrack.folderName,
                 knownArtists = knownArtists,
-                useOriginalTitle = useOriginalTitle
+                useOriginalTitle = useOriginalTitle,
+                swapTitleArtist = fallbackTrack.swapTitleArtist
             )
             val created = SongEntity(
                 contentUri = fallbackTrack.contentUri,
@@ -285,7 +285,78 @@ class MusicRepository(
                 relativePath = fallbackTrack.relativePath,
                 metadataVersion = TrackMetadataParser.METADATA_VERSION,
                 groupId = fallbackTrack.groupId.ifBlank { fallbackTrack.contentUri },
-                useOriginalTitle = useOriginalTitle
+                useOriginalTitle = useOriginalTitle,
+                swapTitleArtist = fallbackTrack.swapTitleArtist
+            )
+            dao.upsertSong(created)
+            return created
+        }
+        return null
+    }
+
+    /**
+     * Sets the per-song [swapTitleArtist] flag in Room and recomputes [SongEntity.displayTitle]
+     * and [SongEntity.displayArtist] immediately while respecting [SongEntity.useOriginalTitle].
+     */
+    suspend fun setSwapTitleArtist(
+        contentUri: String,
+        swapTitleArtist: Boolean,
+        fallbackTrack: com.example.data.model.AudioTrack? = null
+    ): SongEntity? {
+        val knownArtists = getOrLoadKnownArtists()
+        val existing = dao.getSongByUriSync(contentUri)
+        if (existing != null) {
+            val parsed = TrackMetadataParser.parse(
+                rawTitle = existing.rawTitle.ifBlank { existing.displayTitle },
+                rawArtist = existing.rawArtist,
+                album = existing.album,
+                folderName = existing.folderName,
+                knownArtists = knownArtists,
+                useOriginalTitle = existing.useOriginalTitle,
+                swapTitleArtist = swapTitleArtist
+            )
+            dao.updateSongTitleArtistSwap(
+                contentUri = contentUri,
+                swapTitleArtist = swapTitleArtist,
+                displayTitle = parsed.title,
+                displayArtist = parsed.artist,
+                metadataVersion = TrackMetadataParser.METADATA_VERSION
+            )
+            return existing.copy(
+                swapTitleArtist = swapTitleArtist,
+                displayTitle = parsed.title,
+                displayArtist = parsed.artist,
+                metadataVersion = TrackMetadataParser.METADATA_VERSION
+            )
+        } else if (fallbackTrack != null) {
+            val parsed = TrackMetadataParser.parse(
+                rawTitle = fallbackTrack.title,
+                rawArtist = fallbackTrack.artist,
+                album = fallbackTrack.album,
+                folderName = fallbackTrack.folderName,
+                knownArtists = knownArtists,
+                useOriginalTitle = fallbackTrack.useOriginalTitle,
+                swapTitleArtist = swapTitleArtist
+            )
+            val created = SongEntity(
+                contentUri = fallbackTrack.contentUri,
+                mediaStoreId = fallbackTrack.id.coerceAtLeast(0L),
+                rawTitle = fallbackTrack.title,
+                rawArtist = fallbackTrack.artist,
+                displayTitle = parsed.title,
+                displayArtist = parsed.artist,
+                album = fallbackTrack.album,
+                folderName = fallbackTrack.folderName,
+                mimeType = fallbackTrack.mimeType,
+                durationMs = fallbackTrack.durationMs,
+                sizeBytes = fallbackTrack.sizeBytes,
+                albumArtUri = fallbackTrack.albumArtUri,
+                dateAddedSec = fallbackTrack.dateAddedSec,
+                relativePath = fallbackTrack.relativePath,
+                metadataVersion = TrackMetadataParser.METADATA_VERSION,
+                groupId = fallbackTrack.groupId.ifBlank { fallbackTrack.contentUri },
+                useOriginalTitle = fallbackTrack.useOriginalTitle,
+                swapTitleArtist = swapTitleArtist
             )
             dao.upsertSong(created)
             return created

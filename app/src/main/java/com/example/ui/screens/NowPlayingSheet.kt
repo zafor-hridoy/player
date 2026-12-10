@@ -201,6 +201,7 @@ fun NowPlayingSheet(
     onSetSleepTimerMinutes: (Int?) -> Unit,
     onSetSleepTimerEndOfTrack: () -> Unit,
     onToggleUseOriginalTitle: (AudioTrack) -> Unit = {},
+    onSwapTitleArtist: (AudioTrack) -> Unit = {},
     onShuffleAll: () -> Unit = {},
     readPlayerPositionMs: () -> Long = { playbackPositionFlow.value }
 ) {
@@ -1405,7 +1406,7 @@ fun NowPlayingSheet(
                 ) {
                     RibbonTimeline(
                         playbackPositionFlow = playbackPositionFlow,
-                        durationMs = playerState.durationMs,
+                        durationMs = safeOrbitDurationMs,
                         trackUri = track.contentUri,
                         isPlaying = isPlaying,
                         isForeground = isForeground,
@@ -1803,6 +1804,7 @@ fun NowPlayingSheet(
         onCycleRepeat = onCycleRepeat,
         onSetSleepTimerMinutes = onSetSleepTimerMinutes,
         onSetSleepTimerEndOfTrack = onSetSleepTimerEndOfTrack,
-        onToggleUseOriginalTitle = onToggleUseOriginalTitle
+        onToggleUseOriginalTitle = onToggleUseOriginalTitle,
+        onSwapTitleArtist = onSwapTitleArtist
     )
 }

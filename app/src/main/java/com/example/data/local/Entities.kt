@@ -40,7 +40,8 @@ data class SongEntity(
     val playCount: Int = 0,
     val lastPlayedAt: Long = 0L,
     val groupId: String = "",
-    val useOriginalTitle: Boolean = false
+    val useOriginalTitle: Boolean = false,
+    val swapTitleArtist: Boolean = false
 )
 
 @Immutable

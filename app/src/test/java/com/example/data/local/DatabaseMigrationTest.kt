@@ -218,7 +218,7 @@ class DatabaseMigrationTest {
             val dao = roomDb.musicDao()
             val songUri = "content://media/external/audio/media/205"
             val initialParsed = TrackMetadataParser.parse(
-                rawTitle = "Love Lyrics - Artist.mp3",
+                rawTitle = "Artist - Love Lyrics.mp3",
                 rawArtist = "<unknown>"
             )
             assertEquals("Love", initialParsed.title)
@@ -228,7 +228,7 @@ class DatabaseMigrationTest {
                 SongEntity(
                     contentUri = songUri,
                     mediaStoreId = 205L,
-                    rawTitle = "Love Lyrics - Artist.mp3",
+                    rawTitle = "Artist - Love Lyrics.mp3",
                     rawArtist = "<unknown>",
                     displayTitle = initialParsed.title,
                     displayArtist = initialParsed.artist,
@@ -268,7 +268,7 @@ class DatabaseMigrationTest {
                     SongEntity(
                         contentUri = songUri,
                         mediaStoreId = 205L,
-                        rawTitle = "Love Lyrics - Artist.mp3",
+                        rawTitle = "Artist - Love Lyrics.mp3",
                         rawArtist = "<unknown>",
                         displayTitle = "Love",
                         displayArtist = "Artist",

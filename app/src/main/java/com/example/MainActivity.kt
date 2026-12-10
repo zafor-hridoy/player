@@ -1608,6 +1608,7 @@ private fun PulseWaveRoot(
                         viewModel.showSnackbar("Stopping after current song")
                     },
                     onToggleUseOriginalTitle = viewModel::toggleUseOriginalTitle,
+                    onSwapTitleArtist = viewModel::toggleSwapTitleArtist,
                     onShuffleAll = {
                         viewModel.shuffleTracks(
                             libraryState.filteredTracks.ifEmpty { libraryState.allTracks },
@@ -1691,6 +1692,7 @@ private fun PulseWaveRoot(
             onRemoveFromLibrary = { viewModel.removeTracksFromLibrary(listOf(liveMenuTrack)) },
             onDeleteFromDevice = { viewModel.requestDeleteConfirmation(listOf(liveMenuTrack)) },
             onToggleUseOriginalTitle = { viewModel.toggleUseOriginalTitle(liveMenuTrack) },
+            onSwapTitleArtist = { viewModel.toggleSwapTitleArtist(liveMenuTrack) },
             copyCount = groupCopies.size,
             onOpenCopies = if (groupCopies.size > 1) {
                 { copiesSheetGroupId = liveMenuTrack.groupId }
@@ -1749,6 +1751,7 @@ private fun PulseWaveRoot(
                 ?: libraryState.lastPlayedAtByUri[liveInfoTrack.contentUri] ?: 0L,
             fileLocation = relLoc,
             onToggleUseOriginalTitle = { viewModel.toggleUseOriginalTitle(liveInfoTrack) },
+            onSwapTitleArtist = { viewModel.toggleSwapTitleArtist(liveInfoTrack) },
             onDismiss = { songInfoTrack = null }
         )
     }

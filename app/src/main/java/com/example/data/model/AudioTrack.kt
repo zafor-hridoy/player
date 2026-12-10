@@ -26,7 +26,8 @@ data class AudioTrack(
     val displayArtist: String = artist,
     val groupId: String = contentUri,
     val bitrateKbps: Int = 0,
-    val useOriginalTitle: Boolean = false
+    val useOriginalTitle: Boolean = false,
+    val swapTitleArtist: Boolean = false
 ) {
     val formattedDuration: String = formatTrackDuration(durationMs)
     val titleInitial: String = extractInitial(title)

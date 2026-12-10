@@ -61,6 +61,7 @@ import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.QueuePlayNext
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
+import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -872,6 +873,7 @@ fun TrackActionsBottomSheet(
     onRemoveFromLibrary: () -> Unit,
     onDeleteFromDevice: () -> Unit,
     onToggleUseOriginalTitle: () -> Unit = {},
+    onSwapTitleArtist: () -> Unit = {},
     copyCount: Int = 1,
     onOpenCopies: (() -> Unit)? = null,
     extraActionLabel: String? = null,
@@ -998,6 +1000,15 @@ fun TrackActionsBottomSheet(
                 onClick = {
                     onDismiss()
                     onToggleUseOriginalTitle()
+                }
+            )
+            SheetActionItem(
+                icon = Icons.Rounded.SwapVert,
+                label = "Swap title and artist",
+                modifier = Modifier.testTag("sheet_action_swap_title_artist"),
+                onClick = {
+                    onDismiss()
+                    onSwapTitleArtist()
                 }
             )
             if (extraActionLabel != null && onExtraAction != null) {
@@ -1301,6 +1312,7 @@ fun SongInfoDialog(
     lastPlayedAtMs: Long = 0L,
     fileLocation: String? = null,
     onToggleUseOriginalTitle: () -> Unit = {},
+    onSwapTitleArtist: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val tokens = EncordeThemeTokens
@@ -1350,6 +1362,19 @@ fun SongInfoDialog(
                 InfoMetaRow("Bitrate", bitrateLabel, tabular = true)
                 InfoMetaRow("Duration", formatDuration(track.durationMs), tabular = true)
                 InfoMetaRow("File location", resolvedLocation)
+                TextButton(
+                    onClick = onSwapTitleArtist,
+                    modifier = Modifier.testTag("song_info_swap_title_artist")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.SwapVert,
+                        contentDescription = null,
+                        tint = tokens.accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Swap title and artist", color = tokens.accent)
+                }
             }
         },
         dismissButton = {

@@ -99,9 +99,16 @@ class TrackMetadataParserTest {
 
     @Test
     fun `removes standalone trailing title filler words before separator or at end while preserving words in middle of title`() {
-        val case1 = TrackMetadataParser.parse(rawTitle = "Song Title Lyrics - Artist Name.mp3")
+        val case1 = TrackMetadataParser.parse(
+            rawTitle = "Song Title Lyrics - Artist Name.mp3",
+            knownArtists = setOf("Artist Name")
+        )
         assertEquals("Song Title", case1.title)
         assertEquals("Artist Name", case1.artist)
+
+        val case1DefaultOrder = TrackMetadataParser.parse(rawTitle = "Artist Name - Song Title Lyrics.mp3")
+        assertEquals("Song Title", case1DefaultOrder.title)
+        assertEquals("Artist Name", case1DefaultOrder.artist)
 
         val case2 = TrackMetadataParser.parse(rawTitle = "Another Song Full Song - Singer One & Singer Two.mp3")
         assertEquals("Another Song", case2.title)
@@ -111,7 +118,9 @@ class TrackMetadataParserTest {
         assertEquals("Track Name", case3.title)
         assertEquals("Unknown artist", case3.artist)
 
-        val case4 = TrackMetadataParser.parse(rawTitle = "Lyrics of the Sea - Band Name.mp3")
+        val case4 = TrackMetadataParser.parse(
+            rawTitle = "Band Name - Lyrics of the Sea.mp3"
+        )
         assertEquals("Lyrics of the Sea", case4.title)
         assertEquals("Band Name", case4.artist)
     }
@@ -120,6 +129,7 @@ class TrackMetadataParserTest {
     fun `Love Lyrics - Artist_mp3 cleans to Love by default and keeps Love Lyrics when useOriginalTitle is true`() {
         val defaultCleaned = TrackMetadataParser.parse(
             rawTitle = "Love Lyrics - Artist.mp3",
+            knownArtists = setOf("Artist"),
             useOriginalTitle = false
         )
         assertEquals("Love", defaultCleaned.title)
@@ -127,6 +137,7 @@ class TrackMetadataParserTest {
 
         val withOriginalTitle = TrackMetadataParser.parse(
             rawTitle = "Love Lyrics - Artist.mp3",
+            knownArtists = setOf("Artist"),
             useOriginalTitle = true
         )
         assertEquals("Love Lyrics", withOriginalTitle.title)
@@ -135,6 +146,7 @@ class TrackMetadataParserTest {
         // Verify all other cleaning rules still apply when useOriginalTitle is true
         val withOtherNoiseAndOriginalTitle = TrackMetadataParser.parse(
             rawTitle = "y2mate.com - 02 - Love Lyrics - Artist (Official Video) [HD] | Channel.mp3",
+            knownArtists = setOf("Artist"),
             useOriginalTitle = true
         )
         assertEquals("Love Lyrics", withOtherNoiseAndOriginalTitle.title)

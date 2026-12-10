@@ -81,6 +81,34 @@ object DownloadSecurity {
     }
 
     /**
+     * Validates URLs intercepted by the converter WebView's `shouldInterceptRequest`.
+     * - Main-frame navigations MUST strictly be safe `http://` or `https://` URLs.
+     * - In-page subresources (`isForMainFrame == false`) additionally permit `blob:http(s)://...`
+     *   and `data:...` URIs needed by converter pages (never permitted as user input or navigation).
+     */
+    fun isAllowedWebViewSubresourceUrl(rawUrl: String?, isForMainFrame: Boolean): Boolean {
+        if (rawUrl.isNullOrBlank()) return false
+        if (isSafeHttpUrl(rawUrl)) return true
+        if (isForMainFrame) return false
+
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty() || trimmed.any { it.code < 0x20 || it.code == 0x7F }) {
+            return false
+        }
+        val lower = trimmed.lowercase()
+        if (lower.startsWith("blob:")) {
+            val inner = trimmed.substring(5)
+            return isSafeHttpUrl(inner)
+        }
+        if (lower.startsWith("data:")) {
+            // Allow in-page subresource data URIs (fonts, styles, images, media) while rejecting HTML documents
+            if (lower.startsWith("data:text/html")) return false
+            return trimmed.length <= 512 * 1024
+        }
+        return false
+    }
+
+    /**
      * Normalizes user-entered link text from the downloader text field.
      * Explicit non-http(s) schemes (`file:`, `content:`, `javascript:`, `data:`, `intent:`, etc.)
      * are NEVER rewritten with `https://` and are rejected immediately.

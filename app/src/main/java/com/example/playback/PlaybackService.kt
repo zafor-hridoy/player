@@ -159,9 +159,11 @@ class PlaybackService : MediaSessionService() {
         super.onCreate()
         createNotificationChannel()
 
-        // Accurate MP3 VBR timing & index seeking; never mix CBR seeking with FLAG_ENABLE_INDEX_SEEKING.
+        // Enable CBR seeking fallback (still prefers Xing/VBRI seek tables when present)
+        // so MP3 files without seek tables can seek forward immediately without scanning linearly.
         extractors = DefaultExtractorsFactory()
-            .setMp3ExtractorFlags(Mp3Extractor.FLAG_ENABLE_INDEX_SEEKING)
+            .setConstantBitrateSeekingEnabled(true)
+            .setConstantBitrateSeekingAlwaysEnabled(true)
 
         audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)

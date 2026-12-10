@@ -232,13 +232,9 @@ class MediaStoreScanner(context: Context) {
             }
         }
 
-        val knownArtists = buildSet {
-            rawRows.forEach { row ->
-                if (!TrackMetadataParser.isMissingArtist(row.rawArtist)) {
-                    add(row.rawArtist)
-                }
-            }
-        }
+        val knownArtists = TrackMetadataParser.collectKnownArtists(
+            rawRows.map { it.rawTitle to it.rawArtist }
+        )
 
         val rawTracks = ArrayList<AudioTrack>(rawRows.size)
         val rawEntities = ArrayList<SongEntity>(rawRows.size)

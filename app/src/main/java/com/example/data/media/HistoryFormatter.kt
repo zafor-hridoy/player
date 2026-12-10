@@ -287,7 +287,8 @@ object HistoryFormatter {
             relativePath = relativePath.orEmpty(),
             displayTitle = resolvedTitle,
             displayArtist = resolvedArtist,
-            useOriginalTitle = useOriginalTitle == true
+            useOriginalTitle = useOriginalTitle == true,
+            swapTitleArtist = swapTitleArtist == true
         )
     }
 

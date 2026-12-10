@@ -14,6 +14,7 @@ import android.webkit.JsPromptResult
 import android.webkit.JsResult
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
+import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -173,6 +174,7 @@ private val BLOB_AND_OPEN_HOOK_JS = """
   window.__pulseHooksInstalled = true;
   window.__pulseState = window.__pulseState || {};
   window.__pulseBlobSourceUrls = {};
+  window.__pulseBlobs = {};
   window.__pulseLastAudioUrl = '';
 
   function looksLikeAudio(url, ct) {
@@ -236,11 +238,96 @@ private val BLOB_AND_OPEN_HOOK_JS = """
   URL.createObjectURL = function(blob) {
     var blobUrl = origCreateObjectURL.apply(this, arguments);
     try {
+      if (blob && typeof blob.slice === 'function') {
+        window.__pulseBlobs[blobUrl] = blob;
+      }
       if (window.__pulseLastAudioUrl) {
         window.__pulseBlobSourceUrls[blobUrl] = window.__pulseLastAudioUrl;
       }
     } catch (e) {}
     return blobUrl;
+  };
+
+  function captureBlobOrDirect(href, fileName) {
+    var sourceUrl = window.__pulseBlobSourceUrls[href] || window.__pulseLastAudioUrl || '';
+    if (sourceUrl && (sourceUrl.indexOf('http://') === 0 || sourceUrl.indexOf('https://') === 0)) {
+      window.__pulseState.directUrl = sourceUrl;
+      return;
+    }
+    var blobObj = window.__pulseBlobs[href];
+    window.__pulseState.blobUrl = href;
+    window.__pulseState.blobFileName = fileName || '';
+    window.__pulseState.blobMime = (blobObj && blobObj.type) ? blobObj.type : '';
+  }
+
+  window.__pulseStartBlobRead = function(blobUrl) {
+    window.__pulseBlobInit = { ready: false, size: 0, type: '', error: '' };
+    window.__pulseActiveBlob = null;
+    window.__pulseChunkResult = null;
+    try {
+      var cached = window.__pulseBlobs[blobUrl];
+      if (cached && typeof cached.slice === 'function') {
+        window.__pulseActiveBlob = cached;
+        window.__pulseBlobInit = { ready: true, size: cached.size || 0, type: cached.type || '', error: '' };
+        return;
+      }
+      fetch(blobUrl).then(function(r) { return r.blob(); }).then(function(b) {
+        window.__pulseActiveBlob = b;
+        window.__pulseBlobInit = { ready: true, size: b.size || 0, type: b.type || '', error: '' };
+      }).catch(function(err) {
+        window.__pulseBlobInit = { ready: false, size: 0, type: '', error: String(err || 'Blob read failed') };
+      });
+    } catch (e) {
+      window.__pulseBlobInit = { ready: false, size: 0, type: '', error: String(e || 'Blob init failed') };
+    }
+  };
+
+  window.__pulsePollBlobInit = function() {
+    return JSON.stringify(window.__pulseBlobInit || { ready: false, size: 0, type: '', error: '' });
+  };
+
+  window.__pulseRequestBlobChunk = function(offset, length) {
+    window.__pulseChunkResult = null;
+    try {
+      var b = window.__pulseActiveBlob;
+      if (!b) {
+        window.__pulseChunkResult = { done: true, eof: true, data: '', error: 'Blob missing' };
+        return;
+      }
+      var total = b.size || 0;
+      if (offset >= total) {
+        window.__pulseChunkResult = { done: true, eof: true, data: '', error: '' };
+        return;
+      }
+      var end = Math.min(offset + length, total);
+      var slice = b.slice(offset, end);
+      var reader = new FileReader();
+      reader.onloadend = function() {
+        var res = typeof reader.result === 'string' ? reader.result : '';
+        var idx = res.indexOf('base64,');
+        var pure = idx >= 0 ? res.substring(idx + 7) : res;
+        window.__pulseChunkResult = { done: true, eof: end >= total, data: pure, error: '' };
+      };
+      reader.onerror = function() {
+        window.__pulseChunkResult = { done: true, eof: true, data: '', error: 'Chunk read error' };
+      };
+      reader.readAsDataURL(slice);
+    } catch (e) {
+      window.__pulseChunkResult = { done: true, eof: true, data: '', error: String(e || 'Chunk slice error') };
+    }
+  };
+
+  window.__pulsePollBlobChunk = function() {
+    if (!window.__pulseChunkResult) return '';
+    var out = JSON.stringify(window.__pulseChunkResult);
+    window.__pulseChunkResult = null;
+    return out;
+  };
+
+  window.__pulseReleaseBlobRead = function() {
+    window.__pulseActiveBlob = null;
+    window.__pulseBlobInit = null;
+    window.__pulseChunkResult = null;
   };
 
   document.addEventListener('click', function(ev) {
@@ -249,12 +336,7 @@ private val BLOB_AND_OPEN_HOOK_JS = """
     var href = el.getAttribute('href') || '';
     if (href.indexOf('blob:') === 0) {
       ev.preventDefault();
-      var sourceUrl = window.__pulseBlobSourceUrls[href] || window.__pulseLastAudioUrl || '';
-      if (sourceUrl && (sourceUrl.indexOf('http://') === 0 || sourceUrl.indexOf('https://') === 0)) {
-        window.__pulseState.directUrl = sourceUrl;
-      } else {
-        window.__pulseState.error = 'Could not resolve a direct audio download URL.';
-      }
+      captureBlobOrDirect(href, el.getAttribute('download') || '');
     }
   }, true);
 
@@ -268,11 +350,8 @@ private val BLOB_AND_OPEN_HOOK_JS = """
         return;
       }
       if (href.indexOf('blob:') === 0) {
-        var sourceUrl = window.__pulseBlobSourceUrls[href] || window.__pulseLastAudioUrl || '';
-        if (sourceUrl && (sourceUrl.indexOf('http://') === 0 || sourceUrl.indexOf('https://') === 0)) {
-          window.__pulseState.directUrl = sourceUrl;
-          return;
-        }
+        captureBlobOrDirect(href, this.getAttribute('download') || '');
+        return;
       }
     } catch (e) {}
     return origAnchorClick.apply(this, arguments);
@@ -289,14 +368,41 @@ private val POLL_PORTAL_STATE_JS = """
     title: s.title || '',
     error: s.error || '',
     directUrl: s.directUrl || '',
-    possibleUrl: s.possibleUrl || ''
+    possibleUrl: s.possibleUrl || '',
+    blobUrl: s.blobUrl || '',
+    blobFileName: s.blobFileName || '',
+    blobMime: s.blobMime || ''
   };
   s.error = '';
   s.directUrl = '';
   s.possibleUrl = '';
+  s.blobUrl = '';
+  s.blobFileName = '';
+  s.blobMime = '';
   return JSON.stringify(out);
 })();
 """.trimIndent()
+
+private data class PendingBlobDownload(
+    val blobUrl: String,
+    val suggestedName: String?,
+    val mimeType: String?
+)
+
+private suspend fun evaluateJsString(webView: WebView, script: String): String {
+    return kotlinx.coroutines.suspendCancellableCoroutine { cont ->
+        webView.evaluateJavascript(script) { raw ->
+            val decoded = if (raw.isNullOrBlank() || raw == "null") {
+                ""
+            } else {
+                runCatching { JSONObject("{\"v\":$raw}").optString("v", "") }.getOrDefault("")
+            }
+            if (cont.isActive) {
+                cont.resumeWith(Result.success(decoded))
+            }
+        }
+    }
+}
 
 private enum class ExtractionStage(val label: String, val baseProgress: Int) {
     IDLE("Ready", 0),
@@ -346,6 +452,8 @@ fun PortalDownloaderScreen(
     var capturedForSession by remember { mutableStateOf(false) }
     var activeMirrorIndex by remember { mutableIntStateOf(0) }
     var automationInjectedForMirror by remember { mutableIntStateOf(-1) }
+    var pendingBlobDownload by remember { mutableStateOf<PendingBlobDownload?>(null) }
+    var blobBytesTransferred by remember { mutableStateOf(0L) }
 
     // Section entrance stagger (50ms apart, fade + 12dp up, once per visit)
     val sec0 = remember { Animatable(if (reducedMotion) 1f else 0f) }
@@ -417,14 +525,133 @@ fun PortalDownloaderScreen(
         }
     }
 
-    LaunchedEffect(stage, activeConversionUrl, activeMirrorIndex) {
-        if (stage == ExtractionStage.CONNECTING || stage == ExtractionStage.ANALYZING || stage == ExtractionStage.CONVERTING) {
-            delay(65000L)
-            if (stage == ExtractionStage.CONNECTING || stage == ExtractionStage.ANALYZING || stage == ExtractionStage.CONVERTING) {
+    // 45s no-progress stall watchdog across extraction and download
+    val activeDownloadingTask = downloadTasks.firstOrNull()?.takeIf { it.status == DownloadStatus.DOWNLOADING }
+    val isPipelineActive = stage == ExtractionStage.CONNECTING ||
+        stage == ExtractionStage.ANALYZING ||
+        stage == ExtractionStage.CONVERTING ||
+        stage == ExtractionStage.DOWNLOADING
+    val progressSignature = "$stage|${stageDetail.orEmpty()}|${activeDownloadingTask?.progressPercent ?: -1}|$blobBytesTransferred|$activeMirrorIndex"
+    LaunchedEffect(isPipelineActive, progressSignature) {
+        if (isPipelineActive) {
+            delay(DownloadCaptureManager.STALL_TIMEOUT_MS)
+            if (stage == ExtractionStage.CONNECTING ||
+                stage == ExtractionStage.ANALYZING ||
+                stage == ExtractionStage.CONVERTING ||
+                stage == ExtractionStage.DOWNLOADING
+            ) {
+                headlessWebView?.evaluateJavascript(
+                    "if (window.__pulseTimer) { clearInterval(window.__pulseTimer); window.__pulseTimer = null; } if (window.__pulseReleaseBlobRead) window.__pulseReleaseBlobRead();",
+                    null
+                )
+                headlessWebView?.stopLoading()
+                pendingBlobDownload = null
+                capturedForSession = false
+                if (!showVerificationView) {
+                    isWebViewMounted = false
+                }
+                downloadManager.cancelActiveDownloadsAndCleanupTemp(DownloadCaptureManager.STALL_ERROR_MESSAGE)
                 stage = ExtractionStage.TIMED_OUT
+                stageDetail = null
                 buttonState = DownloadButtonState.ERROR
-                stageError = "Conversion timed out. Retry or open Portal View."
+                stageError = DownloadCaptureManager.STALL_ERROR_MESSAGE
             }
+        }
+    }
+
+    // Stream blob: audio out of the converter WebView in ~512 KB base64 chunks via evaluateJavascript
+    LaunchedEffect(pendingBlobDownload) {
+        val blobReq = pendingBlobDownload ?: return@LaunchedEffect
+        val wv = headlessWebView
+        if (wv == null) {
+            pendingBlobDownload = null
+            capturedForSession = false
+            stage = ExtractionStage.IDLE
+            stageError = "Could not read audio stream."
+            buttonState = DownloadButtonState.ERROR
+            return@LaunchedEffect
+        }
+        var sessionId: String? = null
+        try {
+            val quotedBlob = JSONObject.quote(blobReq.blobUrl)
+            evaluateJsString(wv, "window.__pulseStartBlobRead && window.__pulseStartBlobRead($quotedBlob);")
+            var totalBytes = -1L
+            var resolvedMime = blobReq.mimeType
+            var ready = false
+            repeat(60) {
+                if (ready) return@repeat
+                delay(150L)
+                val initJson = evaluateJsString(wv, "window.__pulsePollBlobInit ? window.__pulsePollBlobInit() : ''")
+                if (initJson.isNotBlank()) {
+                    val obj = runCatching { JSONObject(initJson) }.getOrNull()
+                    if (obj != null) {
+                        val err = obj.optString("error").trim()
+                        if (err.isNotBlank()) error(err)
+                        if (obj.optBoolean("ready", false)) {
+                            totalBytes = obj.optLong("size", -1L)
+                            val jsType = obj.optString("type").trim()
+                            if (jsType.isNotBlank()) resolvedMime = jsType
+                            ready = true
+                        }
+                    }
+                }
+            }
+            if (!ready || totalBytes <= 0L) {
+                error("Could not prepare audio stream.")
+            }
+
+            val preferredName = extractedSongTitle?.takeIf { it.isNotBlank() }?.let { "$it.mp3" }
+                ?: blobReq.suggestedName?.takeIf { it.isNotBlank() }
+            sessionId = downloadManager.startBlobSession(
+                suggestedName = preferredName,
+                mimeType = resolvedMime,
+                expectedTotalBytes = totalBytes,
+                youtubeVideoId = activeYoutubeId
+            )
+
+            var offset = 0L
+            val chunkSize = DownloadCaptureManager.BLOB_CHUNK_SIZE_BYTES
+            while (offset < totalBytes) {
+                evaluateJsString(wv, "window.__pulseRequestBlobChunk && window.__pulseRequestBlobChunk($offset, $chunkSize);")
+                var chunkObj: JSONObject? = null
+                repeat(200) {
+                    if (chunkObj != null) return@repeat
+                    delay(50L)
+                    val chunkJson = evaluateJsString(wv, "window.__pulsePollBlobChunk ? window.__pulsePollBlobChunk() : ''")
+                    if (chunkJson.isNotBlank()) {
+                        chunkObj = runCatching { JSONObject(chunkJson) }.getOrNull()
+                    }
+                }
+                val parsed = chunkObj ?: error(DownloadCaptureManager.STALL_ERROR_MESSAGE)
+                val err = parsed.optString("error").trim()
+                if (err.isNotBlank()) error(err)
+                val b64 = parsed.optString("data", "")
+                if (b64.isNotEmpty()) {
+                    val written = downloadManager.appendBlobChunk(sessionId, b64)
+                    blobBytesTransferred = written
+                    offset = written
+                } else {
+                    break
+                }
+                if (parsed.optBoolean("eof", false)) break
+            }
+
+            downloadManager.finishBlobSession(sessionId)
+        } catch (t: Throwable) {
+            if (t is kotlinx.coroutines.CancellationException) {
+                sessionId?.let { downloadManager.failBlobSession(it, DownloadCaptureManager.STALL_ERROR_MESSAGE) }
+                throw t
+            }
+            val msg = t.localizedMessage ?: "Failed to save audio stream."
+            sessionId?.let { downloadManager.failBlobSession(it, msg) }
+            capturedForSession = false
+            stage = ExtractionStage.IDLE
+            stageDetail = null
+            stageError = msg
+            buttonState = DownloadButtonState.ERROR
+        } finally {
+            runCatching { wv.evaluateJavascript("if (window.__pulseReleaseBlobRead) window.__pulseReleaseBlobRead();", null) }
+            pendingBlobDownload = null
         }
     }
 
@@ -572,6 +799,8 @@ fun PortalDownloaderScreen(
         showVerificationView = false
         extractedSongTitle = null
         capturedForSession = false
+        pendingBlobDownload = null
+        blobBytesTransferred = 0L
         activeMirrorIndex = 0
         automationInjectedForMirror = -1
         val extractedYtId = AlbumArtCache.extractYoutubeVideoId(normalizedUrl)
@@ -714,6 +943,18 @@ fun PortalDownloaderScreen(
                         referer = wv.url
                     )
                 }
+                val blobUrl = obj.optString("blobUrl").trim()
+                if (blobUrl.startsWith("blob:", ignoreCase = true) && !capturedForSession) {
+                    capturedForSession = true
+                    stage = ExtractionStage.DOWNLOADING
+                    buttonState = DownloadButtonState.LOADING
+                    showVerificationView = false
+                    pendingBlobDownload = PendingBlobDownload(
+                        blobUrl = blobUrl,
+                        suggestedName = obj.optString("blobFileName").trim().ifBlank { null },
+                        mimeType = obj.optString("blobMime").trim().ifBlank { null }
+                    )
+                }
                 val possibleUrl = obj.optString("possibleUrl").trim()
                 if (possibleUrl.isNotBlank() && !capturedForSession && DownloadSecurity.isSafeHttpUrl(possibleUrl)) {
                     val lower = possibleUrl.lowercase()
@@ -812,7 +1053,9 @@ fun PortalDownloaderScreen(
                                     .replace(Regex("""Version/\d+\.\d+\s+"""), "")
                                 if (cleanUa.isNotBlank()) userAgentString = cleanUa
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                    safeBrowsingEnabled = true
+                                    // Disabled ONLY on this dedicated converter WebView because Safe Browsing
+                                    // stalls converter portals after submit; all other WebView restrictions remain active.
+                                    safeBrowsingEnabled = false
                                 }
                             }
 
@@ -850,13 +1093,27 @@ fun PortalDownloaderScreen(
                             }
 
                             setDownloadListener { dlUrl, ua, disp, mime, _ ->
-                                enqueueCapturedUrl(
-                                    targetUrl = dlUrl,
-                                    ua = ua,
-                                    disp = disp,
-                                    mime = mime,
-                                    referer = this.url
-                                )
+                                if (dlUrl.startsWith("blob:", ignoreCase = true)) {
+                                    if (!capturedForSession) {
+                                        capturedForSession = true
+                                        stage = ExtractionStage.DOWNLOADING
+                                        buttonState = DownloadButtonState.LOADING
+                                        showVerificationView = false
+                                        pendingBlobDownload = PendingBlobDownload(
+                                            blobUrl = dlUrl,
+                                            suggestedName = disp?.let { URLUtil.guessFileName(dlUrl, it, mime) },
+                                            mimeType = mime
+                                        )
+                                    }
+                                } else {
+                                    enqueueCapturedUrl(
+                                        targetUrl = dlUrl,
+                                        ua = ua,
+                                        disp = disp,
+                                        mime = mime,
+                                        referer = this.url
+                                    )
+                                }
                             }
 
                             webViewClient = object : WebViewClient() {
@@ -865,7 +1122,8 @@ fun PortalDownloaderScreen(
                                     request: WebResourceRequest?
                                 ): WebResourceResponse? {
                                     val reqUrl = request?.url?.toString()
-                                    if (!DownloadSecurity.isSafeHttpUrl(reqUrl)) {
+                                    val isMainFrame = request?.isForMainFrame == true
+                                    if (!DownloadSecurity.isAllowedWebViewSubresourceUrl(reqUrl, isMainFrame)) {
                                         return WebResourceResponse(
                                             "text/plain",
                                             "utf-8",
@@ -923,14 +1181,28 @@ fun PortalDownloaderScreen(
                                     val expectedPortalHost = runCatching {
                                         android.net.Uri.parse(PORTAL_ENDPOINTS.getOrElse(activeMirrorIndex) { PORTAL_ENDPOINT }).host?.lowercase()
                                     }.getOrNull()
-                                    val isMainFrameError = failedHost.isNullOrBlank() ||
-                                        failedHost == activeHost ||
-                                        failedHost == expectedPortalHost
+                                    val isMainFrameError = !failedHost.isNullOrBlank() &&
+                                        (failedHost == activeHost || failedHost == expectedPortalHost)
                                     if (isMainFrameError) {
-                                        stage = ExtractionStage.IDLE
-                                        stageDetail = null
-                                        stageError = "Blocked insecure TLS connection."
-                                        buttonState = DownloadButtonState.ERROR
+                                        val nextMirror = activeMirrorIndex + 1
+                                        if (nextMirror < PORTAL_ENDPOINTS.size &&
+                                            activeConversionUrl != null &&
+                                            !capturedForSession &&
+                                            !showVerificationView
+                                        ) {
+                                            activeMirrorIndex = nextMirror
+                                            automationInjectedForMirror = -1
+                                            stage = ExtractionStage.CONNECTING
+                                            stageDetail = "Switching mirror (${nextMirror + 1}/${PORTAL_ENDPOINTS.size})"
+                                            stageError = null
+                                            view?.stopLoading()
+                                            view?.loadUrl(PORTAL_ENDPOINTS[nextMirror])
+                                        } else {
+                                            stage = ExtractionStage.IDLE
+                                            stageDetail = null
+                                            stageError = "Blocked insecure TLS connection."
+                                            buttonState = DownloadButtonState.ERROR
+                                        }
                                     }
                                 }
 
@@ -1438,7 +1710,10 @@ fun PortalDownloaderScreen(
                                     Text(
                                         text = stageError.orEmpty(),
                                         style = PulseType.caption,
-                                        color = tokens.danger
+                                        color = tokens.danger,
+                                        modifier = Modifier
+                                            .clickable { startMp3Download() }
+                                            .testTag("portal_stage_error_retry")
                                     )
                                     TextButton(
                                         onClick = {

@@ -434,6 +434,12 @@ fun RibbonTimeline(
             holdSeekProgress = null
         }
     }
+    LaunchedEffect(holdSeekProgress) {
+        if (holdSeekProgress != null) {
+            kotlinx.coroutines.delay(1200L)
+            holdSeekProgress = null
+        }
+    }
 
     Column(
         modifier = modifier
@@ -488,10 +494,13 @@ fun RibbonTimeline(
                         true
                     }
                 }
-                .pointerInput(safeDuration, trackInsetPx) {
+                .pointerInput(trackInsetPx) {
                     val slop = viewConfiguration.touchSlop
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
+                        // Claim touches inside the 48dp timeline area immediately so parent
+                        // NowPlayingSheet drag-to-close never steals horizontal timeline drags.
+                        down.consume()
                         val startPos = down.position
                         val usableW = (size.width.toFloat() - 2f * trackInsetPx).coerceAtLeast(1f)
                         var dragged = false
@@ -536,6 +545,7 @@ fun RibbonTimeline(
                                 break
                             }
 
+                            change.consume()
                             val moveDist = abs(change.position.x - startPos.x)
                             if (!dragged && moveDist > slop) {
                                 dragged = true
@@ -548,7 +558,6 @@ fun RibbonTimeline(
                             }
 
                             if (dragged) {
-                                change.consume()
                                 latestX = change.position.x
                                 val nextProg = computeScrubProgress(latestX, trackInsetPx, usableW)
                                 scrubProgress = nextProg

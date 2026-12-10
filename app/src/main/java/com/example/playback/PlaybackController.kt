@@ -1291,7 +1291,12 @@ class PlaybackController(
 
     fun seekTo(positionMs: Long) {
         val exo = activePlayer() ?: return
-        val clamped = positionMs.coerceIn(0L, _uiState.value.durationMs.coerceAtLeast(0L))
+        val clamped = clampSeekPosition(
+            positionMs = positionMs,
+            playerDurationMs = exo.duration,
+            uiDurationMs = _uiState.value.durationMs,
+            trackDurationMs = _uiState.value.currentTrack?.durationMs ?: 0L
+        )
         seekHoldUntilElapsedMs = SystemClock.elapsedRealtime() + 380L
         _playbackPositionMs.value = clamped
         exo.seekTo(clamped)
@@ -1378,7 +1383,8 @@ class PlaybackController(
             if (fresh != null &&
                 (fresh.displayTitle != existing.displayTitle ||
                     fresh.displayArtist != existing.displayArtist ||
-                    fresh.useOriginalTitle != existing.useOriginalTitle)
+                    fresh.useOriginalTitle != existing.useOriginalTitle ||
+                    fresh.swapTitleArtist != existing.swapTitleArtist)
             ) {
                 changed = true
                 updatedUris.add(existing.contentUri)
@@ -1387,7 +1393,8 @@ class PlaybackController(
                     artist = fresh.displayArtist,
                     displayTitle = fresh.displayTitle,
                     displayArtist = fresh.displayArtist,
-                    useOriginalTitle = fresh.useOriginalTitle
+                    useOriginalTitle = fresh.useOriginalTitle,
+                    swapTitleArtist = fresh.swapTitleArtist
                 )
             } else {
                 existing
@@ -1463,5 +1470,32 @@ class PlaybackController(
         mediaController = null
         boundPlayer = null
         scope.cancel()
+    }
+
+    companion object {
+        /**
+         * Clamps a requested seek position using the best known positive duration across
+         * player, UI state, and track metadata. When duration is unknown (0 or C.TIME_UNSET),
+         * avoids clamping forward seeks back to 0L.
+         */
+        internal fun clampSeekPosition(
+            positionMs: Long,
+            playerDurationMs: Long,
+            uiDurationMs: Long,
+            trackDurationMs: Long
+        ): Long {
+            val safeTarget = positionMs.coerceAtLeast(0L)
+            val resolvedDuration = when {
+                playerDurationMs > 0L && playerDurationMs != C.TIME_UNSET -> playerDurationMs
+                uiDurationMs > 0L && uiDurationMs != C.TIME_UNSET -> uiDurationMs
+                trackDurationMs > 0L && trackDurationMs != C.TIME_UNSET -> trackDurationMs
+                else -> 0L
+            }
+            return if (resolvedDuration > 0L) {
+                safeTarget.coerceIn(0L, resolvedDuration)
+            } else {
+                safeTarget
+            }
+        }
     }
 }

@@ -78,7 +78,10 @@ class TitleCleaningVisualiserTest {
                 is Pair<*, *> -> {
                     val raw = entry.first as String
                     val expectedTitle = entry.second as String
-                    val parsed = TrackMetadataParser.parse(rawTitle = raw)
+                    val parsed = TrackMetadataParser.parse(
+                        rawTitle = raw,
+                        knownArtists = setOf("Artist Name")
+                    )
                     assertEquals(expectedTitle, parsed.title)
                     assertEquals("Artist Name", parsed.artist)
                 }

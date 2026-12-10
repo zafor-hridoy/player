@@ -528,7 +528,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     entity.sizeBytes,
                     entity.durationMs
                 ),
-                useOriginalTitle = stored?.useOriginalTitle ?: false
+                useOriginalTitle = stored?.useOriginalTitle ?: false,
+                swapTitleArtist = stored?.swapTitleArtist ?: false
             )
         }
 
@@ -549,7 +550,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         displayArtist = cleanArtist,
                         isFavorite = track.contentUri in favUris,
                         groupId = storedGroupId,
-                        useOriginalTitle = stored?.useOriginalTitle ?: track.useOriginalTitle
+                        useOriginalTitle = stored?.useOriginalTitle ?: track.useOriginalTitle,
+                        swapTitleArtist = stored?.swapTitleArtist ?: track.swapTitleArtist
                     )
                 }
             }
@@ -593,7 +595,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             entity.sizeBytes,
                             entity.durationMs
                         ),
-                        useOriginalTitle = entity.useOriginalTitle
+                        useOriginalTitle = entity.useOriginalTitle,
+                        swapTitleArtist = entity.swapTitleArtist
                     )
                 }
             }
@@ -708,7 +711,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 entity.sizeBytes,
                                 entity.durationMs
                             ),
-                            useOriginalTitle = entity.useOriginalTitle
+                            useOriginalTitle = entity.useOriginalTitle,
+                            swapTitleArtist = entity.swapTitleArtist
                         )
                     }
             }
@@ -1540,7 +1544,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             artist = updatedEntity.displayArtist,
                             displayTitle = updatedEntity.displayTitle,
                             displayArtist = updatedEntity.displayArtist,
-                            useOriginalTitle = updatedEntity.useOriginalTitle
+                            useOriginalTitle = updatedEntity.useOriginalTitle,
+                            swapTitleArtist = updatedEntity.swapTitleArtist
                         )
                     } else {
                         item
@@ -1551,7 +1556,49 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     artist = updatedEntity.displayArtist,
                     displayTitle = updatedEntity.displayTitle,
                     displayArtist = updatedEntity.displayArtist,
-                    useOriginalTitle = updatedEntity.useOriginalTitle
+                    useOriginalTitle = updatedEntity.useOriginalTitle,
+                    swapTitleArtist = updatedEntity.swapTitleArtist
+                )
+                playbackController.syncTrackMetadata(mapOf(track.contentUri to updatedTrack))
+            }
+        }
+    }
+
+    fun toggleSwapTitleArtist(track: AudioTrack) {
+        setSwapTitleArtist(track, !track.swapTitleArtist)
+    }
+
+    fun setSwapTitleArtist(track: AudioTrack, swapTitleArtist: Boolean) {
+        viewModelScope.launch {
+            val updatedEntity = withContext(Dispatchers.IO) {
+                repository.setSwapTitleArtist(
+                    contentUri = track.contentUri,
+                    swapTitleArtist = swapTitleArtist,
+                    fallbackTrack = track
+                )
+            }
+            if (updatedEntity != null) {
+                scannedTracks.value = scannedTracks.value.map { item ->
+                    if (item.contentUri == track.contentUri) {
+                        item.copy(
+                            title = updatedEntity.displayTitle,
+                            artist = updatedEntity.displayArtist,
+                            displayTitle = updatedEntity.displayTitle,
+                            displayArtist = updatedEntity.displayArtist,
+                            useOriginalTitle = updatedEntity.useOriginalTitle,
+                            swapTitleArtist = updatedEntity.swapTitleArtist
+                        )
+                    } else {
+                        item
+                    }
+                }
+                val updatedTrack = track.copy(
+                    title = updatedEntity.displayTitle,
+                    artist = updatedEntity.displayArtist,
+                    displayTitle = updatedEntity.displayTitle,
+                    displayArtist = updatedEntity.displayArtist,
+                    useOriginalTitle = updatedEntity.useOriginalTitle,
+                    swapTitleArtist = updatedEntity.swapTitleArtist
                 )
                 playbackController.syncTrackMetadata(mapOf(track.contentUri to updatedTrack))
             }

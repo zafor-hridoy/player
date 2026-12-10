@@ -467,7 +467,8 @@ internal fun NowPlayingDialogs(
     onCycleRepeat: () -> Unit,
     onSetSleepTimerMinutes: (Int?) -> Unit,
     onSetSleepTimerEndOfTrack: () -> Unit,
-    onToggleUseOriginalTitle: (AudioTrack) -> Unit = {}
+    onToggleUseOriginalTitle: (AudioTrack) -> Unit = {},
+    onSwapTitleArtist: (AudioTrack) -> Unit = {}
 ) {
     val npTokens = EncordeThemeTokens
 
@@ -563,6 +564,7 @@ internal fun NowPlayingDialogs(
             lastPlayedAtMs = lastPlayedAtMs,
             fileLocation = fileLocation,
             onToggleUseOriginalTitle = { onToggleUseOriginalTitle(track) },
+            onSwapTitleArtist = { onSwapTitleArtist(track) },
             onDismiss = onDismissSongInfo
         )
     }

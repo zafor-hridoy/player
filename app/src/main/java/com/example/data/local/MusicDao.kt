@@ -32,7 +32,8 @@ data class PlayEventHistoryRow(
     val playCount: Int?,
     val lastPlayedAt: Long?,
     val groupId: String? = null,
-    val useOriginalTitle: Boolean? = null
+    val useOriginalTitle: Boolean? = null,
+    val swapTitleArtist: Boolean? = null
 )
 
 @Dao
@@ -60,6 +61,19 @@ interface MusicDao {
     suspend fun updateSongOriginalTitlePreference(
         contentUri: String,
         useOriginalTitle: Boolean,
+        displayTitle: String,
+        displayArtist: String,
+        metadataVersion: Int
+    )
+
+    @Query(
+        "UPDATE songs SET swapTitleArtist = :swapTitleArtist, " +
+            "displayTitle = :displayTitle, displayArtist = :displayArtist, " +
+            "metadataVersion = :metadataVersion WHERE contentUri = :contentUri"
+    )
+    suspend fun updateSongTitleArtistSwap(
+        contentUri: String,
+        swapTitleArtist: Boolean,
         displayTitle: String,
         displayArtist: String,
         metadataVersion: Int
@@ -109,13 +123,16 @@ interface MusicDao {
                 prev?.groupId?.ifBlank { canonicalUri } ?: canonicalUri
             }
             val resolvedUseOriginalTitle = song.useOriginalTitle || (prev?.useOriginalTitle == true)
-            val resolvedDisplayTitle = if (prev?.useOriginalTitle == true && !song.useOriginalTitle && prev.displayTitle.isNotBlank()) {
-                prev.displayTitle
+            val resolvedSwapTitleArtist = song.swapTitleArtist || (prev?.swapTitleArtist == true)
+            val keepPrevDisplay = ((prev?.useOriginalTitle == true && !song.useOriginalTitle) ||
+                (prev?.swapTitleArtist == true && !song.swapTitleArtist))
+            val resolvedDisplayTitle = if (keepPrevDisplay && !prev?.displayTitle.isNullOrBlank()) {
+                prev!!.displayTitle
             } else {
                 song.displayTitle
             }
-            val resolvedDisplayArtist = if (prev?.useOriginalTitle == true && !song.useOriginalTitle && prev.displayArtist.isNotBlank()) {
-                prev.displayArtist
+            val resolvedDisplayArtist = if (keepPrevDisplay && !prev?.displayArtist.isNullOrBlank()) {
+                prev!!.displayArtist
             } else {
                 song.displayArtist
             }
@@ -126,6 +143,7 @@ interface MusicDao {
                     lastPlayedAt = playStat.lastPlayedAt,
                     groupId = resolvedGroupId,
                     useOriginalTitle = resolvedUseOriginalTitle,
+                    swapTitleArtist = resolvedSwapTitleArtist,
                     displayTitle = resolvedDisplayTitle,
                     displayArtist = resolvedDisplayArtist
                 )
@@ -135,6 +153,7 @@ interface MusicDao {
                     lastPlayedAt = prev.lastPlayedAt,
                     groupId = resolvedGroupId,
                     useOriginalTitle = resolvedUseOriginalTitle,
+                    swapTitleArtist = resolvedSwapTitleArtist,
                     displayTitle = resolvedDisplayTitle,
                     displayArtist = resolvedDisplayArtist
                 )
@@ -142,6 +161,7 @@ interface MusicDao {
                 song.copy(
                     groupId = resolvedGroupId,
                     useOriginalTitle = resolvedUseOriginalTitle,
+                    swapTitleArtist = resolvedSwapTitleArtist,
                     displayTitle = resolvedDisplayTitle,
                     displayArtist = resolvedDisplayArtist
                 )
@@ -331,7 +351,7 @@ interface MusicDao {
             "s.folderName AS folderName, s.mimeType AS mimeType, s.durationMs AS durationMs, " +
             "s.sizeBytes AS sizeBytes, s.albumArtUri AS albumArtUri, s.dateAddedSec AS dateAddedSec, " +
             "s.relativePath AS relativePath, s.playCount AS playCount, s.lastPlayedAt AS lastPlayedAt, " +
-            "s.groupId AS groupId, s.useOriginalTitle AS useOriginalTitle " +
+            "s.groupId AS groupId, s.useOriginalTitle AS useOriginalTitle, s.swapTitleArtist AS swapTitleArtist " +
             "FROM play_events pe " +
             "INNER JOIN songs s ON pe.songId = s.contentUri " +
             "WHERE s.contentUri IS NOT NULL " +

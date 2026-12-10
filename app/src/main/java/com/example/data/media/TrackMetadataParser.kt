@@ -20,7 +20,7 @@ data class ParsedTrackMetadata(
  */
 object TrackMetadataParser {
 
-    const val METADATA_VERSION = 3
+    const val METADATA_VERSION = 4
     const val UNKNOWN_ARTIST = "Unknown artist"
 
     private val fileExtRegex = Regex("""\.(mp3|m4a|wav|flac|ogg|opus|aac|webm|wma|mp4)$""", RegexOption.IGNORE_CASE)
@@ -46,26 +46,47 @@ object TrackMetadataParser {
     private val leadingTrackNumberRegex = Regex("""^(?:\d{1,3}\s*[-–—.]\s*|0\d\s+(?=[A-Za-z]))""")
     private val multiSpaceRegex = Regex("""\s{2,}""")
     private val underscoreAsSpaceRegex = Regex("""(?<=\w)_(?=\w)""")
-    private val genericNames = setOf(
-        "",
-        "unknown",
-        "unknown artist",
-        "<unknown>",
-        "unknown album",
-        "single / unknown",
-        "various artists",
-        "music",
-        "download",
-        "downloads",
-        "encorde",
-        "audio",
-        "songs",
-        "imported",
-        "imported audio",
-        "device storage",
-        "0",
-        "internal storage"
+    private val collabHintRegex = Regex(
+        """(?:&|,\s|\s+(?:feat\.?|ft\.?|featuring)\b|\s+[xX]\s+|\s+and\s+)""",
+        RegexOption.IGNORE_CASE
     )
+    private val channelSuffixRegex = Regex(
+        """(?:VEVO|(?:^|[\s._-])(?:Official|Music|Records|TV))$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    /**
+     * Collects known library artists from real ID3/MediaStore tags and confirmed parses
+     * (files whose artist side is unambiguously identified by collab credits or channel suffixes).
+     */
+    fun collectKnownArtists(items: Iterable<Pair<String, String>>): Set<String> {
+        val result = LinkedHashSet<String>()
+        for ((rawTitle, rawArtist) in items) {
+            val trimmedArtist = rawArtist.trim()
+            if (!isMissingArtist(trimmedArtist)) {
+                result.add(trimmedArtist)
+                continue
+            }
+            val cleaned = cleanJunk(raw = rawTitle, stripTrackNumber = true, useOriginalTitle = false)
+            val split = splitTitleArtistSides(cleaned) ?: continue
+            val (left, right) = split
+            val leftCollab = hasCollabArtistHint(left)
+            val rightCollab = hasCollabArtistHint(right)
+            when {
+                leftCollab && !rightCollab -> result.add(left)
+                rightCollab && !leftCollab -> result.add(right)
+                else -> {
+                    val leftChannel = hasChannelSuffixHint(left)
+                    val rightChannel = hasChannelSuffixHint(right)
+                    when {
+                        leftChannel && !rightChannel -> result.add(left)
+                        rightChannel && !leftChannel -> result.add(right)
+                    }
+                }
+            }
+        }
+        return result
+    }
 
     fun parse(
         rawTitle: String,
@@ -73,11 +94,13 @@ object TrackMetadataParser {
         album: String = "",
         folderName: String = "",
         knownArtists: Set<String> = emptySet(),
-        useOriginalTitle: Boolean = false
+        useOriginalTitle: Boolean = false,
+        swapTitleArtist: Boolean = false
     ): ParsedTrackMetadata {
         val trimmedArtist = rawArtist.trim()
         val artistMissing = isMissingArtist(trimmedArtist)
 
+        // Rule (a): real ID3/MediaStore artist tag is artist; title is the other side (or title tag).
         if (!artistMissing) {
             val cleanedTitle = cleanJunk(
                 raw = rawTitle,
@@ -96,9 +119,12 @@ object TrackMetadataParser {
                 cleanedTitle
             }
             val strippedTitle = stripTrailingTitleFiller(finalTitle, useOriginalTitle = useOriginalTitle)
-            return ParsedTrackMetadata(
-                title = strippedTitle.ifBlank { rawTitle.trim().ifBlank { "Unknown track" } },
-                artist = trimmedArtist
+                .ifBlank { rawTitle.trim().ifBlank { "Unknown track" } }
+            return applySwapIfRequested(
+                title = strippedTitle,
+                artist = trimmedArtist,
+                swapTitleArtist = swapTitleArtist,
+                useOriginalTitle = useOriginalTitle
             )
         }
 
@@ -108,79 +134,107 @@ object TrackMetadataParser {
             useOriginalTitle = useOriginalTitle
         )
 
-        // Artist is missing / "Unknown artist" — parse sides from cleaned title/filename
+        val validKnownArtists = knownArtists.mapNotNull { candidate ->
+            val trimmed = candidate.trim()
+            trimmed.takeIf { !isMissingArtist(it) && it.length >= 2 }
+        }
+
+        // Artist is missing / generic — parse sides from cleaned title/filename
         val split = splitTitleArtistSides(cleanedRawTitle)
         if (split == null) {
+            // NO SEPARATOR: if cleaned name starts or ends with a known library artist, split that off as artist.
+            val knownSplit = splitByKnownArtistPrefixOrSuffix(cleanedRawTitle, validKnownArtists)
+            if (knownSplit != null) {
+                val (splitTitle, splitArtist) = knownSplit
+                val cleanedTitle = stripTrailingTitleFiller(splitTitle, useOriginalTitle = useOriginalTitle)
+                    .ifBlank { cleanedRawTitle }
+                return applySwapIfRequested(
+                    title = cleanedTitle,
+                    artist = splitArtist,
+                    swapTitleArtist = swapTitleArtist,
+                    useOriginalTitle = useOriginalTitle
+                )
+            }
+
             val featRegex = Regex("""^(.+?)\s+(?:ft\.?|feat\.?|featuring)\s+(.+)$""", RegexOption.IGNORE_CASE)
             val featMatch = featRegex.find(cleanedRawTitle)
             if (featMatch != null) {
                 val featTitle = stripTrailingTitleFiller(
                     title = featMatch.groupValues[1].trim(),
                     useOriginalTitle = useOriginalTitle
-                )
-                return ParsedTrackMetadata(
-                    title = featTitle.ifBlank { cleanedRawTitle },
-                    artist = featMatch.groupValues[2].trim().ifBlank { UNKNOWN_ARTIST }
+                ).ifBlank { cleanedRawTitle }
+                val featArtist = featMatch.groupValues[2].trim().ifBlank { UNKNOWN_ARTIST }
+                return applySwapIfRequested(
+                    title = featTitle,
+                    artist = featArtist,
+                    swapTitleArtist = swapTitleArtist,
+                    useOriginalTitle = useOriginalTitle
                 )
             }
             val singleTitle = stripTrailingTitleFiller(cleanedRawTitle, useOriginalTitle = useOriginalTitle)
+                .ifBlank { rawTitle.trim().ifBlank { "Unknown track" } }
             return ParsedTrackMetadata(
-                title = singleTitle.ifBlank { rawTitle.trim().ifBlank { "Unknown track" } },
+                title = singleTitle,
                 artist = UNKNOWN_ARTIST
             )
         }
 
         val (leftSide, rightSide) = split
 
-        val hints = buildSet {
-            knownArtists.forEach { a ->
-                val clean = a.trim()
-                if (!isMissingArtist(clean)) add(clean)
-            }
-            val albumHint = album.trim()
-            if (albumHint.lowercase() !in genericNames) add(albumHint)
-            val folderHint = folderName.trim()
-            if (folderHint.lowercase() !in genericNames) add(folderHint)
-        }
+        // Rule (b): side matching an artist already known in the library is artist.
+        val leftMatchesKnown = validKnownArtists.any { known -> artistMatchesCandidate(known, leftSide) }
+        val rightMatchesKnown = validKnownArtists.any { known -> artistMatchesCandidate(known, rightSide) }
 
-        val leftMatchesKnown = hints.any { known -> artistMatchesCandidate(known, leftSide) }
-        val rightMatchesKnown = hints.any { known -> artistMatchesCandidate(known, rightSide) }
+        // Rule (c): side containing collab markers ("&", " feat.", " ft.", " x ", " X ", ", ", " and ") is artist.
+        val leftHasCollab = hasCollabArtistHint(leftSide)
+        val rightHasCollab = hasCollabArtistHint(rightSide)
+
+        // Rule (d): side ending in channel suffixes ("VEVO", "Official", "Music", "Records", "TV") is artist.
+        val leftIsChannel = hasChannelSuffixHint(leftSide)
+        val rightIsChannel = hasChannelSuffixHint(rightSide)
 
         val (resolvedTitle, resolvedArtist) = when {
             leftMatchesKnown && !rightMatchesKnown -> rightSide to leftSide
             rightMatchesKnown && !leftMatchesKnown -> leftSide to rightSide
-            // Default rule: "Title – Artist"
-            else -> leftSide to rightSide
+            leftHasCollab && !rightHasCollab -> rightSide to leftSide
+            rightHasCollab && !leftHasCollab -> leftSide to rightSide
+            leftIsChannel && !rightIsChannel -> rightSide to leftSide
+            rightIsChannel && !leftIsChannel -> leftSide to rightSide
+            // Rule (e): otherwise default to "Artist – Title" (left = artist, right = title)
+            else -> rightSide to leftSide
         }
 
         val finalResolvedTitle = stripTrailingTitleFiller(
             title = resolvedTitle.trim(),
             useOriginalTitle = useOriginalTitle
-        )
-        return ParsedTrackMetadata(
-            title = finalResolvedTitle.ifBlank { cleanedRawTitle },
-            artist = resolvedArtist.trim().ifBlank { UNKNOWN_ARTIST }
+        ).ifBlank { cleanedRawTitle }
+        val finalResolvedArtist = resolvedArtist.trim().ifBlank { UNKNOWN_ARTIST }
+
+        return applySwapIfRequested(
+            title = finalResolvedTitle,
+            artist = finalResolvedArtist,
+            swapTitleArtist = swapTitleArtist,
+            useOriginalTitle = useOriginalTitle
         )
     }
 
     fun parse(
         track: AudioTrack,
         otherTracks: List<AudioTrack> = emptyList(),
-        useOriginalTitle: Boolean = track.useOriginalTitle
+        useOriginalTitle: Boolean = track.useOriginalTitle,
+        swapTitleArtist: Boolean = track.swapTitleArtist
     ): ParsedTrackMetadata {
-        val knownArtists = buildSet {
-            otherTracks.forEach { other ->
-                val a = other.artist.trim()
-                if (!isMissingArtist(a)) add(a)
-            }
-        }
+        val knownArtists = collectKnownArtists(
+            otherTracks.map { it.title to it.artist }
+        )
         return parse(
             rawTitle = track.title,
             rawArtist = track.artist,
             album = track.album,
             folderName = track.folderName,
             knownArtists = knownArtists,
-            useOriginalTitle = useOriginalTitle
+            useOriginalTitle = useOriginalTitle,
+            swapTitleArtist = swapTitleArtist
         )
     }
 
@@ -196,6 +250,80 @@ object TrackMetadataParser {
             norm == "<unknown>" ||
             norm == "unknown" ||
             norm == "various artists"
+    }
+
+    private fun applySwapIfRequested(
+        title: String,
+        artist: String,
+        swapTitleArtist: Boolean,
+        useOriginalTitle: Boolean
+    ): ParsedTrackMetadata {
+        if (!swapTitleArtist || artist.isBlank() || artist.equals(UNKNOWN_ARTIST, ignoreCase = true)) {
+            return ParsedTrackMetadata(title = title, artist = artist)
+        }
+        val swappedTitle = stripTrailingTitleFiller(artist, useOriginalTitle = useOriginalTitle)
+            .ifBlank { artist }
+        val swappedArtist = title.ifBlank { UNKNOWN_ARTIST }
+        return ParsedTrackMetadata(title = swappedTitle, artist = swappedArtist)
+    }
+
+    private fun hasCollabArtistHint(side: String): Boolean {
+        if (side.contains('&') || side.contains(", ")) return true
+        return collabHintRegex.containsMatchIn(side)
+    }
+
+    private fun hasChannelSuffixHint(side: String): Boolean {
+        return channelSuffixRegex.containsMatchIn(side.trim())
+    }
+
+    private fun splitByKnownArtistPrefixOrSuffix(
+        cleanedText: String,
+        knownArtists: List<String>
+    ): Pair<String, String>? {
+        if (knownArtists.isEmpty()) return null
+        val sortedKnown = knownArtists.distinctBy { normalizeArtistKey(it) }
+            .sortedByDescending { it.length }
+        for (artist in sortedKnown) {
+            val patternBody = buildFlexibleArtistRegexPattern(artist)
+            if (patternBody.isBlank()) continue
+            val prefixRegex = Regex("""^$patternBody\s+(.+)$""", RegexOption.IGNORE_CASE)
+            prefixRegex.find(cleanedText)?.let { match ->
+                val remainder = match.groupValues[1].trim('-', '–', '—', ' ')
+                if (remainder.isNotEmpty()) {
+                    return remainder to artist
+                }
+            }
+            val suffixRegex = Regex("""^(.+?)\s+$patternBody$""", RegexOption.IGNORE_CASE)
+            suffixRegex.find(cleanedText)?.let { match ->
+                val remainder = match.groupValues[1].trim('-', '–', '—', ' ')
+                if (remainder.isNotEmpty()) {
+                    return remainder to artist
+                }
+            }
+        }
+        return null
+    }
+
+    private fun buildFlexibleArtistRegexPattern(artist: String): String {
+        val tokens = artist.trim().split(Regex("""\s+""")).filter { it.isNotEmpty() }
+        if (tokens.isEmpty()) return ""
+        val sb = StringBuilder()
+        for (i in tokens.indices) {
+            val tok = tokens[i]
+            val piece = tok.split("&").joinToString("""\s*&\s*""") { part ->
+                part.split(",").joinToString("""\s*,\s*""") { Regex.escape(it) }
+            }
+            if (i > 0) {
+                val prev = tokens[i - 1]
+                if (prev == "&" || tok == "&" || prev.endsWith(",") || tok.startsWith(",")) {
+                    sb.append("""\s*""")
+                } else {
+                    sb.append("""\s+""")
+                }
+            }
+            sb.append(piece)
+        }
+        return sb.toString()
     }
 
     private fun stripTrailingTitleFiller(
@@ -269,29 +397,31 @@ object TrackMetadataParser {
     }
 
     /**
-     * Matches a known artist/channel against a candidate side, handling collab credits like
-     * "Artist A & Artist B", "Artist A ft. Artist B", "Artist A feat. Artist B".
+     * Matches a known artist/channel against a candidate side (case-insensitive, ignoring
+     * "&"/"," spacing and handling collab credits like "Artist A & Artist B", "Artist A ft. B").
      */
     private fun artistMatchesCandidate(knownArtist: String, candidateSide: String): Boolean {
-        val normKnown = normalizeArtistToken(knownArtist)
-        val normCandidate = normalizeArtistToken(candidateSide)
-        if (normKnown.length < 2 || normCandidate.length < 2) return false
-        if (normKnown == normCandidate) return true
+        val keyKnown = normalizeArtistKey(knownArtist)
+        val keyCandidate = normalizeArtistKey(candidateSide)
+        if (keyKnown.length < 2 || keyCandidate.length < 2) return false
+        if (keyKnown == keyCandidate) return true
 
-        val candidateParts = splitCollabArtists(candidateSide).map(::normalizeArtistToken)
-        val knownParts = splitCollabArtists(knownArtist).map(::normalizeArtistToken)
+        val candidateParts = splitCollabArtists(candidateSide).map(::normalizeArtistKey)
+        val knownParts = splitCollabArtists(knownArtist).map(::normalizeArtistKey)
         return candidateParts.any { part -> part.length >= 2 && part in knownParts }
     }
 
     private fun splitCollabArtists(text: String): List<String> {
-        return text.split(Regex("""\s*(?:&|,|\bft\.?\b|\bfeat\.?\b|\bfeaturing\b|\bx\b)\s*""", RegexOption.IGNORE_CASE))
+        return text.split(Regex("""\s*(?:&|,|\bft\.?\b|\bfeat\.?\b|\bfeaturing\b|\bx\b|\band\b)\s*""", RegexOption.IGNORE_CASE))
             .map { it.trim() }
             .filter { it.isNotEmpty() }
     }
 
-    private fun normalizeArtistToken(s: String): String {
+    private fun normalizeArtistKey(s: String): String {
         return s.lowercase()
-            .replace(Regex("""[^a-z0-9\s]"""), "")
+            .replace(Regex("""\s*&\s*"""), "&")
+            .replace(Regex("""\s*,\s*"""), ",")
+            .replace(Regex("""[^a-z0-9&,\s]"""), "")
             .replace(multiSpaceRegex, " ")
             .trim()
     }
