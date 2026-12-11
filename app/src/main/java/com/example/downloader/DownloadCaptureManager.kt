@@ -64,6 +64,13 @@ data class NativeFetchFallbackRequest(
     val reason: String
 )
 
+@Immutable
+data class AutoFallbackToWebsiteEvent(
+    val failedTaskId: String,
+    val url: String,
+    val reason: DownloadErrorReason
+)
+
 enum class DownloadPipelinePhase {
     IDLE,
     CAPTURING,
@@ -523,6 +530,7 @@ class DownloadCaptureManager(context: Context) {
         val mimeType: String?,
         val expectedTotalBytes: Long,
         val youtubeVideoId: String?,
+        val sourceUrl: String?,
         val writer: ChunkedBlobWriter
     )
 
@@ -566,6 +574,54 @@ class DownloadCaptureManager(context: Context) {
     private val _activePhase = MutableStateFlow(DownloadPipelinePhase.IDLE)
     val activePhase: StateFlow<DownloadPipelinePhase> = _activePhase.asStateFlow()
 
+    private val _pendingAutoWebsiteFallback = MutableStateFlow<AutoFallbackToWebsiteEvent?>(null)
+    val pendingAutoWebsiteFallback: StateFlow<AutoFallbackToWebsiteEvent?> = _pendingAutoWebsiteFallback.asStateFlow()
+
+    fun requestAutoWebsiteFallback(event: AutoFallbackToWebsiteEvent) {
+        _pendingAutoWebsiteFallback.value = event
+    }
+
+    fun consumeAutoWebsiteFallback() {
+        _pendingAutoWebsiteFallback.value = null
+    }
+
+    /**
+     * Records a failed Website (B) download attempt with its mapped plain-language reason and logs it to Diagnostics.
+     */
+    fun recordWebsiteFailureTask(
+        url: String?,
+        title: String?,
+        rawError: String,
+        reason: DownloadErrorReason
+    ): String {
+        val taskId = UUID.randomUUID().toString()
+        val displayTitle = title?.takeIf { it.isNotBlank() }
+            ?: AppDiagnosticsLog.safeDomain(url).takeIf { it != "unknown" }
+            ?: "Website download"
+        DownloadDiagnosticsLogger.logError(
+            engine = DownloadEngine.WEBSITE,
+            url = url,
+            reason = reason,
+            rawError = rawError,
+            context = appContext
+        )
+        upsertTask(
+            DownloadTask(
+                id = taskId,
+                fileName = displayTitle,
+                progressPercent = 0,
+                status = DownloadStatus.FAILED,
+                errorMessage = reason.label,
+                isBuiltInEngine = false,
+                downloadEngine = DownloadEngine.WEBSITE,
+                sourceUrl = url?.takeIf { it.isNotBlank() },
+                errorReason = reason.label,
+                rawErrorDetails = rawError
+            )
+        )
+        return taskId
+    }
+
     fun enqueueHttpDownload(
         url: String,
         userAgent: String,
@@ -575,15 +631,21 @@ class DownloadCaptureManager(context: Context) {
         preferredTitle: String? = null,
         youtubeVideoId: String? = null,
         isExplicitDownload: Boolean = true,
-        allowInPageFallback: Boolean = false
+        allowInPageFallback: Boolean = false,
+        originalSourceUrl: String? = null
     ) {
         val taskId = UUID.randomUUID().toString()
+        val trackSourceUrl = originalSourceUrl?.takeIf { it.isNotBlank() } ?: url
         val initialUrl = when (val validated = DownloadSecurity.validateDownloadUrl(url)) {
             is DownloadSecurity.UrlValidationResult.Valid -> validated.url
             is DownloadSecurity.UrlValidationResult.Invalid -> {
-                AppDiagnosticsLog.log(
-                    DiagCategory.DOWNLOAD,
-                    "blocked native url domain=${AppDiagnosticsLog.safeDomain(url)} reason=${validated.reason}"
+                val mappedReason = DownloadErrorClassifier.classifyWebsiteError(validated.reason)
+                DownloadDiagnosticsLogger.logError(
+                    engine = DownloadEngine.WEBSITE,
+                    url = trackSourceUrl,
+                    reason = mappedReason,
+                    rawError = validated.reason,
+                    context = appContext
                 )
                 if (isExplicitDownload) {
                     upsertTask(
@@ -592,7 +654,12 @@ class DownloadCaptureManager(context: Context) {
                             fileName = DownloadSecurity.sanitizeFileName(preferredTitle ?: "Encorde_track.mp3", mimeType),
                             progressPercent = 0,
                             status = DownloadStatus.FAILED,
-                            errorMessage = validated.reason
+                            errorMessage = mappedReason.label,
+                            isBuiltInEngine = false,
+                            downloadEngine = DownloadEngine.WEBSITE,
+                            sourceUrl = trackSourceUrl,
+                            errorReason = mappedReason.label,
+                            rawErrorDetails = validated.reason
                         )
                     )
                 }
@@ -611,7 +678,10 @@ class DownloadCaptureManager(context: Context) {
                     id = taskId,
                     fileName = guessedName,
                     progressPercent = 0,
-                    status = DownloadStatus.DOWNLOADING
+                    status = DownloadStatus.DOWNLOADING,
+                    isBuiltInEngine = false,
+                    downloadEngine = DownloadEngine.WEBSITE,
+                    sourceUrl = trackSourceUrl
                 )
             )
         }
@@ -620,6 +690,11 @@ class DownloadCaptureManager(context: Context) {
         val domain = AppDiagnosticsLog.safeDomain(safeUrlString)
 
         val job = scope.launch {
+            DownloadDiagnosticsLogger.logStart(
+                engine = DownloadEngine.WEBSITE,
+                url = trackSourceUrl,
+                mode = if (allowInPageFallback) "website-native" else "website-direct"
+            )
             AppDiagnosticsLog.log(
                 DiagCategory.DOWNLOAD,
                 "native fetch start domain=$domain scheme=${initialUrl.scheme} fallback=$allowInPageFallback"
@@ -686,7 +761,10 @@ class DownloadCaptureManager(context: Context) {
                                 id = taskId,
                                 fileName = guessedName,
                                 progressPercent = 0,
-                                status = DownloadStatus.DOWNLOADING
+                                status = DownloadStatus.DOWNLOADING,
+                                isBuiltInEngine = false,
+                                downloadEngine = DownloadEngine.WEBSITE,
+                                sourceUrl = trackSourceUrl
                             )
                         )
                     }
@@ -733,12 +811,18 @@ class DownloadCaptureManager(context: Context) {
                     }
 
                     _activePhase.value = DownloadPipelinePhase.DONE
+                    DownloadDiagnosticsLogger.logFinish(DownloadEngine.WEBSITE, trackSourceUrl)
                     updateTask(taskId) {
                         it.copy(
                             fileName = finalName,
                             progressPercent = 100,
                             status = DownloadStatus.SAVED,
-                            savedUri = savedUri
+                            savedUri = savedUri,
+                            downloadEngine = DownloadEngine.WEBSITE,
+                            sourceUrl = trackSourceUrl,
+                            errorMessage = null,
+                            errorReason = null,
+                            rawErrorDetails = null
                         )
                     }
                     _completedEvents.tryEmit(
@@ -751,6 +835,8 @@ class DownloadCaptureManager(context: Context) {
                     )
                 }
             }.onFailure { err ->
+                val rawErr = DownloadEnginePolicy.extractRawErrorText(err)
+                val mappedReason = DownloadErrorClassifier.classifyWebsiteError(rawErr, err)
                 val reason = "${err.javaClass.simpleName}: ${err.message.orEmpty().take(90)}"
                 AppDiagnosticsLog.log(
                     DiagCategory.DOWNLOAD,
@@ -775,15 +861,21 @@ class DownloadCaptureManager(context: Context) {
                     )
                 } else if (isExplicitDownload) {
                     _activePhase.value = DownloadPipelinePhase.IDLE
-                    val friendlyError = when (err) {
-                        is UnknownHostException, is ConnectException -> "No internet connection"
-                        is SocketTimeoutException -> "Download timed out"
-                        else -> err.localizedMessage ?: "Download failed"
-                    }
+                    DownloadDiagnosticsLogger.logError(
+                        engine = DownloadEngine.WEBSITE,
+                        url = trackSourceUrl,
+                        reason = mappedReason,
+                        rawError = rawErr,
+                        context = appContext
+                    )
                     updateTask(taskId) {
                         it.copy(
                             status = DownloadStatus.FAILED,
-                            errorMessage = friendlyError
+                            errorMessage = mappedReason.label,
+                            errorReason = mappedReason.label,
+                            rawErrorDetails = rawErr,
+                            downloadEngine = DownloadEngine.WEBSITE,
+                            sourceUrl = trackSourceUrl
                         )
                     }
                 }
@@ -887,7 +979,8 @@ class DownloadCaptureManager(context: Context) {
         base64Payload: String,
         suggestedName: String?,
         mimeType: String?,
-        youtubeVideoId: String? = null
+        youtubeVideoId: String? = null,
+        sourceUrl: String? = null
     ) {
         val taskId = UUID.randomUUID().toString()
         val finalName = DownloadSecurity.sanitizeFileName(
@@ -899,7 +992,10 @@ class DownloadCaptureManager(context: Context) {
                 id = taskId,
                 fileName = finalName,
                 progressPercent = 25,
-                status = DownloadStatus.DOWNLOADING
+                status = DownloadStatus.DOWNLOADING,
+                isBuiltInEngine = false,
+                downloadEngine = DownloadEngine.WEBSITE,
+                sourceUrl = sourceUrl
             )
         )
 
@@ -937,11 +1033,16 @@ class DownloadCaptureManager(context: Context) {
                     AlbumArtCache.cacheCoverFromYoutubeId(appContext, savedUri, youtubeVideoId)
                 }
                 _activePhase.value = DownloadPipelinePhase.DONE
+                DownloadDiagnosticsLogger.logFinish(DownloadEngine.WEBSITE, sourceUrl)
                 updateTask(taskId) {
                     it.copy(
                         progressPercent = 100,
                         status = DownloadStatus.SAVED,
-                        savedUri = savedUri
+                        savedUri = savedUri,
+                        downloadEngine = DownloadEngine.WEBSITE,
+                        errorMessage = null,
+                        errorReason = null,
+                        rawErrorDetails = null
                     )
                 }
                 _completedEvents.tryEmit(
@@ -954,10 +1055,23 @@ class DownloadCaptureManager(context: Context) {
                 )
             }.onFailure { err ->
                 _activePhase.value = DownloadPipelinePhase.IDLE
+                val rawErr = DownloadEnginePolicy.extractRawErrorText(err)
+                val mappedReason = DownloadErrorClassifier.classifyWebsiteError(rawErr, err)
+                DownloadDiagnosticsLogger.logError(
+                    engine = DownloadEngine.WEBSITE,
+                    url = sourceUrl,
+                    reason = mappedReason,
+                    rawError = rawErr,
+                    context = appContext
+                )
                 updateTask(taskId) {
                     it.copy(
                         status = DownloadStatus.FAILED,
-                        errorMessage = err.localizedMessage ?: "Failed to save audio blob"
+                        errorMessage = mappedReason.label,
+                        errorReason = mappedReason.label,
+                        rawErrorDetails = rawErr,
+                        downloadEngine = DownloadEngine.WEBSITE,
+                        sourceUrl = sourceUrl
                     )
                 }
             }
@@ -972,7 +1086,8 @@ class DownloadCaptureManager(context: Context) {
         suggestedName: String?,
         mimeType: String?,
         expectedTotalBytes: Long,
-        youtubeVideoId: String? = null
+        youtubeVideoId: String? = null,
+        sourceUrl: String? = null
     ): String {
         val taskId = UUID.randomUUID().toString()
         val finalName = DownloadSecurity.sanitizeFileName(
@@ -986,9 +1101,14 @@ class DownloadCaptureManager(context: Context) {
                 expectedTotalBytes = expectedTotalBytes
             )
         } catch (t: Throwable) {
-            AppDiagnosticsLog.log(
-                DiagCategory.DOWNLOAD,
-                "blob session init failed err=${t.javaClass.simpleName}: ${t.message.orEmpty().take(80)}"
+            val rawErr = DownloadEnginePolicy.extractRawErrorText(t)
+            val mappedReason = DownloadErrorClassifier.classifyWebsiteError(rawErr, t)
+            DownloadDiagnosticsLogger.logError(
+                engine = DownloadEngine.WEBSITE,
+                url = sourceUrl,
+                reason = mappedReason,
+                rawError = rawErr,
+                context = appContext
             )
             upsertTask(
                 DownloadTask(
@@ -996,7 +1116,12 @@ class DownloadCaptureManager(context: Context) {
                     fileName = finalName,
                     progressPercent = 0,
                     status = DownloadStatus.FAILED,
-                    errorMessage = t.localizedMessage ?: "Could not start download"
+                    errorMessage = mappedReason.label,
+                    isBuiltInEngine = false,
+                    downloadEngine = DownloadEngine.WEBSITE,
+                    sourceUrl = sourceUrl,
+                    errorReason = mappedReason.label,
+                    rawErrorDetails = rawErr
                 )
             )
             throw t
@@ -1007,6 +1132,7 @@ class DownloadCaptureManager(context: Context) {
             mimeType = mimeType,
             expectedTotalBytes = expectedTotalBytes,
             youtubeVideoId = youtubeVideoId,
+            sourceUrl = sourceUrl,
             writer = writer
         )
         _activePhase.value = DownloadPipelinePhase.DOWNLOADING
@@ -1015,7 +1141,10 @@ class DownloadCaptureManager(context: Context) {
                 id = taskId,
                 fileName = finalName,
                 progressPercent = 0,
-                status = DownloadStatus.DOWNLOADING
+                status = DownloadStatus.DOWNLOADING,
+                isBuiltInEngine = false,
+                downloadEngine = DownloadEngine.WEBSITE,
+                sourceUrl = sourceUrl
             )
         )
         return taskId
@@ -1036,14 +1165,23 @@ class DownloadCaptureManager(context: Context) {
                 activeBlobSessions.remove(sessionId)
                 session.writer.abortAndDelete()
                 _activePhase.value = DownloadPipelinePhase.IDLE
-                AppDiagnosticsLog.log(
-                    DiagCategory.DOWNLOAD,
-                    "blob chunk error err=${t.javaClass.simpleName}: ${t.message.orEmpty().take(80)}"
+                val rawErr = DownloadEnginePolicy.extractRawErrorText(t)
+                val mappedReason = DownloadErrorClassifier.classifyWebsiteError(rawErr, t)
+                DownloadDiagnosticsLogger.logError(
+                    engine = DownloadEngine.WEBSITE,
+                    url = session.sourceUrl,
+                    reason = mappedReason,
+                    rawError = rawErr,
+                    context = appContext
                 )
                 updateTask(sessionId) {
                     it.copy(
                         status = DownloadStatus.FAILED,
-                        errorMessage = t.localizedMessage ?: "Failed to read audio chunk"
+                        errorMessage = mappedReason.label,
+                        errorReason = mappedReason.label,
+                        rawErrorDetails = rawErr,
+                        downloadEngine = DownloadEngine.WEBSITE,
+                        sourceUrl = session.sourceUrl
                     )
                 }
                 throw t
@@ -1089,12 +1227,17 @@ class DownloadCaptureManager(context: Context) {
                     AlbumArtCache.cacheCoverFromYoutubeId(appContext, savedUri, session.youtubeVideoId)
                 }
                 _activePhase.value = DownloadPipelinePhase.DONE
+                DownloadDiagnosticsLogger.logFinish(DownloadEngine.WEBSITE, session.sourceUrl)
                 updateTask(sessionId) {
                     it.copy(
                         fileName = resolvedName,
                         progressPercent = 100,
                         status = DownloadStatus.SAVED,
-                        savedUri = savedUri
+                        savedUri = savedUri,
+                        downloadEngine = DownloadEngine.WEBSITE,
+                        errorMessage = null,
+                        errorReason = null,
+                        rawErrorDetails = null
                     )
                 }
                 _completedEvents.tryEmit(
@@ -1108,14 +1251,23 @@ class DownloadCaptureManager(context: Context) {
             }.onFailure { err ->
                 session.writer.abortAndDelete()
                 _activePhase.value = DownloadPipelinePhase.IDLE
-                AppDiagnosticsLog.log(
-                    DiagCategory.DOWNLOAD,
-                    "MediaStore save failed source=blob err=${err.javaClass.simpleName}: ${err.message.orEmpty().take(80)}"
+                val rawErr = DownloadEnginePolicy.extractRawErrorText(err)
+                val mappedReason = DownloadErrorClassifier.classifyWebsiteError(rawErr, err)
+                DownloadDiagnosticsLogger.logError(
+                    engine = DownloadEngine.WEBSITE,
+                    url = session.sourceUrl,
+                    reason = mappedReason,
+                    rawError = rawErr,
+                    context = appContext
                 )
                 updateTask(sessionId) {
                     it.copy(
                         status = DownloadStatus.FAILED,
-                        errorMessage = err.localizedMessage ?: "Failed to save audio blob"
+                        errorMessage = mappedReason.label,
+                        errorReason = mappedReason.label,
+                        rawErrorDetails = rawErr,
+                        downloadEngine = DownloadEngine.WEBSITE,
+                        sourceUrl = session.sourceUrl
                     )
                 }
             }
@@ -1126,11 +1278,22 @@ class DownloadCaptureManager(context: Context) {
         val session = activeBlobSessions.remove(sessionId)
         session?.writer?.abortAndDelete()
         _activePhase.value = DownloadPipelinePhase.IDLE
-        AppDiagnosticsLog.log(DiagCategory.DOWNLOAD, "blob failed msg=${errorMessage.take(80)}")
+        val mappedReason = DownloadErrorClassifier.classifyWebsiteError(errorMessage)
+        DownloadDiagnosticsLogger.logError(
+            engine = DownloadEngine.WEBSITE,
+            url = session?.sourceUrl,
+            reason = mappedReason,
+            rawError = errorMessage,
+            context = appContext
+        )
         updateTask(sessionId) {
             it.copy(
                 status = DownloadStatus.FAILED,
-                errorMessage = errorMessage
+                errorMessage = mappedReason.label,
+                errorReason = mappedReason.label,
+                rawErrorDetails = errorMessage,
+                downloadEngine = DownloadEngine.WEBSITE,
+                sourceUrl = session?.sourceUrl ?: it.sourceUrl
             )
         }
     }
@@ -1138,6 +1301,7 @@ class DownloadCaptureManager(context: Context) {
     fun cancelActiveDownloadsAndCleanupTemp(errorMessage: String = STALL_ERROR_MESSAGE) {
         AppDiagnosticsLog.log(DiagCategory.DOWNLOAD, "stall/cancel cleanup reason=${errorMessage.take(80)}")
         _activePhase.value = DownloadPipelinePhase.IDLE
+        val mappedReason = DownloadErrorClassifier.classifyWebsiteError(errorMessage)
         val blobIds = activeBlobSessions.keys.toList()
         blobIds.forEach { id ->
             activeBlobSessions.remove(id)?.writer?.abortAndDelete()
@@ -1148,8 +1312,14 @@ class DownloadCaptureManager(context: Context) {
         }
         _tasks.update { list ->
             list.map { task ->
-                if (task.status == DownloadStatus.DOWNLOADING) {
-                    task.copy(status = DownloadStatus.FAILED, errorMessage = errorMessage)
+                if (task.status == DownloadStatus.DOWNLOADING && !task.isBuiltInEngine) {
+                    task.copy(
+                        status = DownloadStatus.FAILED,
+                        errorMessage = mappedReason.label,
+                        errorReason = mappedReason.label,
+                        rawErrorDetails = errorMessage,
+                        downloadEngine = DownloadEngine.WEBSITE
+                    )
                 } else {
                     task
                 }
@@ -1158,7 +1328,7 @@ class DownloadCaptureManager(context: Context) {
         val tempDir = File(appContext.cacheDir, "dl_tmp")
         if (tempDir.exists() && tempDir.isDirectory) {
             tempDir.listFiles()?.forEach { file ->
-                if (file.name.endsWith(".tmp") || file.name.endsWith(".part")) {
+                if (file.isFile && (file.name.endsWith(".tmp") || file.name.endsWith(".part"))) {
                     runCatching { file.delete() }
                 }
             }
@@ -1300,6 +1470,123 @@ class DownloadCaptureManager(context: Context) {
                 runCatching { tempFile.delete() }
             }
         }
+    }
+
+    /**
+     * Inserts or replaces a task owned by the built-in download engine.
+     */
+    fun upsertEngineTask(task: DownloadTask) {
+        _tasks.update { list ->
+            val exists = list.any { it.id == task.id }
+            if (exists) list.map { if (it.id == task.id) task else it } else listOf(task) + list
+        }
+    }
+
+    /**
+     * Updates an existing built-in engine task in place.
+     */
+    fun updateEngineTask(id: String, transform: (DownloadTask) -> DownloadTask) {
+        updateTask(id, transform)
+    }
+
+    /**
+     * Validates a local audio file produced by the built-in engine through [DownloadSecurity],
+     * parses title/artist with [TrackMetadataParser] via [resolveSaveMetadata], commits it to
+     * `Music/Encorde` via MediaStore, caches cover art, and emits the shared completion event
+     * (library refresh, play counts, history, snackbar).
+     */
+    suspend fun importVerifiedLocalAudioFile(
+        taskId: String,
+        sourceFile: File,
+        candidateTitle: String?,
+        sourceUrl: String,
+        thumbnailUrl: String? = null,
+        youtubeVideoId: String? = null
+    ): String = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        if (!sourceFile.exists() || !sourceFile.isFile) {
+            throw IOException("Downloaded audio file is missing")
+        }
+        val fileLen = sourceFile.length()
+        if (fileLen <= 0L) {
+            throw IOException("Downloaded audio file was empty")
+        }
+        if (fileLen > MAX_DOWNLOAD_BYTES) {
+            throw IOException("Audio file exceeds maximum supported size (300 MB)")
+        }
+
+        val header = ByteArray(64)
+        val headerRead = FileInputStream(sourceFile).use { input ->
+            input.read(header)
+        }
+        if (headerRead <= 0) {
+            throw IOException("Downloaded audio file was empty")
+        }
+        val detected = DownloadSecurity.sniffAudioFormat(header, headerRead)
+            ?: throw IOException("Downloaded content is not valid audio")
+
+        AppDiagnosticsLog.log(
+            DiagCategory.DOWNLOAD,
+            "engine audio check ok domain=${AppDiagnosticsLog.safeDomain(sourceUrl)} format=${detected.ext} bytes=$fileLen"
+        )
+
+        val resolvedMeta = resolveSaveMetadata(
+            candidateTitle = candidateTitle,
+            fallbackName = sourceFile.name,
+            ext = detected.ext,
+            mimeType = detected.mime
+        )
+        val finalName = resolvedMeta.fileName
+        updateTask(taskId) {
+            it.copy(
+                fileName = finalName,
+                progressPercent = 98,
+                statusDetail = "Saving to Music/Encorde…"
+            )
+        }
+
+        val savedUri = commitTempFileToMusicMediaStore(
+            tempFile = sourceFile,
+            fileName = finalName,
+            mediaTitle = resolvedMeta.mediaTitle,
+            mediaArtist = resolvedMeta.mediaArtist,
+            mimeType = detected.mime,
+            onProgress = { pct ->
+                updateTask(taskId) { it.copy(progressPercent = pct.coerceAtLeast(98)) }
+            }
+        )
+
+        AppDiagnosticsLog.log(
+            DiagCategory.DOWNLOAD,
+            "engine MediaStore save ok domain=${AppDiagnosticsLog.safeDomain(sourceUrl)} bytes=$fileLen"
+        )
+
+        var coverCached: String? = null
+        if (!thumbnailUrl.isNullOrBlank() && DownloadSecurity.isSafeHttpUrl(thumbnailUrl)) {
+            coverCached = AlbumArtCache.cacheCoverFromUrl(appContext, savedUri, thumbnailUrl)
+        }
+        if (coverCached == null && !youtubeVideoId.isNullOrBlank()) {
+            AlbumArtCache.cacheCoverFromYoutubeId(appContext, savedUri, youtubeVideoId)
+        }
+
+        updateTask(taskId) {
+            it.copy(
+                fileName = finalName,
+                progressPercent = 100,
+                status = DownloadStatus.SAVED,
+                savedUri = savedUri,
+                statusDetail = null,
+                errorMessage = null
+            )
+        }
+        _completedEvents.tryEmit(
+            DownloadCompletedEvent(
+                id = taskId,
+                fileName = finalName,
+                savedUri = savedUri,
+                sourceUrl = sourceUrl
+            )
+        )
+        savedUri
     }
 
     private fun upsertTask(task: DownloadTask) {

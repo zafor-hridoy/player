@@ -141,6 +141,7 @@ import com.example.data.model.AudioTrack
 import com.example.data.model.AutoPlaylistKind
 import com.example.data.model.canonicalContentUri
 import com.example.diagnostics.JankStatsTracker
+import com.example.downloader.EngineDownloadService
 import com.example.playback.PlaybackService
 import com.example.ui.AppDestination
 import com.example.ui.LibraryTab
@@ -195,6 +196,8 @@ import kotlin.math.hypot
 class MainActivity : ComponentActivity() {
 
     private val openNowPlayingFromNotif = MutableStateFlow(false)
+    private val openDownloadsFromNotif = MutableStateFlow(false)
+    private val pendingSharedLink = MutableStateFlow<String?>(null)
     private val jankStatsTracker = JankStatsTracker()
     @Volatile
     private var libraryReady: Boolean = false
@@ -245,19 +248,23 @@ class MainActivity : ComponentActivity() {
         }
 
         enableEdgeToEdge()
-        if (intent?.getBooleanExtra(PlaybackService.EXTRA_OPEN_NOW_PLAYING, false) == true) {
-            openNowPlayingFromNotif.value = true
-        }
+        handleIncomingIntent(intent)
         setContent {
             val viewModel: MainViewModel = viewModel()
             val prefs by viewModel.preferences.collectAsStateWithLifecycle()
             val openNowPlayingRequest by openNowPlayingFromNotif.collectAsStateWithLifecycle()
+            val openDownloadsRequest by openDownloadsFromNotif.collectAsStateWithLifecycle()
+            val sharedLinkText by pendingSharedLink.collectAsStateWithLifecycle()
 
             PulseWaveTheme(themeMode = prefs.themeMode) {
                 PulseWaveRoot(
                     viewModel = viewModel,
                     openNowPlayingRequest = openNowPlayingRequest,
                     onConsumeOpenNowPlayingRequest = { openNowPlayingFromNotif.value = false },
+                    openDownloadsRequest = openDownloadsRequest,
+                    onConsumeOpenDownloadsRequest = { openDownloadsFromNotif.value = false },
+                    sharedLinkText = sharedLinkText,
+                    onConsumeSharedLink = { pendingSharedLink.value = null },
                     onLibraryReady = { libraryReady = true },
                     onScreenChanged = jankStatsTracker::setScreen
                 )
@@ -279,8 +286,24 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (intent.getBooleanExtra(PlaybackService.EXTRA_OPEN_NOW_PLAYING, false)) {
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(incoming: Intent?) {
+        if (incoming == null) return
+        if (incoming.getBooleanExtra(PlaybackService.EXTRA_OPEN_NOW_PLAYING, false)) {
             openNowPlayingFromNotif.value = true
+        }
+        if (incoming.getBooleanExtra(EngineDownloadService.EXTRA_OPEN_DOWNLOADS, false)) {
+            openDownloadsFromNotif.value = true
+        }
+        if (incoming.action == Intent.ACTION_SEND &&
+            (incoming.type == null || incoming.type?.startsWith("text/", ignoreCase = true) == true)
+        ) {
+            val sharedText = incoming.getStringExtra(Intent.EXTRA_TEXT)
+                ?: incoming.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()
+                ?: ""
+            pendingSharedLink.value = sharedText
         }
     }
 }
@@ -303,6 +326,10 @@ private fun PulseWaveRoot(
     viewModel: MainViewModel,
     openNowPlayingRequest: Boolean,
     onConsumeOpenNowPlayingRequest: () -> Unit,
+    openDownloadsRequest: Boolean = false,
+    onConsumeOpenDownloadsRequest: () -> Unit = {},
+    sharedLinkText: String? = null,
+    onConsumeSharedLink: () -> Unit = {},
     onLibraryReady: () -> Unit = {},
     onScreenChanged: (String) -> Unit = {}
 ) {
@@ -499,6 +526,31 @@ private fun PulseWaveRoot(
             isNowPlayingExpanded = true
             onLibraryReady()
             onConsumeOpenNowPlayingRequest()
+        }
+    }
+
+    // Open Downloads directly when user taps the ongoing download notification
+    LaunchedEffect(openDownloadsRequest) {
+        if (openDownloadsRequest) {
+            isSettingsOpen = false
+            isRecentlyDeletedOpen = false
+            isNowPlayingExpanded = false
+            viewModel.clearRequestedArtist()
+            viewModel.navigateTo(AppDestination.PORTAL_DOWNLOADER)
+            onLibraryReady()
+            onConsumeOpenDownloadsRequest()
+        }
+    }
+
+    // Route "Share -> Encorde" links straight to the Downloads screen
+    LaunchedEffect(sharedLinkText) {
+        if (sharedLinkText != null) {
+            isSettingsOpen = false
+            isRecentlyDeletedOpen = false
+            isNowPlayingExpanded = false
+            viewModel.clearRequestedArtist()
+            viewModel.navigateTo(AppDestination.PORTAL_DOWNLOADER)
+            onLibraryReady()
         }
     }
 
@@ -1295,6 +1347,10 @@ private fun PulseWaveRoot(
                                     downloadManager = viewModel.downloadManager,
                                     downloadTasks = downloadTasks,
                                     hasMiniPlayer = hasMiniPlayer,
+                                    downloadEngineChoice = prefs.downloadEngineChoice,
+                                    onSelectDownloadEngineChoice = viewModel::setDownloadEngineChoice,
+                                    sharedLinkText = sharedLinkText,
+                                    onConsumeSharedLink = onConsumeSharedLink,
                                     onBack = { viewModel.navigateTo(AppDestination.LIBRARY) },
                                     onPlayDownloadedUri = { savedUri, fileName ->
                                         viewModel.playSavedDownloadUri(savedUri, fileName)
@@ -1449,11 +1505,15 @@ private fun PulseWaveRoot(
                             alpha = 1f - (settingsBackProgress * 0.25f)
                         }
                 ) {
+                    val isEngineUpdating by viewModel.isEngineUpdating.collectAsStateWithLifecycle()
+                    val engineUpdateMessage by viewModel.engineUpdateMessage.collectAsStateWithLifecycle()
                     SettingsScreen(
                         preferences = prefs,
                         discoveredFolders = libraryState.discoveredFolders,
                         hiddenTracks = hiddenTracks,
                         hasMiniPlayer = hasMiniPlayer,
+                        isEngineUpdating = isEngineUpdating,
+                        engineUpdateMessage = engineUpdateMessage,
                         onBack = { isSettingsOpen = false },
                         onCrossfadeChange = viewModel::setCrossfadeSeconds,
                         onEvenOutVolumeChange = viewModel::setEvenOutVolume,
@@ -1469,7 +1529,10 @@ private fun PulseWaveRoot(
                         onOpenRecentlyDeleted = { viewModel.openRecentlyDeleted() },
                         onRescanLibrary = {
                             viewModel.refreshLibrary(forceLibraryUpdatedMessage = true)
-                        }
+                        },
+                        onUpdateEngineNow = viewModel::triggerManualEngineUpdate,
+                        onAutoUpdateEngineChange = viewModel::setAutoUpdateEngine,
+                        onDownloadEngineChoiceChange = viewModel::setDownloadEngineChoice
                     )
                 }
             }

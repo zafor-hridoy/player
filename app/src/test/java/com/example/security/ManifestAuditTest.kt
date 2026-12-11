@@ -73,12 +73,14 @@ class ManifestAuditTest {
 
         val expectedPermissions = mapOf(
             "android.permission.INTERNET" to null,
+            "android.permission.ACCESS_NETWORK_STATE" to null,
             "android.permission.READ_MEDIA_AUDIO" to null,
             "android.permission.READ_EXTERNAL_STORAGE" to "32",
             "android.permission.WRITE_EXTERNAL_STORAGE" to "28",
             "android.permission.POST_NOTIFICATIONS" to null,
             "android.permission.FOREGROUND_SERVICE" to null,
             "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" to null,
+            "android.permission.FOREGROUND_SERVICE_SPECIAL_USE" to null,
             "android.permission.WAKE_LOCK" to null
         )
 

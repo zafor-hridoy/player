@@ -81,77 +81,96 @@ jobs:
       - name: Build Encorde benchmark APK
         run: gradle :app:assembleBenchmark --stacktrace --no-daemon
 
-      - name: Verify Encorde APK
+      - name: Verify Encorde APKs
         run: |
           set -euo pipefail
-          EXPECTED_APK="app/build/outputs/apk/benchmark/app-benchmark.apk"
-          if [[ ! -e "$EXPECTED_APK" ]]; then
-            echo "::error::Expected APK not found at $EXPECTED_APK"
-            if [[ -d "app/build/outputs/apk" ]]; then
-              echo "Files found inside app/build/outputs/apk:"
-              find "app/build/outputs/apk" -type f -print || true
-            else
-              echo "Directory app/build/outputs/apk does not exist."
+          ARM64_APK="app/build/outputs/apk/benchmark/app-arm64-v8a-benchmark.apk"
+          ARMV7_APK="app/build/outputs/apk/benchmark/app-armeabi-v7a-benchmark.apk"
+          for EXPECTED_APK in "$ARM64_APK" "$ARMV7_APK"; do
+            if [[ ! -e "$EXPECTED_APK" ]]; then
+              echo "::error::Expected APK not found at $EXPECTED_APK"
+              if [[ -d "app/build/outputs/apk" ]]; then
+                echo "Files found inside app/build/outputs/apk:"
+                find "app/build/outputs/apk" -type f -print || true
+              else
+                echo "Directory app/build/outputs/apk does not exist."
+              fi
+              exit 1
             fi
-            exit 1
-          fi
-          if [[ ! -f "$EXPECTED_APK" ]]; then
-            echo "::error::$EXPECTED_APK exists but is not a regular file."
-            exit 1
-          fi
-          if [[ ! -s "$EXPECTED_APK" ]]; then
-            echo "::error::$EXPECTED_APK is empty."
-            exit 1
-          fi
-          if [[ "$EXPECTED_APK" != *.apk ]]; then
-            echo "::error::$EXPECTED_APK does not have the .apk extension."
-            exit 1
-          fi
-          echo "Verified APK at $EXPECTED_APK ($(wc -c < "$EXPECTED_APK") bytes)."
+            if [[ ! -f "$EXPECTED_APK" ]]; then
+              echo "::error::$EXPECTED_APK exists but is not a regular file."
+              exit 1
+            fi
+            if [[ ! -s "$EXPECTED_APK" ]]; then
+              echo "::error::$EXPECTED_APK is empty."
+              exit 1
+            fi
+            if [[ "$EXPECTED_APK" != *.apk ]]; then
+              echo "::error::$EXPECTED_APK does not have the .apk extension."
+              exit 1
+            fi
+            echo "Verified APK at $EXPECTED_APK ($(wc -c < "$EXPECTED_APK") bytes)."
+          done
 
       - name: Upload Encorde APK artifact
         id: upload_artifact
         uses: actions/upload-artifact@v4
         with:
           name: Encorde-apk
-          path: app/build/outputs/apk/benchmark/app-benchmark.apk
+          path: |
+            app/build/outputs/apk/benchmark/app-arm64-v8a-benchmark.apk
+            app/build/outputs/apk/benchmark/app-armeabi-v7a-benchmark.apk
           if-no-files-found: error
 
-      - name: Prepare Encorde release asset
+      - name: Prepare Encorde release assets
         id: prepare_asset
         run: |
           set -euo pipefail
-          SOURCE_APK="app/build/outputs/apk/benchmark/app-benchmark.apk"
-          if [[ ! -f "$SOURCE_APK" || ! -s "$SOURCE_APK" || "$SOURCE_APK" != *.apk ]]; then
-            echo "::error::Verified APK is missing or invalid at $SOURCE_APK"
-            exit 1
-          fi
+          ARM64_SOURCE="app/build/outputs/apk/benchmark/app-arm64-v8a-benchmark.apk"
+          ARMV7_SOURCE="app/build/outputs/apk/benchmark/app-armeabi-v7a-benchmark.apk"
+          for SOURCE_APK in "$ARM64_SOURCE" "$ARMV7_SOURCE"; do
+            if [[ ! -f "$SOURCE_APK" || ! -s "$SOURCE_APK" || "$SOURCE_APK" != *.apk ]]; then
+              echo "::error::Verified APK is missing or invalid at $SOURCE_APK"
+              exit 1
+            fi
+          done
           ASSET_DIR="$(mktemp -d "${RUNNER_TEMP}/encorde-release-XXXXXX")"
-          ASSET_FILENAME="Encorde-build-${GITHUB_RUN_NUMBER}.apk"
-          ASSET_PATH="${ASSET_DIR}/${ASSET_FILENAME}"
-          cp -- "$SOURCE_APK" "$ASSET_PATH"
-          if [[ ! -f "$ASSET_PATH" || ! -s "$ASSET_PATH" || "$ASSET_PATH" != *.apk ]]; then
-            echo "::error::Failed to prepare valid APK release asset at $ASSET_PATH"
-            exit 1
-          fi
-          echo "asset_path=$ASSET_PATH" >> "$GITHUB_OUTPUT"
-          echo "asset_filename=$ASSET_FILENAME" >> "$GITHUB_OUTPUT"
-          echo "Prepared release asset: $ASSET_FILENAME"
+          ARM64_ASSET_FILENAME="Encorde-build-${GITHUB_RUN_NUMBER}.apk"
+          ARMV7_ASSET_FILENAME="Encorde-build-${GITHUB_RUN_NUMBER}-armv7.apk"
+          ARM64_ASSET_PATH="${ASSET_DIR}/${ARM64_ASSET_FILENAME}"
+          ARMV7_ASSET_PATH="${ASSET_DIR}/${ARMV7_ASSET_FILENAME}"
+          cp -- "$ARM64_SOURCE" "$ARM64_ASSET_PATH"
+          cp -- "$ARMV7_SOURCE" "$ARMV7_ASSET_PATH"
+          for ASSET_PATH in "$ARM64_ASSET_PATH" "$ARMV7_ASSET_PATH"; do
+            if [[ ! -f "$ASSET_PATH" || ! -s "$ASSET_PATH" || "$ASSET_PATH" != *.apk ]]; then
+              echo "::error::Failed to prepare valid APK release asset at $ASSET_PATH"
+              exit 1
+            fi
+          done
+          echo "arm64_asset_path=$ARM64_ASSET_PATH" >> "$GITHUB_OUTPUT"
+          echo "arm64_asset_filename=$ARM64_ASSET_FILENAME" >> "$GITHUB_OUTPUT"
+          echo "armv7_asset_path=$ARMV7_ASSET_PATH" >> "$GITHUB_OUTPUT"
+          echo "armv7_asset_filename=$ARMV7_ASSET_FILENAME" >> "$GITHUB_OUTPUT"
+          echo "Prepared release assets: $ARM64_ASSET_FILENAME, $ARMV7_ASSET_FILENAME"
 
       - name: Publish Encorde to GitHub Releases
         id: release
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-          ASSET_PATH: ${{ steps.prepare_asset.outputs.asset_path }}
-          ASSET_FILENAME: ${{ steps.prepare_asset.outputs.asset_filename }}
+          ARM64_ASSET_PATH: ${{ steps.prepare_asset.outputs.arm64_asset_path }}
+          ARM64_ASSET_FILENAME: ${{ steps.prepare_asset.outputs.arm64_asset_filename }}
+          ARMV7_ASSET_PATH: ${{ steps.prepare_asset.outputs.armv7_asset_path }}
+          ARMV7_ASSET_FILENAME: ${{ steps.prepare_asset.outputs.armv7_asset_filename }}
         run: |
           set -euo pipefail
           gh --version
-          if [[ -z "${ASSET_PATH:-}" || ! -f "$ASSET_PATH" || ! -s "$ASSET_PATH" || "$ASSET_PATH" != *.apk ]]; then
-            echo "::warning::Prepared release asset is missing, empty, or not a .apk file."
-            exit 1
-          fi
+          for ASSET_PATH in "${ARM64_ASSET_PATH:-}" "${ARMV7_ASSET_PATH:-}"; do
+            if [[ -z "$ASSET_PATH" || ! -f "$ASSET_PATH" || ! -s "$ASSET_PATH" || "$ASSET_PATH" != *.apk ]]; then
+              echo "::warning::Prepared release asset is missing, empty, or not a .apk file."
+              exit 1
+            fi
+          done
           RELEASE_TAG="encorde-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
           RELEASE_TITLE="Encorde · Build #${GITHUB_RUN_NUMBER}"
           NOTES_FILE="$(mktemp "${RUNNER_TEMP}/encorde-release-notes-XXXXXX.md")"
@@ -164,7 +183,9 @@ jobs:
           EOF
           echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
           echo "release_title=$RELEASE_TITLE" >> "$GITHUB_OUTPUT"
-          gh release create "$RELEASE_TAG" "${ASSET_PATH}#${ASSET_FILENAME}" \
+          gh release create "$RELEASE_TAG" \
+            "${ARM64_ASSET_PATH}#${ARM64_ASSET_FILENAME}" \
+            "${ARMV7_ASSET_PATH}#${ARMV7_ASSET_FILENAME}" \
             --title "$RELEASE_TITLE" \
             --notes-file "$NOTES_FILE" \
             --target "$GITHUB_SHA" \
@@ -176,7 +197,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           UPLOAD_OUTCOME: ${{ steps.upload_artifact.outcome }}
           RELEASE_OUTCOME: ${{ steps.release.outcome }}
-          ASSET_FILENAME: ${{ steps.prepare_asset.outputs.asset_filename }}
         run: |
           set -euo pipefail
           RELEASE_TAG="encorde-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
@@ -184,18 +204,18 @@ jobs:
             RELEASE_URL="$(gh release view "$RELEASE_TAG" --json url --jq '.url')"
             CONFIRMED_TAG="$(gh release view "$RELEASE_TAG" --json tagName --jq '.tagName')"
             CONFIRMED_TITLE="$(gh release view "$RELEASE_TAG" --json name --jq '.name')"
-            CONFIRMED_ASSET="$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[0].name')"
+            CONFIRMED_ASSETS="$(gh release view "$RELEASE_TAG" --json assets --jq '[.assets[].name] | join(", ")')"
             echo "GitHub Release published successfully."
             echo "Tag: $CONFIRMED_TAG"
             echo "Title: $CONFIRMED_TITLE"
             echo "Release URL: $RELEASE_URL"
-            echo "APK filename: $CONFIRMED_ASSET"
+            echo "APK filenames: $CONFIRMED_ASSETS"
             {
               echo "## Encorde Build & Release Summary"
               echo "- **Tag:** \`${CONFIRMED_TAG}\`"
               echo "- **Title:** ${CONFIRMED_TITLE}"
               echo "- **Release URL:** ${RELEASE_URL}"
-              echo "- **APK filename:** \`${CONFIRMED_ASSET}\`"
+              echo "- **APK filenames:** \`${CONFIRMED_ASSETS}\`"
               echo ""
               echo "Download Encorde from the release Assets section. The Actions artifact Encorde-apk is also available as a backup."
             } >> "$GITHUB_STEP_SUMMARY"

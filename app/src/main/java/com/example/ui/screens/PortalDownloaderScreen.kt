@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import android.annotation.SuppressLint
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.os.Build
@@ -56,6 +57,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Audiotrack
@@ -63,13 +68,16 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Downloading
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -107,22 +115,37 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.compose.AsyncImage
 import com.example.data.media.AlbumArtCache
 import com.example.data.model.DownloadStatus
 import com.example.data.model.DownloadTask
 import com.example.diagnostics.AppDiagnosticsLog
 import com.example.diagnostics.DiagCategory
+import com.example.downloader.BuiltInDownloadEngine
 import com.example.downloader.DownloadCaptureManager
+import com.example.downloader.DownloadDiagnosticsLogger
+import com.example.downloader.DownloadEngine
+import com.example.downloader.DownloadEngineChoice
+import com.example.downloader.DownloadEnginePolicy
+import com.example.downloader.DownloadErrorClassifier
+import com.example.downloader.DownloadErrorReason
 import com.example.downloader.DownloadPipelinePhase
 import com.example.downloader.DownloadSecurity
+import com.example.downloader.EngineDownloadService
+import com.example.downloader.EngineInitState
 import com.example.ui.components.PulseBadgeChip
 import com.example.ui.components.PulseSmallInfoLine
 import com.example.ui.theme.LocalReducedMotion
@@ -452,6 +475,10 @@ fun PortalDownloaderScreen(
     downloadManager: DownloadCaptureManager,
     downloadTasks: List<DownloadTask>,
     hasMiniPlayer: Boolean,
+    downloadEngineChoice: DownloadEngineChoice = DownloadEngineChoice.BUILT_IN,
+    onSelectDownloadEngineChoice: (DownloadEngineChoice) -> Unit = {},
+    sharedLinkText: String? = null,
+    onConsumeSharedLink: () -> Unit = {},
     onBack: () -> Unit,
     onPlayDownloadedUri: (savedUri: String, fileName: String) -> Unit
 ) {
@@ -460,6 +487,11 @@ fun PortalDownloaderScreen(
     val reducedMotion = LocalReducedMotion.current
     val haptic = LocalHapticFeedback.current
     val composeClipboard = LocalClipboardManager.current
+
+    val engineState by BuiltInDownloadEngine.state.collectAsStateWithLifecycle()
+    val pendingAutoFallback by downloadManager.pendingAutoWebsiteFallback.collectAsStateWithLifecycle()
+    var routedNotice by remember { mutableStateOf<String?>(null) }
+    var autoFallbackBannerVisible by remember { mutableStateOf(false) }
 
     var linkInput by remember { mutableStateOf("") }
     var isUrlFocused by remember { mutableStateOf(false) }
@@ -481,6 +513,76 @@ fun PortalDownloaderScreen(
     var blobBytesTransferred by remember { mutableStateOf(0L) }
     var siteCompletedAtMs by remember { mutableStateOf<Long?>(null) }
     val activeDownloadPhase by downloadManager.activePhase.collectAsStateWithLifecycle()
+
+    fun readClipboardText(): String {
+        val fromCompose = runCatching { composeClipboard.getText()?.text.orEmpty() }.getOrDefault("")
+        if (fromCompose.isNotBlank()) return fromCompose.trim()
+        val sysClip = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val clipData = sysClip?.primaryClip ?: return ""
+        if (clipData.itemCount <= 0) return ""
+        return runCatching {
+            clipData.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+        }.getOrDefault("")
+    }
+
+    fun copyToSystemClipboard(label: String, text: String) {
+        val sysClip = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        sysClip?.setPrimaryClip(ClipData.newPlainText(label, text))
+    }
+
+    fun recordWebsiteError(rawError: String, urlOverride: String? = null) {
+        val targetUrl = urlOverride ?: activeConversionUrl ?: linkInput.trim().ifBlank { null }
+        val mapped = DownloadErrorClassifier.classifyWebsiteError(rawError)
+        downloadManager.recordWebsiteFailureTask(
+            url = targetUrl,
+            title = extractedSongTitle,
+            rawError = rawError,
+            reason = mapped
+        )
+    }
+
+    fun startBuiltInDownload(
+        rawText: String,
+        allowAutoFallback: Boolean = false,
+        modeLabel: String = "built-in-card"
+    ) {
+        when (val extracted = BuiltInDownloadEngine.extractFirstHttpUrl(rawText)) {
+            is DownloadSecurity.UrlValidationResult.Invalid -> {
+                routedNotice = extracted.reason
+                DownloadDiagnosticsLogger.logError(
+                    engine = DownloadEngine.BUILT_IN,
+                    url = rawText,
+                    reason = DownloadErrorReason.LINK_NOT_SUPPORTED,
+                    rawError = extracted.reason,
+                    context = context
+                )
+            }
+            is DownloadSecurity.UrlValidationResult.Valid -> {
+                val safeUrl = extracted.url.toString()
+                routedNotice = null
+                AppDiagnosticsLog.log(
+                    DiagCategory.DOWNLOAD,
+                    "engine link accepted host=${AppDiagnosticsLog.safeDomain(safeUrl)}"
+                )
+                EngineDownloadService.startDownload(
+                    context = context,
+                    url = safeUrl,
+                    allowAutoFallback = allowAutoFallback,
+                    modeLabel = modeLabel
+                )
+                if (modeLabel != "built-in-retry") {
+                    linkInput = ""
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(routedNotice) {
+        if (routedNotice != null) {
+            delay(3000L)
+            routedNotice = null
+        }
+    }
 
     // Section entrance stagger (50ms apart, fade + 12dp up, once per visit)
     val sec0 = remember { Animatable(if (reducedMotion) 1f else 0f) }
@@ -591,8 +693,10 @@ fun PortalDownloaderScreen(
                 capturedForSession = false
                 stage = ExtractionStage.IDLE
                 stageDetail = null
-                stageError = req.reason.ifBlank { "Could not download audio stream." }
+                val rawErr = req.reason.ifBlank { "Could not download audio stream." }
+                stageError = rawErr
                 buttonState = DownloadButtonState.ERROR
+                recordWebsiteError(rawErr)
             }
         }
     }
@@ -618,13 +722,15 @@ fun PortalDownloaderScreen(
                 stage = ExtractionStage.IDLE
                 stageDetail = null
                 buttonState = DownloadButtonState.ERROR
-                stageError = "Converter finished, but no download was captured — tap to retry or open Portal view."
+                val rawErr = "Converter finished, but no download was captured — tap to retry or open Portal view."
+                stageError = rawErr
+                recordWebsiteError(rawErr)
             }
         }
     }
 
     // 45s no-progress stall watchdog across extraction and download
-    val activeDownloadingTask = downloadTasks.firstOrNull()?.takeIf { it.status == DownloadStatus.DOWNLOADING }
+    val activeDownloadingTask = downloadTasks.firstOrNull { !it.isBuiltInEngine && it.status == DownloadStatus.DOWNLOADING }
     val isPipelineActive = stage == ExtractionStage.CONNECTING ||
         stage == ExtractionStage.ANALYZING ||
         stage == ExtractionStage.CONVERTING ||
@@ -659,7 +765,13 @@ fun PortalDownloaderScreen(
                 if (!showVerificationView) {
                     isWebViewMounted = false
                 }
+                val hadActiveWebsiteTask = downloadTasks.any {
+                    !it.isBuiltInEngine && it.status == DownloadStatus.DOWNLOADING
+                }
                 downloadManager.cancelActiveDownloadsAndCleanupTemp(DownloadCaptureManager.STALL_ERROR_MESSAGE)
+                if (!hadActiveWebsiteTask) {
+                    recordWebsiteError(DownloadCaptureManager.STALL_ERROR_MESSAGE)
+                }
                 stage = ExtractionStage.TIMED_OUT
                 stageDetail = null
                 buttonState = DownloadButtonState.ERROR
@@ -725,7 +837,8 @@ fun PortalDownloaderScreen(
                 suggestedName = preferredName,
                 mimeType = resolvedMime,
                 expectedTotalBytes = totalBytes,
-                youtubeVideoId = activeYoutubeId
+                youtubeVideoId = activeYoutubeId,
+                sourceUrl = activeConversionUrl ?: linkInput.trim().ifBlank { null }
             )
             stage = ExtractionStage.DOWNLOADING
             stageDetail = "Downloading MP3"
@@ -770,7 +883,12 @@ fun PortalDownloaderScreen(
                 DiagCategory.DOWNLOAD,
                 "in-page chunked read failed err=${t.javaClass.simpleName}: ${msg.take(80)}"
             )
-            sessionId?.let { downloadManager.failBlobSession(it, msg) }
+            val activeSid = sessionId
+            if (activeSid != null) {
+                downloadManager.failBlobSession(activeSid, msg)
+            } else {
+                recordWebsiteError(msg)
+            }
             capturedForSession = false
             siteCompletedAtMs = null
             stage = ExtractionStage.IDLE
@@ -783,10 +901,11 @@ fun PortalDownloaderScreen(
         }
     }
 
-    var lastObservedTaskId by remember { mutableStateOf<String?>(downloadTasks.firstOrNull()?.id) }
+    var lastObservedTaskId by remember { mutableStateOf<String?>(downloadTasks.firstOrNull { !it.isBuiltInEngine }?.id) }
 
-    LaunchedEffect(downloadTasks.firstOrNull()?.id, downloadTasks.firstOrNull()?.status) {
-        val latest = downloadTasks.firstOrNull() ?: return@LaunchedEffect
+    val latestWebsiteTask = downloadTasks.firstOrNull { !it.isBuiltInEngine }
+    LaunchedEffect(latestWebsiteTask?.id, latestWebsiteTask?.status) {
+        val latest = latestWebsiteTask ?: return@LaunchedEffect
         val isNewTask = latest.id != lastObservedTaskId
         val isDownloadActive = stage == ExtractionStage.DOWNLOADING ||
             stage == ExtractionStage.VERIFYING ||
@@ -804,7 +923,7 @@ fun PortalDownloaderScreen(
             }
             if (latest.status == DownloadStatus.FAILED) {
                 capturedForSession = false
-                stageError = latest.errorMessage ?: "Could not download audio stream."
+                stageError = latest.errorReason ?: latest.errorMessage ?: "Could not download audio stream."
                 buttonState = DownloadButtonState.ERROR
             } else {
                 buttonState = DownloadButtonState.SUCCESS
@@ -948,18 +1067,24 @@ fun PortalDownloaderScreen(
         webView.evaluateJavascript(js, null)
     }
 
-    fun startMp3Download() {
-        val normalizedUrl = when (val validated = DownloadSecurity.normalizeUserDownloadInput(linkInput)) {
+    fun startMp3Download(overrideUrl: String? = null) {
+        val rawCandidate = overrideUrl ?: linkInput
+        val normalizedUrl = when (val validated = DownloadSecurity.normalizeUserDownloadInput(rawCandidate)) {
             is DownloadSecurity.UrlValidationResult.Valid -> validated.url.toString()
             is DownloadSecurity.UrlValidationResult.Invalid -> {
                 AppDiagnosticsLog.log(
                     DiagCategory.DOWNLOAD,
-                    "link rejected domain=${AppDiagnosticsLog.safeDomain(linkInput)} reason=${validated.reason}"
+                    "link rejected domain=${AppDiagnosticsLog.safeDomain(rawCandidate)} reason=${validated.reason}"
                 )
                 stageError = validated.reason
                 buttonState = DownloadButtonState.ERROR
+                recordWebsiteError(validated.reason, urlOverride = rawCandidate.trim().ifBlank { null })
                 return
             }
+        }
+
+        if (overrideUrl != null) {
+            linkInput = normalizedUrl
         }
 
         AppDiagnosticsLog.log(
@@ -992,7 +1117,8 @@ fun PortalDownloaderScreen(
                 refererUrl = null,
                 preferredTitle = null,
                 youtubeVideoId = activeYoutubeId,
-                allowInPageFallback = false
+                allowInPageFallback = false,
+                originalSourceUrl = normalizedUrl
             )
             return
         }
@@ -1003,7 +1129,13 @@ fun PortalDownloaderScreen(
             normalizedUrl
         }
 
-        lastObservedTaskId = downloadTasks.firstOrNull()?.id
+        DownloadDiagnosticsLogger.logStart(
+            engine = DownloadEngine.WEBSITE,
+            url = canonicalConversionUrl,
+            mode = "website-portal"
+        )
+
+        lastObservedTaskId = downloadTasks.firstOrNull { !it.isBuiltInEngine }?.id
         stage = ExtractionStage.CONNECTING
         stageDetail = "Connecting (${1}/${PORTAL_ENDPOINTS.size})"
         activeConversionUrl = canonicalConversionUrl
@@ -1012,6 +1144,82 @@ fun PortalDownloaderScreen(
             wv.stopLoading()
             wv.loadUrl(PORTAL_ENDPOINTS[0])
         }
+    }
+
+    fun routeToWebsiteOrCopy(url: String) {
+        if (buttonState == DownloadButtonState.LOADING || isPipelineActive) {
+            copyToSystemClipboard("Encorde link", url)
+            routedNotice = "Link copied: paste it"
+        } else {
+            linkInput = url
+            startMp3Download(overrideUrl = url)
+        }
+    }
+
+    fun routeLinkByChoice(
+        rawText: String,
+        choice: DownloadEngineChoice,
+        sourceMode: String
+    ) {
+        when (val extracted = BuiltInDownloadEngine.extractFirstHttpUrl(rawText)) {
+            is DownloadSecurity.UrlValidationResult.Invalid -> {
+                routedNotice = extracted.reason
+                val targetEngine = DownloadEnginePolicy.resolveInitialEngine(choice)
+                DownloadDiagnosticsLogger.logError(
+                    engine = targetEngine,
+                    url = rawText,
+                    reason = DownloadErrorReason.LINK_NOT_SUPPORTED,
+                    rawError = extracted.reason,
+                    context = context
+                )
+            }
+            is DownloadSecurity.UrlValidationResult.Valid -> {
+                val safeUrl = extracted.url.toString()
+                routedNotice = null
+                val targetEngine = DownloadEnginePolicy.resolveInitialEngine(choice = choice, directCard = null)
+                val allowFallback = DownloadEnginePolicy.allowsAutoFallback(choice = choice, directCard = null)
+                when (targetEngine) {
+                    DownloadEngine.BUILT_IN -> {
+                        startBuiltInDownload(
+                            rawText = safeUrl,
+                            allowAutoFallback = allowFallback,
+                            modeLabel = if (allowFallback) "auto-$sourceMode" else "built-in-$sourceMode"
+                        )
+                    }
+                    DownloadEngine.WEBSITE -> {
+                        routeToWebsiteOrCopy(safeUrl)
+                    }
+                }
+            }
+        }
+    }
+
+    fun launchWithSpecificEngine(url: String, engine: DownloadEngine) {
+        when (engine) {
+            DownloadEngine.BUILT_IN -> startBuiltInDownload(
+                rawText = url,
+                allowAutoFallback = false,
+                modeLabel = "built-in-retry"
+            )
+            DownloadEngine.WEBSITE -> routeToWebsiteOrCopy(url)
+        }
+    }
+
+    LaunchedEffect(sharedLinkText) {
+        val incoming = sharedLinkText ?: return@LaunchedEffect
+        onConsumeSharedLink()
+        routeLinkByChoice(
+            rawText = incoming,
+            choice = downloadEngineChoice,
+            sourceMode = "share"
+        )
+    }
+
+    LaunchedEffect(pendingAutoFallback) {
+        val event = pendingAutoFallback ?: return@LaunchedEffect
+        downloadManager.consumeAutoWebsiteFallback()
+        autoFallbackBannerVisible = true
+        routeToWebsiteOrCopy(event.url)
     }
 
     fun enqueueCapturedUrl(
@@ -1039,6 +1247,7 @@ fun PortalDownloaderScreen(
                 stage = ExtractionStage.IDLE
                 stageError = "Blocked unsafe download URL."
                 buttonState = DownloadButtonState.ERROR
+                recordWebsiteError("Blocked unsafe download URL.")
             }
             return
         }
@@ -1059,7 +1268,8 @@ fun PortalDownloaderScreen(
             preferredTitle = extractedSongTitle,
             youtubeVideoId = activeYoutubeId,
             isExplicitDownload = isExplicitDownload,
-            allowInPageFallback = isExplicitDownload && isWebViewMounted
+            allowInPageFallback = isExplicitDownload && isWebViewMounted,
+            originalSourceUrl = activeConversionUrl ?: linkInput.trim().ifBlank { null }
         )
     }
 
@@ -1128,6 +1338,7 @@ fun PortalDownloaderScreen(
                         siteCompletedAtMs = null
                         stageError = errText
                         buttonState = DownloadButtonState.ERROR
+                        recordWebsiteError(errText)
                     }
                 }
                 val directUrl = obj.optString("directUrl").trim()
@@ -1448,8 +1659,10 @@ fun PortalDownloaderScreen(
                                         } else {
                                             stage = ExtractionStage.IDLE
                                             stageDetail = null
-                                            stageError = "Blocked insecure TLS connection."
+                                            val rawErr = "Blocked insecure TLS connection."
+                                            stageError = rawErr
                                             buttonState = DownloadButtonState.ERROR
+                                            recordWebsiteError(rawErr)
                                         }
                                     }
                                 }
@@ -1496,8 +1709,10 @@ fun PortalDownloaderScreen(
                                         } else {
                                             stage = ExtractionStage.IDLE
                                             stageDetail = null
-                                            stageError = "Could not reach converter (${desc.ifBlank { "network error" }})."
+                                            val rawErr = "Could not reach converter (${desc.ifBlank { "network error" }})."
+                                            stageError = rawErr
                                             buttonState = DownloadButtonState.ERROR
+                                            recordWebsiteError(rawErr)
                                         }
                                     }
                                 }
@@ -1514,8 +1729,10 @@ fun PortalDownloaderScreen(
                                     if (stage != ExtractionStage.IDLE) {
                                         stage = ExtractionStage.IDLE
                                         stageDetail = null
-                                        stageError = "Converter reset cleanly. Tap Download MP3 to retry."
+                                        val rawErr = "Converter reset cleanly. Tap Download MP3 to retry."
+                                        stageError = rawErr
                                         buttonState = DownloadButtonState.ERROR
+                                        recordWebsiteError(rawErr)
                                     }
                                     return true
                                 }
@@ -1650,24 +1867,34 @@ fun PortalDownloaderScreen(
                     ),
                     verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
-                    // Section 0: Native Downloader Card
-                    item(key = "native_downloader_card") {
-                        fun readAndroidClipboard(): String {
-                            val fromCompose = runCatching { composeClipboard.getText()?.text.orEmpty() }.getOrDefault("")
-                            if (fromCompose.isNotBlank()) return fromCompose.trim()
-                            val sysClip = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            val clipData = sysClip?.primaryClip ?: return ""
-                            if (clipData.itemCount <= 0) return ""
-                            return runCatching {
-                                clipData.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
-                            }.getOrDefault("")
-                        }
-
+                    // Single unified "Download songs" card
+                    item(key = "download_songs_card") {
                         val fieldBorderColor by animateColorAsState(
                             targetValue = if (isUrlFocused) tokens.accent else tokens.outline,
                             animationSpec = MotionTokens.standardTween(MotionTokens.Fast),
                             label = "url_field_border"
                         )
+                        val hasValidHttpLink = remember(linkInput) {
+                            BuiltInDownloadEngine.extractFirstHttpUrl(linkInput) is DownloadSecurity.UrlValidationResult.Valid
+                        }
+                        val isDownloadButtonEnabled = hasValidHttpLink && buttonState != DownloadButtonState.LOADING
+
+                        val resolvedYtDlpVersion = remember(engineState) {
+                            BuiltInDownloadEngine.currentYtDlpVersion(context)
+                                .takeIf { it != "unknown" }
+                                ?: (engineState as? EngineInitState.Ready)?.ytDlpVersion
+                                ?: "unknown"
+                        }
+
+                        fun submitCurrentLink() {
+                            if (!isDownloadButtonEnabled) return
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            routeLinkByChoice(
+                                rawText = linkInput,
+                                choice = downloadEngineChoice,
+                                sourceMode = "manual"
+                            )
+                        }
 
                         Column(
                             modifier = Modifier
@@ -1680,29 +1907,17 @@ fun PortalDownloaderScreen(
                                 .background(tokens.surface)
                                 .border(1.dp, tokens.outline, RoundedCornerShape(PulseRadius.Card))
                                 .padding(16.dp)
+                                .testTag("download_songs_card"),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Text(
-                                text = "One-click MP3 studio",
-                                style = PulseType.heading,
-                                color = tokens.textPrimary
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = "Paste a link and download directly into your offline library.",
-                                style = PulseType.caption,
-                                color = tokens.textSecondary
-                            )
-
-                            Spacer(modifier = Modifier.height(16.dp))
-
-                            // URL Input Field with focus border animation (180ms)
+                            // 1. Single link field with trailing paste icon button inside (48dp touch target)
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(PulseRadius.Field))
                                     .background(tokens.surfaceRaised)
                                     .border(1.5.dp, fieldBorderColor, RoundedCornerShape(PulseRadius.Field))
-                                    .padding(horizontal = 12.dp, vertical = 12.dp),
+                                    .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Icon(
@@ -1715,9 +1930,11 @@ fun PortalDownloaderScreen(
                                 Box(modifier = Modifier.weight(1f)) {
                                     if (linkInput.isEmpty()) {
                                         Text(
-                                            text = "YouTube or direct audio URL",
+                                            text = "Paste a YouTube or audio link",
                                             style = PulseType.body,
-                                            color = tokens.textSecondary
+                                            color = tokens.textSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
                                         )
                                     }
                                     BasicTextField(
@@ -1725,10 +1942,13 @@ fun PortalDownloaderScreen(
                                         onValueChange = {
                                             linkInput = it
                                             stageError = null
+                                            routedNotice = null
                                         },
                                         textStyle = PulseType.body.copy(color = tokens.textPrimary),
                                         cursorBrush = SolidColor(tokens.accent),
                                         singleLine = true,
+                                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                        keyboardActions = KeyboardActions(onDone = { submitCurrentLink() }),
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .onFocusChanged { isUrlFocused = it.isFocused }
@@ -1737,72 +1957,54 @@ fun PortalDownloaderScreen(
                                                     (keyEvent.key == Key.Paste ||
                                                         (keyEvent.key == Key.V && (keyEvent.isCtrlPressed || keyEvent.isMetaPressed)))
                                                 ) {
-                                                    val clip = readAndroidClipboard()
+                                                    val clip = readClipboardText()
                                                     if (clip.isNotBlank()) {
                                                         linkInput = clip
                                                         stageError = null
+                                                        routedNotice = null
                                                         pastedFeedback = true
                                                         true
                                                     } else false
                                                 } else false
                                             }
-                                            .testTag("portal_link_input")
+                                            .testTag("download_link_input")
                                     )
                                 }
                                 if (linkInput.isNotEmpty()) {
                                     IconButton(
-                                        onClick = { linkInput = "" },
-                                        modifier = Modifier.size(28.dp)
+                                        onClick = {
+                                            linkInput = ""
+                                            stageError = null
+                                            routedNotice = null
+                                        },
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .testTag("clear_link_icon_btn")
                                     ) {
                                         Icon(
-                                            Icons.Rounded.Close,
+                                            imageVector = Icons.Rounded.Close,
                                             contentDescription = "Clear link",
                                             tint = tokens.textSecondary,
                                             modifier = Modifier.size(18.dp)
                                         )
                                     }
                                 }
-                            }
-
-                            Spacer(modifier = Modifier.height(10.dp))
-
-                            // Source-audio info line (Inter 400 11sp, textSecondary, accent leading icon)
-                            PulseSmallInfoLine(
-                                text = "Original source audio • Direct bit-exact capture",
-                                icon = Icons.Rounded.Audiotrack
-                            )
-
-                            Spacer(modifier = Modifier.height(16.dp))
-
-                            // Paste + Morphing Download MP3 buttons
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                // Paste button: icon morphs to check for 1.2s after pasting
-                                Row(
-                                    modifier = Modifier
-                                        .height(52.dp)
-                                        .pressScale()
-                                        .clip(RoundedCornerShape(PulseRadius.Button))
-                                        .background(tokens.surfaceRaised)
-                                        .border(1.dp, tokens.outline, RoundedCornerShape(PulseRadius.Button))
-                                        .clickable {
-                                            val clipText = readAndroidClipboard()
-                                            if (clipText.isNotBlank()) {
-                                                linkInput = clipText
-                                                stageError = null
-                                                pastedFeedback = true
-                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            } else {
-                                                stageError = "Clipboard is empty. Copy a link first."
-                                                buttonState = DownloadButtonState.ERROR
-                                            }
+                                IconButton(
+                                    onClick = {
+                                        val clipText = readClipboardText()
+                                        if (clipText.isNotBlank()) {
+                                            linkInput = clipText
+                                            stageError = null
+                                            routedNotice = null
+                                            pastedFeedback = true
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        } else {
+                                            routedNotice = "Clipboard is empty. Copy a link first."
                                         }
-                                        .padding(horizontal = 16.dp)
-                                        .testTag("portal_paste_fill_btn"),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.Center
+                                    },
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .testTag("paste_link_icon_btn")
                                 ) {
                                     AnimatedContent(
                                         targetState = pastedFeedback,
@@ -1814,121 +2016,273 @@ fun PortalDownloaderScreen(
                                     ) { pasted ->
                                         Icon(
                                             imageVector = if (pasted) Icons.Rounded.Check else Icons.Rounded.ContentPaste,
-                                            contentDescription = null,
-                                            tint = if (pasted) tokens.accentAlt else tokens.textPrimary,
-                                            modifier = Modifier.size(18.dp)
+                                            contentDescription = "Paste link",
+                                            tint = if (pasted) tokens.accentAlt else tokens.textSecondary,
+                                            modifier = Modifier.size(20.dp)
                                         )
                                     }
-                                    Spacer(modifier = Modifier.width(6.dp))
+                                }
+                            }
+
+                            // 2. "Built-in | Website | Auto" segmented control
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(PulseRadius.Button))
+                                    .background(tokens.surfaceRaised)
+                                    .border(1.dp, tokens.outline, RoundedCornerShape(PulseRadius.Button))
+                                    .padding(4.dp)
+                                    .testTag("download_engine_segmented"),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                DownloadEngineChoice.entries.forEach { option ->
+                                    val selected = downloadEngineChoice == option
+                                    val tag = when (option) {
+                                        DownloadEngineChoice.BUILT_IN -> "engine_choice_built_in"
+                                        DownloadEngineChoice.WEBSITE -> "engine_choice_website"
+                                        DownloadEngineChoice.AUTO -> "engine_choice_auto"
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                            .clip(RoundedCornerShape(PulseRadius.Field))
+                                            .background(if (selected) tokens.accent else tokens.surfaceRaised)
+                                            .clickable {
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                onSelectDownloadEngineChoice(option)
+                                            }
+                                            .testTag(tag),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = option.label,
+                                            style = PulseType.label,
+                                            color = if (selected) tokens.onAccent else tokens.textSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+
+                            // 3. One status line under the segmented control
+                            when (downloadEngineChoice) {
+                                DownloadEngineChoice.BUILT_IN -> {
+                                    when (val st = engineState) {
+                                        is EngineInitState.Ready -> {
+                                            Text(
+                                                text = buildAnnotatedString {
+                                                    withStyle(SpanStyle(color = tokens.accentAlt)) {
+                                                        append("● ")
+                                                    }
+                                                    withStyle(SpanStyle(color = tokens.textSecondary)) {
+                                                        append("Ready · yt-dlp $resolvedYtDlpVersion")
+                                                    }
+                                                },
+                                                style = PulseType.caption,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.testTag("download_engine_status_line")
+                                            )
+                                        }
+                                        is EngineInitState.Initializing -> {
+                                            Text(
+                                                text = "Starting built-in engine…",
+                                                style = PulseType.caption,
+                                                color = tokens.textSecondary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.testTag("download_engine_status_line")
+                                            )
+                                        }
+                                        is EngineInitState.Failed -> {
+                                            Text(
+                                                text = st.reason,
+                                                style = PulseType.caption,
+                                                color = tokens.danger,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.testTag("download_engine_status_line")
+                                            )
+                                        }
+                                    }
+                                }
+                                DownloadEngineChoice.WEBSITE -> {
                                     Text(
-                                        text = if (pastedFeedback) "Pasted" else "Paste",
-                                        style = PulseType.bodyStrong,
-                                        color = if (pastedFeedback) tokens.accentAlt else tokens.textPrimary
+                                        text = "Uses the converter website",
+                                        style = PulseType.caption,
+                                        color = tokens.textSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.testTag("download_engine_status_line")
+                                    )
+                                }
+                                DownloadEngineChoice.AUTO -> {
+                                    Text(
+                                        text = "Built-in first, website only if it fails",
+                                        style = PulseType.caption,
+                                        color = tokens.textSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.testTag("download_engine_status_line")
+                                    )
+                                }
+                            }
+
+                            // 4. One full-width "Download MP3" button (disabled until field holds an http(s) link)
+                            val btnBg by animateColorAsState(
+                                targetValue = when (buttonState) {
+                                    DownloadButtonState.IDLE -> if (hasValidHttpLink) tokens.accent else tokens.surfaceRaised
+                                    DownloadButtonState.LOADING -> tokens.surfaceRaised
+                                    DownloadButtonState.SUCCESS -> tokens.accentAlt
+                                    DownloadButtonState.ERROR -> tokens.danger
+                                },
+                                animationSpec = MotionTokens.standardTween(MotionTokens.Base),
+                                label = "dl_btn_bg"
+                            )
+                            val btnBorderModifier = if (buttonState == DownloadButtonState.IDLE && !hasValidHttpLink) {
+                                Modifier.border(1.dp, tokens.outline, RoundedCornerShape(PulseRadius.Button))
+                            } else {
+                                Modifier
+                            }
+
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(52.dp)
+                                    .graphicsLayer { translationX = errorShakeX.value.dp.toPx() }
+                                    .pressScale(enabled = isDownloadButtonEnabled)
+                                    .clip(RoundedCornerShape(PulseRadius.Button))
+                                    .background(btnBg)
+                                    .then(btnBorderModifier)
+                                    .clickable(enabled = isDownloadButtonEnabled) {
+                                        submitCurrentLink()
+                                    }
+                                    .testTag("download_mp3_btn"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                // Determinate left-to-right progress fill during Website loading
+                                if (buttonState == DownloadButtonState.LOADING) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.CenterStart)
+                                            .fillMaxHeight()
+                                            .fillMaxWidth(smoothProgress.coerceAtLeast(0.06f))
+                                            .background(tokens.accent)
                                     )
                                 }
 
-                                // Download MP3 state-machine button
-                                val btnBg by animateColorAsState(
-                                    targetValue = when (buttonState) {
-                                        DownloadButtonState.IDLE -> tokens.accent
-                                        DownloadButtonState.LOADING -> tokens.surfaceRaised
-                                        DownloadButtonState.SUCCESS -> tokens.accentAlt
-                                        DownloadButtonState.ERROR -> tokens.danger
+                                AnimatedContent(
+                                    targetState = buttonState,
+                                    transitionSpec = {
+                                        fadeIn(MotionTokens.standardTween(MotionTokens.Fast)) togetherWith
+                                            fadeOut(MotionTokens.exitTween(MotionTokens.Fast))
                                     },
-                                    animationSpec = MotionTokens.standardTween(MotionTokens.Base),
-                                    label = "dl_btn_bg"
-                                )
-
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(52.dp)
-                                        .graphicsLayer { translationX = errorShakeX.value.dp.toPx() }
-                                        .pressScale(enabled = buttonState == DownloadButtonState.IDLE)
-                                        .clip(RoundedCornerShape(PulseRadius.Button))
-                                        .background(btnBg)
-                                        .clickable(enabled = buttonState != DownloadButtonState.LOADING) {
-                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            startMp3Download()
-                                        }
-                                        .testTag("portal_download_mp3_btn"),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    // Determinate left-to-right progress fill during loading
-                                    if (buttonState == DownloadButtonState.LOADING) {
-                                        Box(
-                                            modifier = Modifier
-                                                .align(Alignment.CenterStart)
-                                                .fillMaxHeight()
-                                                .fillMaxWidth(smoothProgress.coerceAtLeast(0.06f))
-                                                .background(tokens.accent)
-                                        )
-                                    }
-
-                                    AnimatedContent(
-                                        targetState = buttonState,
-                                        transitionSpec = {
-                                            fadeIn(MotionTokens.standardTween(MotionTokens.Fast)) togetherWith
-                                                fadeOut(MotionTokens.exitTween(MotionTokens.Fast))
-                                        },
-                                        label = "dl_btn_content"
-                                    ) { state ->
-                                        when (state) {
-                                            DownloadButtonState.IDLE -> {
-                                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                                    Icon(
-                                                        Icons.Rounded.CloudDownload,
-                                                        contentDescription = null,
-                                                        tint = tokens.onAccent,
-                                                        modifier = Modifier.size(18.dp)
-                                                    )
-                                                    Spacer(modifier = Modifier.width(8.dp))
-                                                    Text(
-                                                        text = "Download MP3",
-                                                        style = PulseType.bodyStrong,
-                                                        color = tokens.onAccent
-                                                    )
-                                                }
-                                            }
-                                            DownloadButtonState.LOADING -> {
+                                    label = "dl_btn_content"
+                                ) { state ->
+                                    when (state) {
+                                        DownloadButtonState.IDLE -> {
+                                            val idleTint = if (hasValidHttpLink) tokens.onAccent else tokens.textSecondary
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Icon(
+                                                    Icons.Rounded.CloudDownload,
+                                                    contentDescription = null,
+                                                    tint = idleTint,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(8.dp))
                                                 Text(
-                                                    text = "${targetPercent}%",
-                                                    style = TabularTimeStyle,
-                                                    color = if (smoothProgress >= 0.48f) tokens.onAccent else tokens.textPrimary
+                                                    text = "Download MP3",
+                                                    style = PulseType.bodyStrong,
+                                                    color = idleTint
                                                 )
                                             }
-                                            DownloadButtonState.SUCCESS -> {
-                                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                                    AnimatedCheckmarkGlyph(
-                                                        progress = checkDrawProgress.value,
-                                                        color = tokens.onAccent,
-                                                        modifier = Modifier.size(18.dp)
-                                                    )
-                                                    Spacer(modifier = Modifier.width(6.dp))
-                                                    Text(
-                                                        text = "Downloaded",
-                                                        style = PulseType.bodyStrong,
-                                                        color = tokens.onAccent
-                                                    )
-                                                }
-                                            }
-                                            DownloadButtonState.ERROR -> {
+                                        }
+                                        DownloadButtonState.LOADING -> {
+                                            Text(
+                                                text = "${targetPercent}%",
+                                                style = TabularTimeStyle,
+                                                color = if (smoothProgress >= 0.48f) tokens.onAccent else tokens.textPrimary
+                                            )
+                                        }
+                                        DownloadButtonState.SUCCESS -> {
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                AnimatedCheckmarkGlyph(
+                                                    progress = checkDrawProgress.value,
+                                                    color = tokens.onAccent,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(6.dp))
                                                 Text(
-                                                    text = "Try again",
+                                                    text = "Downloaded",
                                                     style = PulseType.bodyStrong,
                                                     color = tokens.onAccent
                                                 )
                                             }
                                         }
+                                        DownloadButtonState.ERROR -> {
+                                            Text(
+                                                text = "Try again",
+                                                style = PulseType.bodyStrong,
+                                                color = tokens.onAccent
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            AnimatedVisibility(visible = routedNotice != null) {
+                                Text(
+                                    text = routedNotice.orEmpty(),
+                                    style = PulseType.caption,
+                                    color = tokens.danger,
+                                    modifier = Modifier
+                                        .padding(horizontal = 4.dp)
+                                        .testTag("routed_notice_text")
+                                )
+                            }
+
+                            AnimatedVisibility(visible = autoFallbackBannerVisible) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(PulseRadius.Field))
+                                        .background(tokens.surfaceRaised)
+                                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                                        .testTag("auto_fallback_banner"),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.SwapHoriz,
+                                        contentDescription = null,
+                                        tint = tokens.accent,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = "Built-in failed: using website",
+                                        style = PulseType.caption,
+                                        color = tokens.textPrimary,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    IconButton(
+                                        onClick = { autoFallbackBannerVisible = false },
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = "Dismiss banner",
+                                            tint = tokens.textSecondary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
                                     }
                                 }
                             }
 
                             AnimatedVisibility(visible = buttonState == DownloadButtonState.LOADING) {
                                 Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(top = 12.dp),
+                                    modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
@@ -1958,7 +2312,7 @@ fun PortalDownloaderScreen(
                             }
 
                             AnimatedVisibility(visible = stageError != null) {
-                                Column(modifier = Modifier.padding(top = 10.dp)) {
+                                Column {
                                     Text(
                                         text = stageError.orEmpty(),
                                         style = PulseType.caption,
@@ -2076,7 +2430,41 @@ fun PortalDownloaderScreen(
                             ) {
                                 DownloadTaskRow(
                                     task = task,
-                                    onPlay = { uri, name -> onPlayDownloadedUri(uri, name) }
+                                    onPlay = { uri, name -> onPlayDownloadedUri(uri, name) },
+                                    onCancel = { id -> EngineDownloadService.cancelDownload(context, id) },
+                                    onRetry = { failedTask ->
+                                        val url = failedTask.sourceUrl
+                                        if (!url.isNullOrBlank()) {
+                                            launchWithSpecificEngine(url, failedTask.downloadEngine)
+                                        }
+                                    },
+                                    onTryOtherEngine = { failedTask ->
+                                        val url = failedTask.sourceUrl
+                                        if (!url.isNullOrBlank()) {
+                                            launchWithSpecificEngine(url, failedTask.downloadEngine.other())
+                                        }
+                                    },
+                                    onCopyError = { failedTask ->
+                                        val reasonEnum = DownloadErrorReason.entries.firstOrNull {
+                                            it.label == failedTask.errorReason
+                                        } ?: if (failedTask.downloadEngine == DownloadEngine.BUILT_IN) {
+                                            DownloadErrorClassifier.classifyBuiltInError(
+                                                failedTask.rawErrorDetails ?: failedTask.errorMessage
+                                            )
+                                        } else {
+                                            DownloadErrorClassifier.classifyWebsiteError(
+                                                failedTask.rawErrorDetails ?: failedTask.errorMessage
+                                            )
+                                        }
+                                        val report = DownloadEnginePolicy.buildCopyErrorReport(
+                                            engine = failedTask.downloadEngine,
+                                            reason = reasonEnum,
+                                            rawError = failedTask.rawErrorDetails ?: failedTask.errorMessage,
+                                            url = failedTask.sourceUrl,
+                                            context = context
+                                        )
+                                        copyToSystemClipboard("Encorde download error", report)
+                                    }
                                 )
                             }
                         }
@@ -2115,86 +2503,252 @@ private fun AnimatedCheckmarkGlyph(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DownloadTaskRow(
     task: DownloadTask,
-    onPlay: (savedUri: String, fileName: String) -> Unit
+    onPlay: (savedUri: String, fileName: String) -> Unit,
+    onCancel: (taskId: String) -> Unit = {},
+    onRetry: (DownloadTask) -> Unit = {},
+    onTryOtherEngine: (DownloadTask) -> Unit = {},
+    onCopyError: (DownloadTask) -> Unit = {}
 ) {
     val tokens = EncordeThemeTokens
-    Row(
+    val safeThumb = task.thumbnailUrl?.takeIf { DownloadSecurity.isSafeHttpUrl(it) }
+    var copiedFeedback by remember(task.id) { mutableStateOf(false) }
+
+    LaunchedEffect(copiedFeedback) {
+        if (copiedFeedback) {
+            delay(1500L)
+            copiedFeedback = false
+        }
+    }
+
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically
+            .padding(horizontal = 14.dp, vertical = 12.dp)
     ) {
-        Icon(
-            imageVector = when (task.status) {
-                DownloadStatus.DOWNLOADING -> Icons.Rounded.Downloading
-                DownloadStatus.SAVED -> Icons.Rounded.CheckCircle
-                DownloadStatus.FAILED -> Icons.Rounded.ErrorOutline
-            },
-            contentDescription = null,
-            tint = when (task.status) {
-                DownloadStatus.DOWNLOADING -> tokens.accent
-                DownloadStatus.SAVED -> tokens.accentAlt
-                DownloadStatus.FAILED -> tokens.danger
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (safeThumb != null) {
+                AsyncImage(
+                    model = safeThumb,
+                    contentDescription = task.fileName,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(PulseRadius.MiniPlayerArt))
+                        .background(tokens.surfaceRaised)
+                )
+            } else {
+                Icon(
+                    imageVector = when (task.status) {
+                        DownloadStatus.DOWNLOADING -> Icons.Rounded.Downloading
+                        DownloadStatus.SAVED -> Icons.Rounded.CheckCircle
+                        DownloadStatus.FAILED -> Icons.Rounded.ErrorOutline
+                    },
+                    contentDescription = null,
+                    tint = when (task.status) {
+                        DownloadStatus.DOWNLOADING -> tokens.accent
+                        DownloadStatus.SAVED -> tokens.accentAlt
+                        DownloadStatus.FAILED -> tokens.danger
+                    }
+                )
             }
-        )
-        Spacer(modifier = Modifier.width(12.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = task.fileName,
-                style = MaterialTheme.typography.titleSmall,
-                color = tokens.textPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            when (task.status) {
-                DownloadStatus.DOWNLOADING -> {
-                    Spacer(modifier = Modifier.height(6.dp))
-                    LinearProgressIndicator(
-                        progress = { (task.progressPercent / 100f).coerceIn(0.05f, 1f) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(4.dp)
-                            .clip(RoundedCornerShape(2.dp)),
-                        color = tokens.accent,
-                        trackColor = tokens.outline
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = task.fileName,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = tokens.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                when (task.status) {
+                    DownloadStatus.DOWNLOADING -> {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        LinearProgressIndicator(
+                            progress = { (task.progressPercent / 100f).coerceIn(0.05f, 1f) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(2.dp)),
+                            color = tokens.accent,
+                            trackColor = tokens.outline
+                        )
+                        val detail = task.statusDetail
+                        if (!detail.isNullOrBlank()) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = detail,
+                                style = TabularTimeStyle,
+                                color = tokens.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    DownloadStatus.SAVED -> {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "Ready offline",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = tokens.accentAlt
+                            )
+                            Text(
+                                text = "· ${task.downloadEngine.viaLabel}",
+                                style = PulseType.caption,
+                                color = tokens.textSecondary,
+                                modifier = Modifier.testTag("download_source_label")
+                            )
+                        }
+                    }
+                    DownloadStatus.FAILED -> {
+                        val displayReason = task.errorReason
+                            ?: task.errorMessage
+                            ?: DownloadErrorReason.UNKNOWN_ERROR.label
+                        Text(
+                            text = displayReason,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = tokens.danger,
+                            modifier = Modifier.testTag("download_error_reason")
+                        )
+                        Text(
+                            text = "${task.downloadEngine.displayName} failed",
+                            style = PulseType.caption,
+                            color = tokens.textSecondary,
+                            modifier = Modifier.testTag("download_error_engine")
+                        )
+                    }
+                }
+            }
+            if (task.status == DownloadStatus.DOWNLOADING && task.isBuiltInEngine) {
+                Spacer(modifier = Modifier.width(4.dp))
+                IconButton(
+                    onClick = { onCancel(task.id) },
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("download_cancel_btn")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Cancel download",
+                        tint = tokens.textSecondary,
+                        modifier = Modifier.size(20.dp)
                     )
                 }
-                DownloadStatus.SAVED -> {
-                    Text(
-                        text = "Ready offline",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = tokens.accentAlt
-                    )
-                }
-                DownloadStatus.FAILED -> {
-                    Text(
-                        text = task.errorMessage ?: "Download failed",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = tokens.danger
-                    )
+            }
+            if (task.status == DownloadStatus.SAVED && task.savedUri != null) {
+                Spacer(modifier = Modifier.width(8.dp))
+                Button(
+                    onClick = { onPlay(task.savedUri, task.fileName) },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = tokens.accent,
+                        contentColor = tokens.onAccent
+                    ),
+                    shape = RoundedCornerShape(PulseRadius.Button),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                    modifier = Modifier
+                        .height(40.dp)
+                        .pressScale()
+                ) {
+                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Play", style = PulseType.label)
                 }
             }
         }
-        if (task.status == DownloadStatus.SAVED && task.savedUri != null) {
-            Spacer(modifier = Modifier.width(8.dp))
-            Button(
-                onClick = { onPlay(task.savedUri, task.fileName) },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = tokens.accent,
-                    contentColor = tokens.onAccent
-                ),
-                shape = RoundedCornerShape(PulseRadius.Button),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                modifier = Modifier
-                    .height(40.dp)
-                    .pressScale()
+
+        if (task.status == DownloadStatus.FAILED) {
+            val hasSourceUrl = !task.sourceUrl.isNullOrBlank()
+            Spacer(modifier = Modifier.height(10.dp))
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(4.dp))
-                Text("Play", style = PulseType.label)
+                if (hasSourceUrl) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(PulseRadius.Field))
+                            .background(tokens.surfaceRaised)
+                            .border(1.dp, tokens.outline, RoundedCornerShape(PulseRadius.Field))
+                            .clickable { onRetry(task) }
+                            .padding(horizontal = 10.dp, vertical = 7.dp)
+                            .testTag("download_retry_btn"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = null,
+                            tint = tokens.textPrimary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "Retry",
+                            style = PulseType.caption,
+                            color = tokens.textPrimary
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(PulseRadius.Field))
+                            .background(tokens.surfaceRaised)
+                            .border(1.dp, tokens.outline, RoundedCornerShape(PulseRadius.Field))
+                            .clickable { onTryOtherEngine(task) }
+                            .padding(horizontal = 10.dp, vertical = 7.dp)
+                            .testTag("download_try_other_btn"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.SwapHoriz,
+                            contentDescription = null,
+                            tint = tokens.accent,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "Try with the other engine",
+                            style = PulseType.caption,
+                            color = tokens.accent
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(PulseRadius.Field))
+                        .background(tokens.surfaceRaised)
+                        .border(1.dp, tokens.outline, RoundedCornerShape(PulseRadius.Field))
+                        .clickable {
+                            onCopyError(task)
+                            copiedFeedback = true
+                        }
+                        .padding(horizontal = 10.dp, vertical = 7.dp)
+                        .testTag("download_copy_error_btn"),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = if (copiedFeedback) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                        contentDescription = null,
+                        tint = if (copiedFeedback) tokens.accentAlt else tokens.textSecondary,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = if (copiedFeedback) "Copied" else "Copy error",
+                        style = PulseType.caption,
+                        color = if (copiedFeedback) tokens.accentAlt else tokens.textSecondary
+                    )
+                }
             }
         }
     }

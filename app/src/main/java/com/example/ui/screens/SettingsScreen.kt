@@ -37,6 +37,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -47,9 +48,11 @@ import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -63,10 +66,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
@@ -76,6 +82,9 @@ import com.example.data.local.BeatVisualsMode
 import com.example.data.local.HiddenTrackEntity
 import com.example.data.local.PlayerPreferences
 import com.example.data.media.MessagingAudioFilter
+import com.example.downloader.BuiltInDownloadEngine
+import com.example.downloader.DownloadEngineChoice
+import com.example.downloader.YtDlpUpdateCoordinator
 import com.example.ui.brand.EncordeWordmark
 import com.example.ui.components.PulseSwitch
 import com.example.ui.components.TopBarScrollBorder
@@ -95,6 +104,8 @@ fun SettingsScreen(
     discoveredFolders: List<String>,
     hiddenTracks: List<HiddenTrackEntity> = emptyList(),
     hasMiniPlayer: Boolean,
+    isEngineUpdating: Boolean = false,
+    engineUpdateMessage: String? = null,
     onBack: () -> Unit,
     onCrossfadeChange: (Int) -> Unit,
     onEvenOutVolumeChange: (Boolean) -> Unit,
@@ -108,10 +119,15 @@ fun SettingsScreen(
     onRestoreHiddenTrack: (String) -> Unit = {},
     onRestoreAllHiddenTracks: () -> Unit = {},
     onOpenRecentlyDeleted: () -> Unit = {},
-    onRescanLibrary: () -> Unit
+    onRescanLibrary: () -> Unit,
+    onUpdateEngineNow: () -> Unit = {},
+    onAutoUpdateEngineChange: (Boolean) -> Unit = {},
+    onDownloadEngineChoiceChange: (DownloadEngineChoice) -> Unit = {}
 ) {
     BackHandler(onBack = onBack)
     val tokens = EncordeThemeTokens
+    val context = LocalContext.current
+    val uriHandler = LocalUriHandler.current
     val haptic = LocalHapticFeedback.current
     val scrollState = rememberScrollState()
     val isScrolled by remember { derivedStateOf { scrollState.value > 0 } }
@@ -466,7 +482,142 @@ fun SettingsScreen(
                 }
             }
 
-            // Section 3: About
+            // Section 3: Downloads
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Downloads",
+                    style = PulseType.heading,
+                    color = tokens.textPrimary,
+                    modifier = Modifier.padding(horizontal = 4.dp)
+                )
+
+                val displayYtDlpVersion = remember(preferences.ytDlpVersion) {
+                    preferences.ytDlpVersion.trim().ifBlank {
+                        BuiltInDownloadEngine.currentYtDlpVersion(context)
+                    }
+                }
+                val relativeCheckTime = remember(preferences.ytDlpUpdateTimeMs) {
+                    YtDlpUpdateCoordinator.formatRelativeCheckTime(preferences.ytDlpUpdateTimeMs)
+                }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(PulseRadius.Card))
+                        .background(tokens.surface)
+                        .border(1.dp, tokens.outline, RoundedCornerShape(PulseRadius.Card))
+                        .padding(16.dp)
+                        .testTag("settings_downloads_card"),
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_engine_version_row"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Download engine: yt-dlp $displayYtDlpVersion, checked $relativeCheckTime",
+                                style = PulseType.bodyStrong,
+                                color = tokens.textPrimary,
+                                modifier = Modifier.testTag("settings_engine_status_text")
+                            )
+                            Text(
+                                text = engineUpdateMessage ?: "STABLE channel · keeps built-in extraction current",
+                                style = PulseType.caption,
+                                color = if (engineUpdateMessage != null) tokens.accent else tokens.textSecondary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.testTag("settings_update_engine_result")
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        OutlinedButton(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onUpdateEngineNow()
+                            },
+                            enabled = !isEngineUpdating,
+                            border = androidx.compose.foundation.BorderStroke(1.dp, tokens.outline),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = tokens.surfaceRaised,
+                                contentColor = tokens.textPrimary
+                            ),
+                            shape = RoundedCornerShape(PulseRadius.Button),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("settings_update_engine_btn")
+                        ) {
+                            if (isEngineUpdating) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier
+                                        .size(16.dp)
+                                        .testTag("settings_update_engine_spinner"),
+                                    strokeWidth = 2.dp,
+                                    color = tokens.accent
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                            }
+                            Text(
+                                text = if (isEngineUpdating) "Updating" else "Update now",
+                                style = PulseType.label,
+                                maxLines = 1
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = tokens.outline)
+
+                    SettingsLibraryRow(
+                        title = "Update engine automatically",
+                        description = "Check for STABLE yt-dlp updates daily on network connection when idle",
+                        rowTestTag = "settings_auto_update_engine_row",
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onAutoUpdateEngineChange(!preferences.autoUpdateEngine)
+                        },
+                        trailing = {
+                            PulseSwitch(
+                                checked = preferences.autoUpdateEngine,
+                                onCheckedChange = { checked ->
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onAutoUpdateEngineChange(checked)
+                                },
+                                modifier = Modifier.testTag("switch_auto_update_engine")
+                            )
+                        }
+                    )
+
+                    HorizontalDivider(color = tokens.outline)
+
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Column {
+                            Text(
+                                text = "Downloader mode",
+                                style = PulseType.bodyStrong,
+                                color = tokens.textPrimary
+                            )
+                            Text(
+                                text = "Shared with the Downloads screen for pasted and shared links",
+                                style = PulseType.caption,
+                                color = tokens.textSecondary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        SettingsDownloadEngineSelector(
+                            selectedChoice = preferences.downloadEngineChoice,
+                            onSelect = { choice ->
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onDownloadEngineChoiceChange(choice)
+                            }
+                        )
+                    }
+                }
+            }
+
+            // Section 4: About
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
                     text = "About",
@@ -519,6 +670,64 @@ fun SettingsScreen(
                         style = PulseType.body,
                         color = tokens.textSecondary
                     )
+
+                    HorizontalDivider(
+                        color = tokens.outline,
+                        modifier = Modifier.padding(vertical = 4.dp)
+                    )
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_about_credits"),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Credits",
+                            style = PulseType.bodyStrong,
+                            color = tokens.textPrimary
+                        )
+                        OPEN_SOURCE_CREDITS.forEach { credit ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(PulseRadius.Field))
+                                    .background(tokens.surfaceRaised)
+                                    .clickable {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        runCatching { uriHandler.openUri(credit.url) }
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                                    .testTag("credit_link_${credit.id}"),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "${credit.name} (${credit.license})",
+                                        style = PulseType.label,
+                                        color = tokens.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = credit.url,
+                                        style = PulseType.caption,
+                                        color = tokens.textSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                                    contentDescription = "Open ${credit.name} project page",
+                                    tint = tokens.accent,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1101,3 +1310,114 @@ private fun extractReadableFolderFromTreeUri(uri: Uri): String {
     val cleaned = docId.substringAfter(':', docId).trim('/')
     return cleaned.ifBlank { docId }
 }
+
+private data class OpenSourceCredit(
+    val id: String,
+    val name: String,
+    val license: String,
+    val url: String
+)
+
+private val OPEN_SOURCE_CREDITS = listOf(
+    OpenSourceCredit(
+        id = "yt_dlp",
+        name = "yt-dlp",
+        license = "Unlicense",
+        url = "https://github.com/yt-dlp/yt-dlp"
+    ),
+    OpenSourceCredit(
+        id = "youtubedl_android",
+        name = "youtubedl-android",
+        license = "GPL-3.0",
+        url = "https://github.com/yausername/youtubedl-android"
+    ),
+    OpenSourceCredit(
+        id = "ffmpeg",
+        name = "FFmpeg",
+        license = "LGPL/GPL",
+        url = "https://ffmpeg.org/"
+    ),
+    OpenSourceCredit(
+        id = "python",
+        name = "Python",
+        license = "PSF",
+        url = "https://www.python.org/"
+    ),
+    OpenSourceCredit(
+        id = "quickjs",
+        name = "QuickJS",
+        license = "MIT",
+        url = "https://bellard.org/quickjs/"
+    )
+)
+
+@Composable
+private fun SettingsDownloadEngineSelector(
+    selectedChoice: DownloadEngineChoice,
+    onSelect: (DownloadEngineChoice) -> Unit
+) {
+    val tokens = EncordeThemeTokens
+    val reducedMotion = LocalReducedMotion.current
+    val density = LocalDensity.current
+    val options = DownloadEngineChoice.entries
+    val selectedIdx = options.indexOf(selectedChoice).coerceAtLeast(0)
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(44.dp)
+            .clip(RoundedCornerShape(PulseRadius.Field))
+            .background(tokens.surfaceRaised)
+            .padding(4.dp)
+            .testTag("settings_download_engine_segmented")
+    ) {
+        val segWidth = maxWidth / options.size.toFloat()
+        val thumbOffset by animateDpAsState(
+            targetValue = segWidth * selectedIdx,
+            animationSpec = if (reducedMotion) tween(MotionTokens.ReducedFade) else MotionTokens.springSpec(),
+            label = "download_engine_thumb"
+        )
+
+        Box(
+            modifier = Modifier
+                .width(segWidth)
+                .fillMaxHeight()
+                .graphicsLayer {
+                    translationX = with(density) { thumbOffset.toPx() }
+                }
+                .clip(RoundedCornerShape(PulseRadius.Badge))
+                .background(tokens.accent)
+        )
+
+        Row(
+            modifier = Modifier.fillMaxSize(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            options.forEach { option ->
+                val active = option == selectedChoice
+                val labelColor by animateColorAsState(
+                    targetValue = if (active) tokens.onAccent else tokens.textSecondary,
+                    animationSpec = MotionTokens.standardTween(MotionTokens.Fast),
+                    label = "download_engine_label"
+                )
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(PulseRadius.Chip))
+                        .clickable(role = Role.RadioButton) { onSelect(option) }
+                        .testTag("settings_engine_choice_${option.name.lowercase()}"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = option.label,
+                        style = PulseType.label,
+                        color = labelColor,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+    }
+}
+

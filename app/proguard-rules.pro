@@ -7,6 +7,7 @@
 -keep class com.example.EncordeApplication { *; }
 -keep class com.example.MainActivity { *; }
 -keep class com.example.playback.PlaybackService { *; }
+-keep class com.example.downloader.EngineDownloadService { *; }
 
 # Strip verbose, debug, and info logs in release builds
 -assumenosideeffects class android.util.Log {
@@ -81,3 +82,7 @@
 # ProfileInstaller receiver/initializer
 -keep class androidx.profileinstaller.ProfileInstallReceiver { *; }
 -keep class androidx.profileinstaller.ProfileInstallerInitializer { *; }
+
+# Built-in youtubedl-android engine
+-keep class com.yausername.** { *; }
+-keep class org.apache.commons.compress.archivers.zip.** { *; }

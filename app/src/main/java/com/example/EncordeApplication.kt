@@ -8,17 +8,26 @@ import coil.memory.MemoryCache
 import com.example.data.local.PreferencesRepository
 import com.example.data.local.PulseWaveDatabase
 import com.example.diagnostics.AppDiagnosticsLog
+import com.example.downloader.BuiltInDownloadEngine
+import com.example.downloader.DownloadCaptureManager
+import com.example.downloader.EngineAutoUpdateWorker
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import java.io.File
 
 /**
  * Application entry point for Encorde.
  *
- * [onCreate] intentionally performs NO heavy work (no MediaStore scans, no DB queries,
- * no file I/O, no artwork decoding). Singletons are initialized lazily on first access
- * and off the main thread wherever possible.
+ * [onCreate] intentionally performs NO heavy work on the main thread (no MediaStore scans,
+ * no DB queries, no blocking file I/O, no artwork decoding). Singletons are initialized lazily
+ * on first access and heavy engine setup runs asynchronously on [Dispatchers.IO].
  */
 open class EncordeApplication : Application(), ImageLoaderFactory {
+
+    private val appInitScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     val database: PulseWaveDatabase by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         PulseWaveDatabase.getInstance(this)
@@ -28,9 +37,19 @@ open class EncordeApplication : Application(), ImageLoaderFactory {
         PreferencesRepository(this)
     }
 
+    val downloadCaptureManager: DownloadCaptureManager by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        DownloadCaptureManager(this)
+    }
+
     override fun onCreate() {
         super.onCreate()
         AppDiagnosticsLog.attach(this)
+        BuiltInDownloadEngine.initAsync(this)
+        appInitScope.launch {
+            val enabled = runCatching { preferencesRepository.getAutoUpdateEngineEnabled() }
+                .getOrDefault(true)
+            EngineAutoUpdateWorker.syncSchedule(this@EncordeApplication, enabled)
+        }
     }
 
     override fun newImageLoader(): ImageLoader {

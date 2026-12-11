@@ -1,3 +1,6 @@
+import com.android.build.api.variant.FilterConfiguration
+import com.android.build.api.variant.VariantOutputConfiguration
+import com.android.build.api.variant.impl.VariantOutputImpl
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
@@ -88,9 +91,55 @@ android {
       }
     }
   }
+  packaging {
+    jniLibs {
+      useLegacyPackaging = true
+    }
+  }
+  splits {
+    abi {
+      isEnable = true
+      reset()
+      include("arm64-v8a", "armeabi-v7a", "x86_64")
+      // Enable universal output so debug can keep only the universal APK while
+      // benchmark and release emit ABI-split APKs only (configured in onVariants).
+      isUniversalApk = true
+    }
+  }
   dependenciesInfo {
     includeInApk = false
     includeInBundle = true
+  }
+}
+
+val abiVersionCodes = mapOf(
+  "armeabi-v7a" to 1,
+  "arm64-v8a" to 2,
+  "x86_64" to 4
+)
+
+androidComponents {
+  onVariants { variant ->
+    val isDebug = variant.buildType == "debug"
+    variant.outputs.forEach { output ->
+      val isUniversal = output.outputType == VariantOutputConfiguration.OutputType.UNIVERSAL
+      if (isDebug) {
+        output.enabled.set(isUniversal)
+        if (isUniversal) {
+          (output as? VariantOutputImpl)?.outputFileName?.set("app-debug.apk")
+        }
+      } else {
+        output.enabled.set(!isUniversal)
+        val abiFilter = output.filters.find {
+          it.filterType == FilterConfiguration.FilterType.ABI
+        }?.identifier
+        val abiCode = abiVersionCodes[abiFilter]
+        if (abiCode != null) {
+          val baseCode = output.versionCode.orNull ?: 1
+          output.versionCode.set(baseCode * 10 + abiCode)
+        }
+      }
+    }
   }
 }
 
@@ -164,6 +213,8 @@ dependencies {
   // implementation(libs.logging.interceptor)
   // implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)
+  implementation(libs.youtubedl.android.library)
+  implementation(libs.youtubedl.android.ffmpeg)
   // implementation(libs.play.services.location)
   // implementation(libs.retrofit)
   testImplementation(libs.androidx.compose.ui.test.junit4)

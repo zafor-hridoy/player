@@ -51,6 +51,7 @@ leakcanary = "2.14"
 metricsPerformance = "1.0.0"
 benchmarkMacro = "1.3.4"
 uiautomator = "2.3.0"
+youtubedlAndroid = "0.18.1"
 
 
 [libraries]
@@ -122,6 +123,8 @@ leakcanary-android = { group = "com.squareup.leakcanary", name = "leakcanary-and
 androidx-metrics-performance = { group = "androidx.metrics", name = "metrics-performance", version.ref = "metricsPerformance" }
 androidx-benchmark-macro-junit4 = { group = "androidx.benchmark", name = "benchmark-macro-junit4", version.ref = "benchmarkMacro" }
 androidx-uiautomator = { group = "androidx.test.uiautomator", name = "uiautomator", version.ref = "uiautomator" }
+youtubedl-android-library = { group = "io.github.junkfood02.youtubedl-android", name = "library", version.ref = "youtubedlAndroid" }
+youtubedl-android-ffmpeg = { group = "io.github.junkfood02.youtubedl-android", name = "ffmpeg", version.ref = "youtubedlAndroid" }
 
 
 [plugins]

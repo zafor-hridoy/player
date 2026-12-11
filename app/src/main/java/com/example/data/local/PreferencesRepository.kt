@@ -13,6 +13,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.media.MessagingAudioFilter
+import com.example.downloader.DownloadEngineChoice
 import com.example.ui.theme.AppThemeMode
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.ImmutableSet
@@ -20,6 +21,7 @@ import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableSet
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "pulsewave_prefs")
@@ -114,7 +116,11 @@ data class PlayerPreferences(
     val albumsSort: TabSortOrder = TabSortOrder(SortField.ALBUM, SortDirection.ASC),
     val foldersSort: TabSortOrder = TabSortOrder(SortField.TITLE, SortDirection.ASC),
     val recentSearches: ImmutableList<String> = persistentListOf(),
-    val savedSession: SavedPlaybackSession = SavedPlaybackSession()
+    val savedSession: SavedPlaybackSession = SavedPlaybackSession(),
+    val downloadEngineChoice: DownloadEngineChoice = DownloadEngineChoice.BUILT_IN,
+    val autoUpdateEngine: Boolean = true,
+    val ytDlpVersion: String = "",
+    val ytDlpUpdateTimeMs: Long = 0L
 ) {
     constructor(
         themeMode: AppThemeMode = AppThemeMode.DARK,
@@ -140,7 +146,11 @@ data class PlayerPreferences(
         albumsSort: TabSortOrder = TabSortOrder(SortField.ALBUM, SortDirection.ASC),
         foldersSort: TabSortOrder = TabSortOrder(SortField.TITLE, SortDirection.ASC),
         recentSearches: List<String> = emptyList(),
-        savedSession: SavedPlaybackSession = SavedPlaybackSession()
+        savedSession: SavedPlaybackSession = SavedPlaybackSession(),
+        downloadEngineChoice: DownloadEngineChoice = DownloadEngineChoice.BUILT_IN,
+        autoUpdateEngine: Boolean = true,
+        ytDlpVersion: String = "",
+        ytDlpUpdateTimeMs: Long = 0L
     ) : this(
         themeMode = themeMode,
         animationStyle = animationStyle,
@@ -165,7 +175,11 @@ data class PlayerPreferences(
         albumsSort = albumsSort,
         foldersSort = foldersSort,
         recentSearches = recentSearches.toImmutableList(),
-        savedSession = savedSession
+        savedSession = savedSession,
+        downloadEngineChoice = downloadEngineChoice,
+        autoUpdateEngine = autoUpdateEngine,
+        ytDlpVersion = ytDlpVersion,
+        ytDlpUpdateTimeMs = ytDlpUpdateTimeMs
     )
 
     fun sortForTab(tab: SortTabKey): TabSortOrder = when (tab) {
@@ -218,6 +232,11 @@ class PreferencesRepository(context: Context) {
         val FOLDERS_SORT_FIELD = stringPreferencesKey("folders_sort_field")
         val FOLDERS_SORT_DIR = stringPreferencesKey("folders_sort_dir")
         val RECENT_SEARCHES = stringPreferencesKey("recent_searches")
+
+        val DOWNLOAD_ENGINE_CHOICE = stringPreferencesKey("download_engine_choice")
+        val AUTO_UPDATE_ENGINE = booleanPreferencesKey("auto_update_engine")
+        val YTDLP_VERSION = stringPreferencesKey("ytdlp_version")
+        val YTDLP_UPDATE_TIME = longPreferencesKey("ytdlp_update_time")
     }
 
     val preferencesFlow: Flow<PlayerPreferences> = appContext.dataStore.data.map { prefs ->
@@ -275,7 +294,13 @@ class PreferencesRepository(context: Context) {
                 sourceLabel = prefs[Keys.LAST_SOURCE_LABEL] ?: "Songs",
                 shuffleEnabled = prefs[Keys.LAST_SHUFFLE] ?: shuffle,
                 repeatMode = prefs[Keys.LAST_REPEAT_MODE] ?: repeatMode
-            )
+            ),
+            downloadEngineChoice = prefs[Keys.DOWNLOAD_ENGINE_CHOICE]
+                ?.let { runCatching { DownloadEngineChoice.valueOf(it) }.getOrNull() }
+                ?: DownloadEngineChoice.BUILT_IN,
+            autoUpdateEngine = prefs[Keys.AUTO_UPDATE_ENGINE] ?: true,
+            ytDlpVersion = prefs[Keys.YTDLP_VERSION].orEmpty(),
+            ytDlpUpdateTimeMs = prefs[Keys.YTDLP_UPDATE_TIME] ?: 0L
         )
     }
 
@@ -491,5 +516,35 @@ class PreferencesRepository(context: Context) {
                 }
             }
         }
+    }
+
+    suspend fun setDownloadEngineChoice(choice: DownloadEngineChoice) {
+        appContext.dataStore.edit { it[Keys.DOWNLOAD_ENGINE_CHOICE] = choice.name }
+    }
+
+    suspend fun setAutoUpdateEngine(enabled: Boolean) {
+        appContext.dataStore.edit { it[Keys.AUTO_UPDATE_ENGINE] = enabled }
+    }
+
+    suspend fun saveYtDlpUpdateInfo(version: String, updateTimeMs: Long) {
+        val cleanVersion = version.trim()
+        appContext.dataStore.edit {
+            if (cleanVersion.isNotBlank() && !cleanVersion.equals("unknown", ignoreCase = true)) {
+                it[Keys.YTDLP_VERSION] = cleanVersion
+            }
+            it[Keys.YTDLP_UPDATE_TIME] = updateTimeMs
+        }
+    }
+
+    suspend fun getYtDlpUpdateTimeMs(): Long {
+        return appContext.dataStore.data.map { it[Keys.YTDLP_UPDATE_TIME] ?: 0L }.first()
+    }
+
+    suspend fun getYtDlpVersion(): String {
+        return appContext.dataStore.data.map { it[Keys.YTDLP_VERSION].orEmpty() }.first()
+    }
+
+    suspend fun getAutoUpdateEngineEnabled(): Boolean {
+        return appContext.dataStore.data.map { it[Keys.AUTO_UPDATE_ENGINE] ?: true }.first()
     }
 }

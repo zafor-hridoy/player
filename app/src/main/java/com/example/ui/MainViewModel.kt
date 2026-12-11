@@ -56,6 +56,10 @@ import com.example.data.search.SearchEngine
 import com.example.data.search.SearchFilter
 import com.example.data.search.SearchResults
 import com.example.downloader.DownloadCaptureManager
+import com.example.downloader.DownloadEngine
+import com.example.downloader.DownloadEngineChoice
+import com.example.downloader.EngineAutoUpdateWorker
+import com.example.downloader.YtDlpUpdateCoordinator
 import com.example.playback.AudioEffectManager
 import com.example.playback.EqualizerUiState
 import com.example.playback.PlaybackController
@@ -225,7 +229,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var downloadManagerCreated = false
     val downloadManager: DownloadCaptureManager by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         downloadManagerCreated = true
-        DownloadCaptureManager(application)
+        appInstance?.downloadCaptureManager ?: DownloadCaptureManager(application)
     }
     val deleteCoordinator: DeleteFlowCoordinator by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         DeleteFlowCoordinator(AndroidDeviceDeleteGateway(application))
@@ -369,6 +373,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val equalizerState: StateFlow<EqualizerUiState> = AudioEffectManager.state
     val downloadTasks: StateFlow<List<DownloadTask>> = downloadManager.tasks
+    val isEngineUpdating: StateFlow<Boolean> = YtDlpUpdateCoordinator.isUpdating
+    val engineUpdateMessage: StateFlow<String?> = YtDlpUpdateCoordinator.lastUpdateMessage
 
     // Optimistic UI overlays so taps reflect on frame 0 without awaiting Room writes
     private val optimisticFavoriteOverrides = MutableStateFlow<Map<String, Boolean>>(emptyMap())
@@ -1102,9 +1108,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         savedUri = event.savedUri,
                         sourceUrl = event.sourceUrl
                     )
+                    val viaLabel = downloadManager.tasks.value
+                        .firstOrNull { it.id == event.id }
+                        ?.downloadEngine
+                        ?.viaLabel
+                        ?: DownloadEngine.WEBSITE.viaLabel
                     withContext(Dispatchers.Main.immediate) {
                         refreshLibrary(announceResult = false)
-                        showSnackbar("Saved ${event.fileName}")
+                        showSnackbar("Saved ${event.fileName} · $viaLabel")
                     }
                 }
             }
@@ -1386,6 +1397,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setThemeMode(mode: AppThemeMode) {
         viewModelScope.launch(Dispatchers.IO) {
             prefsRepo.setThemeMode(mode)
+        }
+    }
+
+    fun setDownloadEngineChoice(choice: DownloadEngineChoice) {
+        viewModelScope.launch(Dispatchers.IO) {
+            prefsRepo.setDownloadEngineChoice(choice)
+        }
+    }
+
+    fun setAutoUpdateEngine(enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            prefsRepo.setAutoUpdateEngine(enabled)
+            EngineAutoUpdateWorker.syncSchedule(getApplication(), enabled)
+        }
+    }
+
+    fun triggerManualEngineUpdate() {
+        viewModelScope.launch(Dispatchers.IO) {
+            YtDlpUpdateCoordinator.runStableUpdate(
+                context = getApplication(),
+                trigger = "manual",
+                prefsRepo = prefsRepo
+            )
         }
     }
 
@@ -2107,7 +2141,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         nextTrackPreloadJob?.cancel()
         refreshLibraryJob?.cancel()
-        if (downloadManagerCreated) {
+        if (downloadManagerCreated && appInstance == null) {
             downloadManager.close()
         }
         playbackController.release()

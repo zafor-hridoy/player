@@ -201,5 +201,13 @@ data class DownloadTask(
     val progressPercent: Int,
     val status: DownloadStatus,
     val savedUri: String? = null,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val thumbnailUrl: String? = null,
+    val statusDetail: String? = null,
+    val isBuiltInEngine: Boolean = false,
+    val downloadEngine: com.example.downloader.DownloadEngine =
+        if (isBuiltInEngine) com.example.downloader.DownloadEngine.BUILT_IN else com.example.downloader.DownloadEngine.WEBSITE,
+    val sourceUrl: String? = null,
+    val errorReason: String? = null,
+    val rawErrorDetails: String? = null
 )
