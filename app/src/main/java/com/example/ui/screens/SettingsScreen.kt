@@ -122,7 +122,10 @@ fun SettingsScreen(
     onRescanLibrary: () -> Unit,
     onUpdateEngineNow: () -> Unit = {},
     onAutoUpdateEngineChange: (Boolean) -> Unit = {},
-    onDownloadEngineChoiceChange: (DownloadEngineChoice) -> Unit = {}
+    onDownloadEngineChoiceChange: (DownloadEngineChoice) -> Unit = {},
+    engineCacheMessage: String? = null,
+    onClearEngineCache: () -> Unit = {},
+    onSpeedOptimizationsChange: (Boolean) -> Unit = {}
 ) {
     BackHandler(onBack = onBack)
     val tokens = EncordeThemeTokens
@@ -138,7 +141,11 @@ fun SettingsScreen(
     var lastVersionTapMs by remember { mutableStateOf(0L) }
 
     if (showDiagnostics) {
-        DiagnosticsScreen(onBack = { showDiagnostics = false })
+        DiagnosticsScreen(
+            onBack = { showDiagnostics = false },
+            speedOptimizationsEnabled = preferences.speedOptimizations,
+            onSpeedOptimizationsChange = onSpeedOptimizationsChange
+        )
         return
     }
 
@@ -613,6 +620,53 @@ fun SettingsScreen(
                                 onDownloadEngineChoiceChange(choice)
                             }
                         )
+                    }
+
+                    HorizontalDivider(color = tokens.outline)
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_clear_engine_cache_row"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Engine cache",
+                                style = PulseType.bodyStrong,
+                                color = tokens.textPrimary
+                            )
+                            Text(
+                                text = engineCacheMessage ?: "Cached extractor and player data",
+                                style = PulseType.caption,
+                                color = if (engineCacheMessage != null) tokens.accent else tokens.textSecondary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.testTag("settings_clear_engine_cache_result")
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        OutlinedButton(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onClearEngineCache()
+                            },
+                            border = androidx.compose.foundation.BorderStroke(1.dp, tokens.outline),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = tokens.surfaceRaised,
+                                contentColor = tokens.textPrimary
+                            ),
+                            shape = RoundedCornerShape(PulseRadius.Button),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("settings_clear_engine_cache_btn")
+                        ) {
+                            Text(
+                                text = "Clear engine cache",
+                                style = PulseType.label,
+                                maxLines = 1
+                            )
+                        }
                     }
                 }
             }

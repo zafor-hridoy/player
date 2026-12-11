@@ -626,4 +626,43 @@ object DownloadDiagnosticsLogger {
             "engine=built-in event=auto_switch to=website reason=\"${reason.label}\" host=${AppDiagnosticsLog.safeDomain(url)}"
         )
     }
+
+    fun extractFirstErrorLine(rawError: String?): String {
+        if (rawError.isNullOrBlank()) return ""
+        val lines = rawError.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toList()
+        val errorLine = lines.firstOrNull { it.contains("ERROR", ignoreCase = true) }
+            ?: lines.firstOrNull()
+            ?: ""
+        return BuiltInDownloadEngine.redactSensitiveData(errorLine).take(180)
+    }
+
+    fun logFastPathFallback(url: String?, rawError: String?) {
+        val firstErr = extractFirstErrorLine(rawError)
+        val msg = buildString {
+            append("fast path failed → safe path")
+            append(" host=${AppDiagnosticsLog.safeDomain(url)}")
+            if (firstErr.isNotBlank()) {
+                append(" error=\"$firstErr\"")
+            }
+        }
+        AppDiagnosticsLog.log(DiagCategory.DOWNLOAD, msg)
+    }
+
+    fun logTiming(
+        url: String?,
+        path: String,
+        infoMs: Long,
+        downloadMs: Long,
+        convertMs: Long,
+        importMs: Long,
+        totalMs: Long
+    ) {
+        AppDiagnosticsLog.log(
+            DiagCategory.DOWNLOAD,
+            "engine=built-in event=timing path=$path info=${infoMs}ms download=${downloadMs}ms conversion+embedding=${convertMs}ms import=${importMs}ms total=${totalMs}ms host=${AppDiagnosticsLog.safeDomain(url)}"
+        )
+    }
 }

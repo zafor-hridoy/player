@@ -94,7 +94,10 @@ object YtDlpUpdateCoordinator {
             BuiltInDownloadEngine.refreshCachedYtDlpVersion(appCtx)
                 .takeIf { it.isNotBlank() && !it.equals("unknown", ignoreCase = true) }
         },
-        nowMs: () -> Long = { System.currentTimeMillis() }
+        nowMs: () -> Long = { System.currentTimeMillis() },
+        onClearCache: () -> Unit = {
+            BuiltInDownloadEngine.clearEngineCache(context = context.applicationContext ?: context, reason = "update_stable")
+        }
     ): YtDlpUpdateOutcome {
         val appCtx = context.applicationContext ?: context
         if (isDownloadActive()) {
@@ -143,6 +146,9 @@ object YtDlpUpdateCoordinator {
                                     version = resolvedVersion,
                                     updateTimeMs = nowMs()
                                 )
+                                if (status == YoutubeDL.UpdateStatus.DONE) {
+                                    runCatching { onClearCache() }
+                                }
                                 val alreadyUpToDate = status == YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE
                                 val displayVer = resolvedVersion.ifBlank { "current" }
                                 val uiMsg = if (alreadyUpToDate) {

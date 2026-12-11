@@ -24,6 +24,7 @@ import com.example.data.model.DownloadTask
 import com.example.diagnostics.AppDiagnosticsLog
 import com.example.diagnostics.DiagCategory
 import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -45,8 +46,11 @@ internal data class ActiveEngineJob(
     val downloadDir: File,
     val tempDir: File,
     val configFile: File,
+    val infoJsonFile: File = File(jobRoot, "info.json"),
     val destroyProcess: (String) -> Boolean = { pid ->
-        runCatching { YoutubeDL.getInstance().destroyProcessById(pid) }.getOrDefault(false)
+        val killedMain = runCatching { YoutubeDL.getInstance().destroyProcessById(pid) }.getOrDefault(false)
+        val killedInfo = runCatching { YoutubeDL.getInstance().destroyProcessById("${pid}_info") }.getOrDefault(false)
+        killedMain || killedInfo
     }
 )
 
@@ -75,7 +79,7 @@ internal class EngineDownloadController {
 
     /**
      * Cancels an active download by taskId: kills the native yt-dlp process via [ActiveEngineJob.destroyProcess],
-     * cancels the coroutine job, and deletes all partial/temp/thumbnail/config files.
+     * cancels the coroutine job, and deletes all partial/temp/thumbnail/config/info-json files.
      */
     fun cancel(taskId: String): Boolean {
         cancelledIds.add(taskId)
@@ -85,7 +89,8 @@ internal class EngineDownloadController {
         BuiltInDownloadEngine.cleanupDownloadArtifacts(
             downloadDir = entry.downloadDir,
             tempDir = entry.tempDir,
-            configFile = entry.configFile
+            configFile = entry.configFile,
+            infoJsonFile = entry.infoJsonFile
         )
         runCatching {
             if (entry.jobRoot.exists()) {
@@ -97,6 +102,164 @@ internal class EngineDownloadController {
 
     fun cancelAll() {
         activeJobs.keys.toList().forEach { cancel(it) }
+    }
+}
+
+internal data class BuiltInAttemptOutput(
+    val outputFile: File,
+    val resolvedTitle: String,
+    val safeThumb: String?,
+    val videoId: String?,
+    val usedFastPath: Boolean,
+    val infoMs: Long,
+    val downloadMs: Long,
+    val convertMs: Long
+)
+
+internal suspend fun executeAttemptWithFastFallback(
+    url: String,
+    speedOptimizationsEnabled: Boolean,
+    isRetryAttempt: Boolean,
+    downloadDir: File,
+    tempDir: File,
+    configFile: File,
+    infoJsonFile: File,
+    cacheDir: File,
+    isCancelled: () -> Boolean,
+    clockMs: () -> Long,
+    onStatusFetchingInfo: () -> Unit,
+    onInfoResolved: (ParsedTrackInfo) -> Unit,
+    runSafeInfo: suspend (YoutubeDLRequest) -> ParsedTrackInfo,
+    runFastInfoRaw: suspend (YoutubeDLRequest) -> String,
+    runDownload: suspend (
+        request: YoutubeDLRequest,
+        onLine: (progress: Float, etaSeconds: Long, line: String) -> Unit
+    ) -> Unit,
+    onProgressLine: (progress: Float, etaSeconds: Long, line: String, isPostProcessing: Boolean) -> Unit,
+    findOutputAudio: (File) -> File?
+): BuiltInAttemptOutput {
+    suspend fun runSinglePath(useFastPath: Boolean): BuiltInAttemptOutput {
+        if (isCancelled()) {
+            throw CancellationException("Download cancelled")
+        }
+        onStatusFetchingInfo()
+
+        val infoStartMs = clockMs()
+        val parsedInfo = if (useFastPath) {
+            cacheDir.mkdirs()
+            val fastInfoReq = BuiltInDownloadEngine.buildFastInfoRequest(url, cacheDir)
+            val rawJson = runFastInfoRaw(fastInfoReq)
+            if (isCancelled()) {
+                throw CancellationException("Download cancelled")
+            }
+            val parsed = BuiltInDownloadEngine.parseInfoJson(rawJson, url)
+            BuiltInDownloadEngine.writeInfoJsonFile(infoJsonFile, rawJson)
+            parsed
+        } else {
+            val safeInfoReq = BuiltInDownloadEngine.buildSafeInfoRequest(url)
+            runSafeInfo(safeInfoReq)
+        }
+        val infoMs = (clockMs() - infoStartMs).coerceAtLeast(0L)
+
+        if (isCancelled()) {
+            throw CancellationException("Download cancelled")
+        }
+        onInfoResolved(parsedInfo)
+
+        downloadDir.mkdirs()
+        tempDir.mkdirs()
+        BuiltInDownloadEngine.writeCropConfigFile(configFile)
+
+        val request = if (useFastPath) {
+            BuiltInDownloadEngine.buildFastDownloadRequest(
+                infoJsonFile = infoJsonFile,
+                downloadDir = downloadDir,
+                tempDir = tempDir,
+                configFile = configFile,
+                cacheDir = cacheDir
+            )
+        } else {
+            BuiltInDownloadEngine.buildSafeDownloadRequest(
+                url = url,
+                downloadDir = downloadDir,
+                tempDir = tempDir,
+                configFile = configFile
+            )
+        }
+
+        val dlStartMs = clockMs()
+        var convertStartMs: Long? = null
+        runDownload(request) { progress, etaInSeconds, line ->
+            if (isCancelled()) return@runDownload
+            val isPostProcessing = BuiltInDownloadEngine.isPostProcessingLine(line)
+            if (isPostProcessing && convertStartMs == null) {
+                convertStartMs = clockMs()
+            }
+            onProgressLine(progress, etaInSeconds, line, isPostProcessing)
+        }
+        val dlEndMs = clockMs()
+
+        if (isCancelled()) {
+            throw CancellationException("Download cancelled")
+        }
+
+        val outputFile = findOutputAudio(downloadDir)
+            ?: throw IllegalStateException("No MP3 output file was created")
+        if (useFastPath) {
+            runCatching {
+                if (infoJsonFile.exists()) infoJsonFile.delete()
+            }
+        }
+
+        val firstConvert = convertStartMs
+        val downloadMs: Long
+        val convertMs: Long
+        if (firstConvert != null) {
+            downloadMs = (firstConvert - dlStartMs).coerceAtLeast(0L)
+            convertMs = (dlEndMs - firstConvert).coerceAtLeast(0L)
+        } else {
+            downloadMs = (dlEndMs - dlStartMs).coerceAtLeast(0L)
+            convertMs = 0L
+        }
+
+        return BuiltInAttemptOutput(
+            outputFile = outputFile,
+            resolvedTitle = parsedInfo.title,
+            safeThumb = parsedInfo.safeThumb,
+            videoId = parsedInfo.videoId,
+            usedFastPath = useFastPath,
+            infoMs = infoMs,
+            downloadMs = downloadMs,
+            convertMs = convertMs
+        )
+    }
+
+    val shouldTryFast = speedOptimizationsEnabled && !isRetryAttempt
+    if (!shouldTryFast) {
+        return runSinglePath(useFastPath = false)
+    }
+
+    return try {
+        runSinglePath(useFastPath = true)
+    } catch (fastErr: Throwable) {
+        val cancelled = isCancelled() || fastErr is CancellationException || fastErr is YoutubeDL.CanceledException
+        val rawErr = DownloadEnginePolicy.extractRawErrorText(fastErr)
+        val reason = DownloadErrorClassifier.classifyBuiltInError(
+            rawMessage = rawErr,
+            throwable = fastErr,
+            isCancelled = cancelled
+        )
+        if (!BuiltInDownloadEngine.isFastPathFallbackEligible(reason, cancelled, fastErr)) {
+            throw fastErr
+        }
+        BuiltInDownloadEngine.cleanupDownloadArtifacts(
+            downloadDir = downloadDir,
+            tempDir = tempDir,
+            configFile = configFile,
+            infoJsonFile = infoJsonFile
+        )
+        DownloadDiagnosticsLogger.logFastPathFallback(url = url, rawError = rawErr)
+        runSinglePath(useFastPath = false)
     }
 }
 
@@ -312,13 +475,6 @@ class EngineDownloadService : Service() {
         return (applicationContext as? EncordeApplication)?.downloadCaptureManager
     }
 
-    private data class BuiltInAttemptOutput(
-        val outputFile: File,
-        val resolvedTitle: String,
-        val safeThumb: String?,
-        val videoId: String?
-    )
-
     private fun launchEngineDownload(
         taskId: String,
         url: String,
@@ -338,6 +494,8 @@ class EngineDownloadService : Service() {
         val downloadDir = File(jobRoot, "out")
         val tempDir = File(jobRoot, "tmp")
         val configFile = File(jobRoot, "crop.conf")
+        val infoJsonFile = File(jobRoot, "info.json")
+        val engineCacheDir = BuiltInDownloadEngine.engineCacheDir(this)
 
         acquireWakeLock()
 
@@ -356,6 +514,11 @@ class EngineDownloadService : Service() {
 
                 // If a STABLE update is currently running, wait for it to finish before starting yt-dlp.
                 YtDlpUpdateCoordinator.awaitActiveUpdateIfAny()
+
+                val speedOptimizationsEnabled = runCatching {
+                    prefsRepo?.getSpeedOptimizationsEnabled() ?: true
+                }.getOrDefault(true)
+                val overallStartMs = SystemClock.elapsedRealtime()
 
                 val outcome = DownloadEnginePolicy.executeBuiltInWithRetryPolicy(
                     allowAutoSwitchToWebsite = allowAutoFallback,
@@ -377,10 +540,19 @@ class EngineDownloadService : Service() {
                         )
                     },
                     runNightlyUpdate = { channel ->
-                        val updateStatus = runCatching {
+                        val updateOutcome = runCatching {
                             YoutubeDL.getInstance().updateYoutubeDL(this@EngineDownloadService, channel)
-                        }.fold(
-                            onSuccess = { status -> status?.name ?: "NULL" },
+                        }
+                        val updateStatus = updateOutcome.fold(
+                            onSuccess = { status ->
+                                if (status != null) {
+                                    BuiltInDownloadEngine.clearEngineCache(
+                                        context = this@EngineDownloadService,
+                                        reason = "update_nightly"
+                                    )
+                                }
+                                status?.name ?: "NULL"
+                            },
                             onFailure = { err -> "ERROR_${err.javaClass.simpleName}" }
                         )
                         val newVersion = BuiltInDownloadEngine.refreshCachedYtDlpVersion(this@EngineDownloadService)
@@ -395,7 +567,8 @@ class EngineDownloadService : Service() {
                         BuiltInDownloadEngine.cleanupDownloadArtifacts(
                             downloadDir = downloadDir,
                             tempDir = tempDir,
-                            configFile = configFile
+                            configFile = configFile,
+                            infoJsonFile = infoJsonFile
                         )
                         manager.updateEngineTask(taskId) {
                             it.copy(
@@ -411,7 +584,7 @@ class EngineDownloadService : Service() {
                             cancelTaskId = taskId
                         )
                     },
-                    runAttempt = { _ ->
+                    runAttempt = { attemptNumber ->
                         // Wait for Application.onCreate async engine initialization if still running
                         val initState = when (val current = BuiltInDownloadEngine.state.value) {
                             is EngineInitState.Initializing -> {
@@ -431,118 +604,105 @@ class EngineDownloadService : Service() {
                             throw CancellationException("Download cancelled")
                         }
 
-                        // Step 4a (Seal pattern): getInfo (--dump-json --no-playlist -R 1 --socket-timeout 5)
-                        manager.updateEngineTask(taskId) {
-                            it.copy(statusDetail = "Fetching track info…", progressPercent = 2)
-                        }
-                        updateNotificationNow(
-                            title = "Fetching track info…",
-                            detail = AppDiagnosticsLog.safeDomain(url),
-                            progressPercent = 0,
-                            indeterminate = true,
-                            cancelTaskId = taskId
-                        )
-
-                        val info = YoutubeDL.getInstance().getInfo(BuiltInDownloadEngine.buildInfoRequest(url))
-
-                        if (controller.isCancelled(taskId)) {
-                            throw CancellationException("Download cancelled")
-                        }
-
-                        val resolvedTitle = info.title?.trim().takeIf { !it.isNullOrBlank() }
-                            ?: info.fulltitle?.trim().takeIf { !it.isNullOrBlank() }
-                            ?: "Encorde track"
-                        currentTitle = resolvedTitle
-                        val safeThumb = info.thumbnail?.trim()?.takeIf { DownloadSecurity.isSafeHttpUrl(it) }
-                        val videoId = info.id?.trim()?.takeIf { it.isNotBlank() }
-                            ?: AlbumArtCache.extractYoutubeVideoId(url)
-
-                        // Immediately show title + thumbnail in download row
-                        manager.updateEngineTask(taskId) {
-                            it.copy(
-                                fileName = resolvedTitle,
-                                thumbnailUrl = safeThumb,
-                                progressPercent = 5,
-                                statusDetail = "Starting download…"
-                            )
-                        }
-                        updateNotificationNow(
-                            title = resolvedTitle,
-                            detail = "Starting download…",
-                            progressPercent = 5,
-                            indeterminate = false,
-                            cancelTaskId = taskId
-                        )
-
-                        // Step 4b (Seal pattern): execute with separate argument list & square-crop config file
-                        downloadDir.mkdirs()
-                        tempDir.mkdirs()
-                        BuiltInDownloadEngine.writeCropConfigFile(configFile)
-
-                        val request = BuiltInDownloadEngine.buildDownloadRequest(
+                        executeAttemptWithFastFallback(
                             url = url,
+                            speedOptimizationsEnabled = speedOptimizationsEnabled,
+                            isRetryAttempt = attemptNumber > 1,
                             downloadDir = downloadDir,
                             tempDir = tempDir,
-                            configFile = configFile
-                        )
-
-                        YoutubeDL.getInstance().execute(request, processId) { progress, etaInSeconds, line ->
-                            if (controller.isCancelled(taskId)) return@execute
-                            val isPostProcessing = line.contains("[ExtractAudio]", ignoreCase = true) ||
-                                line.contains("[ffmpeg]", ignoreCase = true) ||
-                                line.contains("[EmbedThumbnail]", ignoreCase = true) ||
-                                line.contains("[Metadata]", ignoreCase = true) ||
-                                line.contains("[ThumbnailsConvertor]", ignoreCase = true)
-
-                            val pct = when {
-                                isPostProcessing -> 95
-                                progress >= 0f -> (5 + (progress * 0.89f).toInt()).coerceIn(5, 94)
-                                else -> 10
-                            }
-                            val etaText = BuiltInDownloadEngine.formatEtaSeconds(etaInSeconds)
-                            val detail = when {
-                                isPostProcessing -> "Converting to MP3 & cropping cover…"
-                                progress >= 0f && etaText != null -> "${progress.toInt().coerceIn(0, 100)}% · ETA $etaText"
-                                progress >= 0f -> "${progress.toInt().coerceIn(0, 100)}%"
-                                else -> "Downloading…"
-                            }
-
-                            manager.updateEngineTask(taskId) { task ->
-                                if (task.status == DownloadStatus.DOWNLOADING) {
-                                    task.copy(
-                                        progressPercent = maxOf(task.progressPercent, pct),
-                                        statusDetail = detail
-                                    )
-                                } else {
-                                    task
+                            configFile = configFile,
+                            infoJsonFile = infoJsonFile,
+                            cacheDir = engineCacheDir,
+                            isCancelled = { controller.isCancelled(taskId) },
+                            clockMs = { SystemClock.elapsedRealtime() },
+                            onStatusFetchingInfo = {
+                                manager.updateEngineTask(taskId) {
+                                    it.copy(statusDetail = "Fetching track info…", progressPercent = 2)
                                 }
-                            }
-
-                            val now = SystemClock.uptimeMillis()
-                            if (now - lastNotificationUpdateMs >= 400L || isPostProcessing) {
-                                lastNotificationUpdateMs = now
                                 updateNotificationNow(
-                                    title = currentTitle,
-                                    detail = detail,
-                                    progressPercent = pct,
+                                    title = "Fetching track info…",
+                                    detail = AppDiagnosticsLog.safeDomain(url),
+                                    progressPercent = 0,
+                                    indeterminate = true,
+                                    cancelTaskId = taskId
+                                )
+                            },
+                            onInfoResolved = { parsed ->
+                                currentTitle = parsed.title
+                                manager.updateEngineTask(taskId) {
+                                    it.copy(
+                                        fileName = parsed.title,
+                                        thumbnailUrl = parsed.safeThumb,
+                                        progressPercent = 5,
+                                        statusDetail = "Starting download…"
+                                    )
+                                }
+                                updateNotificationNow(
+                                    title = parsed.title,
+                                    detail = "Starting download…",
+                                    progressPercent = 5,
                                     indeterminate = false,
                                     cancelTaskId = taskId
                                 )
-                            }
-                        }
+                            },
+                            runSafeInfo = { infoReq ->
+                                val info = YoutubeDL.getInstance().getInfo(infoReq)
+                                val resolvedTitle = info.title?.trim().takeIf { !it.isNullOrBlank() }
+                                    ?: info.fulltitle?.trim().takeIf { !it.isNullOrBlank() }
+                                    ?: "Encorde track"
+                                val safeThumb = info.thumbnail?.trim()?.takeIf { DownloadSecurity.isSafeHttpUrl(it) }
+                                val videoId = info.id?.trim()?.takeIf { it.isNotBlank() }
+                                    ?: AlbumArtCache.extractYoutubeVideoId(url)
+                                ParsedTrackInfo(
+                                    title = resolvedTitle,
+                                    safeThumb = safeThumb,
+                                    videoId = videoId
+                                )
+                            },
+                            runFastInfoRaw = { fastInfoReq ->
+                                YoutubeDL.getInstance().execute(fastInfoReq, "${processId}_info").out.orEmpty()
+                            },
+                            runDownload = { downloadReq, onLine ->
+                                YoutubeDL.getInstance().execute(downloadReq, processId, onLine)
+                            },
+                            onProgressLine = { progress, etaInSeconds, _, isPostProcessing ->
+                                val pct = when {
+                                    isPostProcessing -> 95
+                                    progress >= 0f -> (5 + (progress * 0.89f).toInt()).coerceIn(5, 94)
+                                    else -> 10
+                                }
+                                val etaText = BuiltInDownloadEngine.formatEtaSeconds(etaInSeconds)
+                                val detail = when {
+                                    isPostProcessing -> "Converting to MP3 & cropping cover…"
+                                    progress >= 0f && etaText != null -> "${progress.toInt().coerceIn(0, 100)}% · ETA $etaText"
+                                    progress >= 0f -> "${progress.toInt().coerceIn(0, 100)}%"
+                                    else -> "Downloading…"
+                                }
 
-                        if (controller.isCancelled(taskId)) {
-                            throw CancellationException("Download cancelled")
-                        }
+                                manager.updateEngineTask(taskId) { task ->
+                                    if (task.status == DownloadStatus.DOWNLOADING) {
+                                        task.copy(
+                                            progressPercent = maxOf(task.progressPercent, pct),
+                                            statusDetail = detail
+                                        )
+                                    } else {
+                                        task
+                                    }
+                                }
 
-                        val outputFile = findDownloadedAudioFile(downloadDir)
-                            ?: throw IllegalStateException("No MP3 output file was created")
-
-                        BuiltInAttemptOutput(
-                            outputFile = outputFile,
-                            resolvedTitle = resolvedTitle,
-                            safeThumb = safeThumb,
-                            videoId = videoId
+                                val now = SystemClock.uptimeMillis()
+                                if (now - lastNotificationUpdateMs >= 400L || isPostProcessing) {
+                                    lastNotificationUpdateMs = now
+                                    updateNotificationNow(
+                                        title = currentTitle,
+                                        detail = detail,
+                                        progressPercent = pct,
+                                        indeterminate = false,
+                                        cancelTaskId = taskId
+                                    )
+                                }
+                            },
+                            findOutputAudio = ::findDownloadedAudioFile
                         )
                     }
                 )
@@ -561,6 +721,7 @@ class EngineDownloadService : Service() {
                             cancelTaskId = taskId
                         )
 
+                        val importStartMs = SystemClock.elapsedRealtime()
                         // Step 5: Shared import pipeline (untouched)
                         manager.importVerifiedLocalAudioFile(
                             taskId = taskId,
@@ -569,6 +730,26 @@ class EngineDownloadService : Service() {
                             sourceUrl = url,
                             thumbnailUrl = result.safeThumb,
                             youtubeVideoId = result.videoId
+                        )
+                        val importEndMs = SystemClock.elapsedRealtime()
+                        val importMs = (importEndMs - importStartMs).coerceAtLeast(0L)
+                        val totalMs = (importEndMs - overallStartMs).coerceAtLeast(0L)
+                        val elapsedLabel = BuiltInDownloadEngine.formatElapsedDuration(totalMs)
+                        manager.updateEngineTask(taskId) { task ->
+                            if (task.status == DownloadStatus.SAVED) {
+                                task.copy(statusDetail = elapsedLabel)
+                            } else {
+                                task
+                            }
+                        }
+                        DownloadDiagnosticsLogger.logTiming(
+                            url = url,
+                            path = if (result.usedFastPath) "fast" else "safe",
+                            infoMs = result.infoMs,
+                            downloadMs = result.downloadMs,
+                            convertMs = result.convertMs,
+                            importMs = importMs,
+                            totalMs = totalMs
                         )
                         DownloadDiagnosticsLogger.logFinish(
                             engine = DownloadEngine.BUILT_IN,
@@ -642,11 +823,12 @@ class EngineDownloadService : Service() {
                     )
                 }
             } finally {
-                // Always clean up leftover thumbnail, config, temp, and working files
+                // Always clean up leftover thumbnail, config, temp, info json, and working files
                 BuiltInDownloadEngine.cleanupDownloadArtifacts(
                     downloadDir = downloadDir,
                     tempDir = tempDir,
-                    configFile = configFile
+                    configFile = configFile,
+                    infoJsonFile = infoJsonFile
                 )
                 runCatching {
                     if (jobRoot.exists()) {
@@ -670,7 +852,8 @@ class EngineDownloadService : Service() {
                 jobRoot = jobRoot,
                 downloadDir = downloadDir,
                 tempDir = tempDir,
-                configFile = configFile
+                configFile = configFile,
+                infoJsonFile = infoJsonFile
             )
         )
     }

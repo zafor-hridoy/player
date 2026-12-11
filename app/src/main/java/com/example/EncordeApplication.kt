@@ -46,6 +46,9 @@ open class EncordeApplication : Application(), ImageLoaderFactory {
         AppDiagnosticsLog.attach(this)
         BuiltInDownloadEngine.initAsync(this)
         appInitScope.launch {
+            runCatching {
+                BuiltInDownloadEngine.trimEngineCacheIfOverLimit(this@EncordeApplication)
+            }
             val enabled = runCatching { preferencesRepository.getAutoUpdateEngineEnabled() }
                 .getOrDefault(true)
             EngineAutoUpdateWorker.syncSchedule(this@EncordeApplication, enabled)

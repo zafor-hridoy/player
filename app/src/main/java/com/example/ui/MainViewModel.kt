@@ -55,6 +55,7 @@ import com.example.data.search.PreNormalizedSong
 import com.example.data.search.SearchEngine
 import com.example.data.search.SearchFilter
 import com.example.data.search.SearchResults
+import com.example.downloader.BuiltInDownloadEngine
 import com.example.downloader.DownloadCaptureManager
 import com.example.downloader.DownloadEngine
 import com.example.downloader.DownloadEngineChoice
@@ -375,6 +376,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val downloadTasks: StateFlow<List<DownloadTask>> = downloadManager.tasks
     val isEngineUpdating: StateFlow<Boolean> = YtDlpUpdateCoordinator.isUpdating
     val engineUpdateMessage: StateFlow<String?> = YtDlpUpdateCoordinator.lastUpdateMessage
+    private val _engineCacheMessage = MutableStateFlow<String?>(null)
+    val engineCacheMessage: StateFlow<String?> = _engineCacheMessage.asStateFlow()
 
     // Optimistic UI overlays so taps reflect on frame 0 without awaiting Room writes
     private val optimisticFavoriteOverrides = MutableStateFlow<Map<String, Boolean>>(emptyMap())
@@ -1420,6 +1423,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 trigger = "manual",
                 prefsRepo = prefsRepo
             )
+        }
+    }
+
+    fun setSpeedOptimizations(enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            prefsRepo.setSpeedOptimizations(enabled)
+        }
+    }
+
+    fun clearEngineCache() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val freedBytes = BuiltInDownloadEngine.clearEngineCache(
+                context = getApplication(),
+                reason = "settings"
+            )
+            _engineCacheMessage.value = if (freedBytes >= 1024L * 1024L) {
+                String.format(java.util.Locale.US, "Cleared %.1f MB", freedBytes / (1024.0 * 1024.0))
+            } else if (freedBytes > 0L) {
+                "Cleared ${(freedBytes / 1024L).coerceAtLeast(1L)} KB"
+            } else {
+                "Cache cleared"
+            }
         }
     }
 

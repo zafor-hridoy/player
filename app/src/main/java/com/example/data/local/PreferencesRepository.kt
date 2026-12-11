@@ -120,7 +120,8 @@ data class PlayerPreferences(
     val downloadEngineChoice: DownloadEngineChoice = DownloadEngineChoice.BUILT_IN,
     val autoUpdateEngine: Boolean = true,
     val ytDlpVersion: String = "",
-    val ytDlpUpdateTimeMs: Long = 0L
+    val ytDlpUpdateTimeMs: Long = 0L,
+    val speedOptimizations: Boolean = true
 ) {
     constructor(
         themeMode: AppThemeMode = AppThemeMode.DARK,
@@ -150,7 +151,8 @@ data class PlayerPreferences(
         downloadEngineChoice: DownloadEngineChoice = DownloadEngineChoice.BUILT_IN,
         autoUpdateEngine: Boolean = true,
         ytDlpVersion: String = "",
-        ytDlpUpdateTimeMs: Long = 0L
+        ytDlpUpdateTimeMs: Long = 0L,
+        speedOptimizations: Boolean = true
     ) : this(
         themeMode = themeMode,
         animationStyle = animationStyle,
@@ -179,7 +181,8 @@ data class PlayerPreferences(
         downloadEngineChoice = downloadEngineChoice,
         autoUpdateEngine = autoUpdateEngine,
         ytDlpVersion = ytDlpVersion,
-        ytDlpUpdateTimeMs = ytDlpUpdateTimeMs
+        ytDlpUpdateTimeMs = ytDlpUpdateTimeMs,
+        speedOptimizations = speedOptimizations
     )
 
     fun sortForTab(tab: SortTabKey): TabSortOrder = when (tab) {
@@ -237,6 +240,7 @@ class PreferencesRepository(context: Context) {
         val AUTO_UPDATE_ENGINE = booleanPreferencesKey("auto_update_engine")
         val YTDLP_VERSION = stringPreferencesKey("ytdlp_version")
         val YTDLP_UPDATE_TIME = longPreferencesKey("ytdlp_update_time")
+        val SPEED_OPTIMIZATIONS = booleanPreferencesKey("speed_optimizations")
     }
 
     val preferencesFlow: Flow<PlayerPreferences> = appContext.dataStore.data.map { prefs ->
@@ -300,7 +304,8 @@ class PreferencesRepository(context: Context) {
                 ?: DownloadEngineChoice.BUILT_IN,
             autoUpdateEngine = prefs[Keys.AUTO_UPDATE_ENGINE] ?: true,
             ytDlpVersion = prefs[Keys.YTDLP_VERSION].orEmpty(),
-            ytDlpUpdateTimeMs = prefs[Keys.YTDLP_UPDATE_TIME] ?: 0L
+            ytDlpUpdateTimeMs = prefs[Keys.YTDLP_UPDATE_TIME] ?: 0L,
+            speedOptimizations = prefs[Keys.SPEED_OPTIMIZATIONS] ?: true
         )
     }
 
@@ -546,5 +551,13 @@ class PreferencesRepository(context: Context) {
 
     suspend fun getAutoUpdateEngineEnabled(): Boolean {
         return appContext.dataStore.data.map { it[Keys.AUTO_UPDATE_ENGINE] ?: true }.first()
+    }
+
+    suspend fun setSpeedOptimizations(enabled: Boolean) {
+        appContext.dataStore.edit { it[Keys.SPEED_OPTIMIZATIONS] = enabled }
+    }
+
+    suspend fun getSpeedOptimizationsEnabled(): Boolean {
+        return appContext.dataStore.data.map { it[Keys.SPEED_OPTIMIZATIONS] ?: true }.first()
     }
 }

@@ -1507,6 +1507,7 @@ private fun PulseWaveRoot(
                 ) {
                     val isEngineUpdating by viewModel.isEngineUpdating.collectAsStateWithLifecycle()
                     val engineUpdateMessage by viewModel.engineUpdateMessage.collectAsStateWithLifecycle()
+                    val engineCacheMessage by viewModel.engineCacheMessage.collectAsStateWithLifecycle()
                     SettingsScreen(
                         preferences = prefs,
                         discoveredFolders = libraryState.discoveredFolders,
@@ -1532,7 +1533,10 @@ private fun PulseWaveRoot(
                         },
                         onUpdateEngineNow = viewModel::triggerManualEngineUpdate,
                         onAutoUpdateEngineChange = viewModel::setAutoUpdateEngine,
-                        onDownloadEngineChoiceChange = viewModel::setDownloadEngineChoice
+                        onDownloadEngineChoiceChange = viewModel::setDownloadEngineChoice,
+                        engineCacheMessage = engineCacheMessage,
+                        onClearEngineCache = viewModel::clearEngineCache,
+                        onSpeedOptimizationsChange = viewModel::setSpeedOptimizations
                     )
                 }
             }

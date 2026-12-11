@@ -2607,6 +2607,17 @@ private fun DownloadTaskRow(
                                 color = tokens.textSecondary,
                                 modifier = Modifier.testTag("download_source_label")
                             )
+                            val durationDetail = task.statusDetail
+                            if (!durationDetail.isNullOrBlank()) {
+                                Text(
+                                    text = "· $durationDetail",
+                                    style = PulseType.tabularCaption,
+                                    color = tokens.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.testTag("download_duration_label")
+                                )
+                            }
                         }
                     }
                     DownloadStatus.FAILED -> {

@@ -3,6 +3,7 @@ package com.example.ui.screens
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -44,6 +45,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.BuildConfig
 import com.example.diagnostics.AppDiagnosticsLog
 import com.example.diagnostics.DiagEvent
+import com.example.ui.components.PulseSwitch
 import com.example.ui.theme.EncordeThemeTokens
 import com.example.ui.theme.PulseRadius
 import com.example.ui.theme.PulseSpace
@@ -52,7 +54,9 @@ import kotlinx.coroutines.delay
 
 @Composable
 fun DiagnosticsScreen(
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    speedOptimizationsEnabled: Boolean = true,
+    onSpeedOptimizationsChange: (Boolean) -> Unit = {}
 ) {
     BackHandler(onBack = onBack)
     val tokens = EncordeThemeTokens
@@ -126,6 +130,38 @@ fun DiagnosticsScreen(
                     color = tokens.accent
                 )
             }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = PulseSpace.Screen, vertical = 4.dp)
+                .clip(RoundedCornerShape(PulseRadius.Row))
+                .background(tokens.surface)
+                .border(1.dp, tokens.outline, RoundedCornerShape(PulseRadius.Row))
+                .clickable { onSpeedOptimizationsChange(!speedOptimizationsEnabled) }
+                .padding(horizontal = 12.dp, vertical = 10.dp)
+                .testTag("diagnostics_speed_optimizations_row"),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Speed optimizations",
+                    style = PulseType.bodyStrong,
+                    color = tokens.textPrimary
+                )
+                Text(
+                    text = "Cache yt-dlp extractor data, reuse info JSON, and chunk HTTP downloads",
+                    style = PulseType.caption,
+                    color = tokens.textSecondary
+                )
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            PulseSwitch(
+                checked = speedOptimizationsEnabled,
+                onCheckedChange = onSpeedOptimizationsChange,
+                modifier = Modifier.testTag("switch_speed_optimizations")
+            )
         }
 
         if (events.isEmpty()) {
