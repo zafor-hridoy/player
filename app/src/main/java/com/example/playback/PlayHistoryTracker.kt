@@ -1,5 +1,7 @@
 package com.example.playback
 
+import com.example.data.model.canonicalTrackUri
+
 /**
  * Tracks accumulated real playback time for the currently playing track inside [PlaybackService].
  *
@@ -17,17 +19,19 @@ class PlayHistoryTracker {
 
     fun currentAccumulatedMs(): Long = accumulatedPlayMs
 
-    fun isTrackCounted(trackUri: String?): Boolean =
-        !trackUri.isNullOrBlank() && trackUri == activeTrackUri && countedCurrentPlayback
+    fun isTrackCounted(trackUri: String?): Boolean {
+        val canonical = trackUri?.takeIf { it.isNotBlank() }?.let(::canonicalTrackUri) ?: return false
+        return canonical == activeTrackUri && countedCurrentPlayback
+    }
 
     fun onTrackChanged(trackUri: String?) {
-        activeTrackUri = trackUri
+        activeTrackUri = trackUri?.takeIf { it.isNotBlank() }?.let(::canonicalTrackUri)
         accumulatedPlayMs = 0L
         countedCurrentPlayback = false
     }
 
     fun onPlaybackRestarted(trackUri: String?) {
-        activeTrackUri = trackUri
+        activeTrackUri = trackUri?.takeIf { it.isNotBlank() }?.let(::canonicalTrackUri)
         accumulatedPlayMs = 0L
         countedCurrentPlayback = false
     }
@@ -39,15 +43,16 @@ class PlayHistoryTracker {
         isSeek: Boolean,
         newPositionMs: Long
     ) {
-        if (newTrackUri.isNullOrBlank()) return
-        if (oldTrackUri != newTrackUri || newTrackUri != activeTrackUri) {
-            onTrackChanged(newTrackUri)
+        val canonicalNew = newTrackUri?.takeIf { it.isNotBlank() }?.let(::canonicalTrackUri) ?: return
+        val canonicalOld = oldTrackUri?.takeIf { it.isNotBlank() }?.let(::canonicalTrackUri)
+        if (canonicalOld != canonicalNew || canonicalNew != activeTrackUri) {
+            onTrackChanged(canonicalNew)
             return
         }
         when {
-            isAutoTransition -> onPlaybackRestarted(newTrackUri)
+            isAutoTransition -> onPlaybackRestarted(canonicalNew)
             isSeek && newPositionMs < RESTART_SEEK_THRESHOLD_MS && countedCurrentPlayback -> {
-                onPlaybackRestarted(newTrackUri)
+                onPlaybackRestarted(canonicalNew)
             }
         }
     }
@@ -61,9 +66,9 @@ class PlayHistoryTracker {
         playedDeltaMs: Long,
         durationMs: Long
     ): Boolean {
-        if (trackUri.isNullOrBlank()) return false
-        if (trackUri != activeTrackUri) {
-            onTrackChanged(trackUri)
+        val canonical = trackUri?.takeIf { it.isNotBlank() }?.let(::canonicalTrackUri) ?: return false
+        if (canonical != activeTrackUri) {
+            onTrackChanged(canonical)
         }
         if (playedDeltaMs > 0L) {
             accumulatedPlayMs += playedDeltaMs

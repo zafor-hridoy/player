@@ -37,7 +37,8 @@ class LibrarySyncWorker(
             val db = PulseWaveDatabase.getInstance(appCtx)
             val scanner = MediaStoreScanner(appCtx)
             val repository = MusicRepository(db.musicDao(), scanner)
-            val prefs = PreferencesRepository(appCtx).preferencesFlow.first()
+            val prefsRepo = PreferencesRepository(appCtx)
+            val prefs = prefsRepo.preferencesFlow.first()
 
             val mode = inputData.getString(KEY_MODE) ?: MODE_SCAN_AND_BACKFILL
             if (mode == MODE_BACKFILL_ONLY || mode == MODE_SCAN_AND_BACKFILL) {
@@ -58,10 +59,41 @@ class LibrarySyncWorker(
                         excludedFolders = prefs.excludedFolders,
                         hideMessagingAudio = prefs.hideMessagingAudio
                     )
+                    val queriedTrashed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        AndroidDeviceDeleteGateway.queryTrashedSongsOrNull(appCtx)
+                    } else {
+                        emptyList()
+                    }
+                    val trashQueryFailed = queriedTrashed == null
+                    val trashedUris = queriedTrashed.orEmpty()
+                        .mapTo(HashSet()) { com.example.data.model.canonicalContentUri(it.contentUri) }
+                    val scanSucceeded = !scanResult.queryFailed && !trashQueryFailed
+                    val existingSongCount = db.musicDao().getAllSongUrisSync().size
                     repository.syncScannedSongs(
                         songs = scanResult.songEntities,
                         excludedUris = scanResult.excludedUris,
-                        hasAudioPermission = true
+                        hasAudioPermission = true,
+                        trashedUris = trashedUris,
+                        mediaStoreQueryFailed = !scanSucceeded
+                    )
+                    val presentUris = buildSet {
+                        scanResult.songEntities.forEach { add(it.contentUri) }
+                        addAll(scanResult.excludedUris)
+                    }
+                    if (scanSucceeded && (presentUris.isNotEmpty() || existingSongCount == 0)) {
+                        prefsRepo.markPostMigrationV10ScanCompleted(true)
+                        if (scanResult.scannedVolumeNames.isNotEmpty()) {
+                            prefsRepo.recordLibraryStorageVolumes(scanResult.scannedVolumeNames)
+                        }
+                    }
+                    repository.repairOrphanedLibraryData(
+                        context = appCtx,
+                        knownPresentMediaUris = presentUris,
+                        knownTrashedUris = if (trashQueryFailed) null else trashedUris,
+                        hasAudioPermission = true,
+                        mediaStoreQueryFailed = !scanSucceeded,
+                        hasCompletedPostMigrationScan = prefsRepo.isPostMigrationV10ScanCompleted(),
+                        recordedLibraryVolumes = prefsRepo.getLibraryStorageVolumes()
                     )
                 }
             }

@@ -241,6 +241,8 @@ class PreferencesRepository(context: Context) {
         val YTDLP_VERSION = stringPreferencesKey("ytdlp_version")
         val YTDLP_UPDATE_TIME = longPreferencesKey("ytdlp_update_time")
         val SPEED_OPTIMIZATIONS = booleanPreferencesKey("speed_optimizations")
+        val POST_MIGRATION_V10_SCAN_COMPLETED = booleanPreferencesKey("post_migration_v10_scan_completed")
+        val LIBRARY_STORAGE_VOLUMES = stringSetPreferencesKey("library_storage_volumes")
     }
 
     val preferencesFlow: Flow<PlayerPreferences> = appContext.dataStore.data.map { prefs ->
@@ -254,7 +256,13 @@ class PreferencesRepository(context: Context) {
             .getOrDefault(BeatVisualsMode.FULL)
         val isCleanV4 = prefs[Keys.DSP_CLEAN_V4] == true
         val rawQueue = prefs[Keys.LAST_QUEUE_URIS].orEmpty()
-        val queueUris = if (rawQueue.isBlank()) emptyList() else rawQueue.split("\n").filter { it.isNotBlank() }
+        val queueUris = if (rawQueue.isBlank()) {
+            emptyList()
+        } else {
+            rawQueue.split("\n")
+                .filter { it.isNotBlank() }
+                .map { com.example.data.model.canonicalTrackUri(it) }
+        }
 
         val shuffle = prefs[Keys.SHUFFLE] ?: false
         val repeatMode = prefs[Keys.REPEAT_MODE] ?: 0
@@ -382,7 +390,9 @@ class PreferencesRepository(context: Context) {
         shuffleEnabled: Boolean,
         repeatMode: Int
     ) {
-        val trimmed = queueUris.take(250)
+        val trimmed = queueUris
+            .map { com.example.data.model.canonicalTrackUri(it) }
+            .take(250)
         val safeIdx = currentIndex.coerceIn(0, (trimmed.size - 1).coerceAtLeast(0))
         appContext.dataStore.edit {
             it[Keys.LAST_QUEUE_URIS] = trimmed.joinToString("\n")
@@ -409,11 +419,16 @@ class PreferencesRepository(context: Context) {
 
     suspend fun removeUrisFromSavedSession(removedUris: Set<String>) {
         if (removedUris.isEmpty()) return
+        val expanded = com.example.data.model.expandContentUriVariants(removedUris).toHashSet()
         appContext.dataStore.edit { prefs ->
             val raw = prefs[Keys.LAST_QUEUE_URIS].orEmpty()
             if (raw.isBlank()) return@edit
             val current = raw.split("\n").filter { it.isNotBlank() }
-            val remaining = current.filterNot { it in removedUris }
+            val remaining = current
+                .filterNot {
+                    it in expanded || com.example.data.model.canonicalTrackUri(it) in expanded
+                }
+                .map { com.example.data.model.canonicalTrackUri(it) }
             if (remaining.isEmpty()) {
                 prefs.remove(Keys.LAST_QUEUE_URIS)
                 prefs.remove(Keys.LAST_INDEX)
@@ -559,5 +574,26 @@ class PreferencesRepository(context: Context) {
 
     suspend fun getSpeedOptimizationsEnabled(): Boolean {
         return appContext.dataStore.data.map { it[Keys.SPEED_OPTIMIZATIONS] ?: true }.first()
+    }
+
+    suspend fun isPostMigrationV10ScanCompleted(): Boolean {
+        return appContext.dataStore.data.map { it[Keys.POST_MIGRATION_V10_SCAN_COMPLETED] ?: false }.first()
+    }
+
+    suspend fun markPostMigrationV10ScanCompleted(completed: Boolean = true) {
+        appContext.dataStore.edit { it[Keys.POST_MIGRATION_V10_SCAN_COMPLETED] = completed }
+    }
+
+    suspend fun getLibraryStorageVolumes(): Set<String> {
+        return appContext.dataStore.data.map { it[Keys.LIBRARY_STORAGE_VOLUMES] ?: emptySet() }.first()
+    }
+
+    suspend fun recordLibraryStorageVolumes(volumeNames: Set<String>) {
+        val cleaned = volumeNames.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
+        if (cleaned.isEmpty()) return
+        appContext.dataStore.edit { prefs ->
+            val current = prefs[Keys.LIBRARY_STORAGE_VOLUMES] ?: emptySet()
+            prefs[Keys.LIBRARY_STORAGE_VOLUMES] = current + cleaned
+        }
     }
 }

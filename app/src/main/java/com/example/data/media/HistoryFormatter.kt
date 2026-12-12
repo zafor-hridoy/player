@@ -206,24 +206,29 @@ object HistoryFormatter {
         timeZone: TimeZone = TimeZone.getDefault()
     ): WeeklyHistorySummary {
         if (events.isEmpty()) return WeeklyHistorySummary()
+        val canonicalTracksByUri = HashMap<String, AudioTrack>(visibleTracksByUri.size * 2)
+        visibleTracksByUri.forEach { (uri, track) ->
+            canonicalTracksByUri[com.example.data.model.canonicalTrackUri(uri)] = track
+        }
         val weekStartMs = startOfDayCalendar(nowMs, timeZone).apply {
             add(Calendar.DAY_OF_YEAR, -6)
         }.timeInMillis
         val weekEvents = events.filter {
-            it.playedAt >= weekStartMs && visibleTracksByUri.containsKey(it.songId)
+            it.playedAt >= weekStartMs &&
+                canonicalTracksByUri.containsKey(com.example.data.model.canonicalTrackUri(it.songId))
         }
         if (weekEvents.isEmpty()) return WeeklyHistorySummary()
 
         val totalListenedMs = weekEvents.sumOf { it.listenedMs.coerceAtLeast(0L) }
-        val groupedBySong = weekEvents.groupBy { it.songId }
+        val groupedBySong = weekEvents.groupBy { com.example.data.model.canonicalTrackUri(it.songId) }
         val topEntry = groupedBySong.entries
             .sortedWith(
                 compareByDescending<Map.Entry<String, List<PlayEventEntity>>> { it.value.size }
                     .thenByDescending { it.value.maxOfOrNull { ev -> ev.playedAt } ?: 0L }
             )
-            .firstOrNull { visibleTracksByUri.containsKey(it.key) }
+            .firstOrNull { canonicalTracksByUri.containsKey(it.key) }
 
-        val topTrack = topEntry?.key?.let { visibleTracksByUri[it] }
+        val topTrack = topEntry?.key?.let { canonicalTracksByUri[it] }
         return WeeklyHistorySummary(
             playCount = weekEvents.size,
             totalListenedMs = totalListenedMs,
@@ -264,16 +269,34 @@ object HistoryFormatter {
         fallbackTracksByUri: Map<String, AudioTrack> = emptyMap(),
         favoriteUris: Set<String> = emptySet()
     ): AudioTrack {
-        fallbackTracksByUri[songId]?.let { return it }
+        val canonicalUri = com.example.data.model.canonicalTrackUri(songId)
+        val canonicalFavs = if (favoriteUris.isEmpty()) {
+            emptySet()
+        } else {
+            favoriteUris.mapTo(HashSet(favoriteUris.size)) { com.example.data.model.canonicalTrackUri(it) }
+        }
+        val matched = fallbackTracksByUri[canonicalUri]
+            ?: fallbackTracksByUri[songId]
+            ?: fallbackTracksByUri.entries.firstOrNull {
+                com.example.data.model.canonicalTrackUri(it.key) == canonicalUri
+            }?.value
+        if (matched != null) {
+            val resolvedFav = matched.isFavorite || canonicalUri in canonicalFavs
+            return if (matched.contentUri != canonicalUri || matched.isFavorite != resolvedFav) {
+                matched.copy(contentUri = canonicalUri, isFavorite = resolvedFav)
+            } else {
+                matched
+            }
+        }
         val resolvedTitle = displayTitle?.takeIf { it.isNotBlank() }
             ?: rawTitle?.takeIf { it.isNotBlank() }
-            ?: songId.substringAfterLast('/')
+            ?: canonicalUri.substringAfterLast('/')
         val resolvedArtist = displayArtist?.takeIf { it.isNotBlank() }
             ?: rawArtist?.takeIf { it.isNotBlank() }
             ?: "Unknown artist"
         return AudioTrack(
             id = mediaStoreId ?: -eventId,
-            contentUri = songId,
+            contentUri = canonicalUri,
             title = resolvedTitle,
             artist = resolvedArtist,
             album = album?.ifBlank { "Single" } ?: "Single",
@@ -283,7 +306,7 @@ object HistoryFormatter {
             sizeBytes = sizeBytes ?: 0L,
             albumArtUri = albumArtUri,
             dateAddedSec = dateAddedSec ?: (playedAt / 1000L),
-            isFavorite = songId in favoriteUris,
+            isFavorite = canonicalUri in canonicalFavs,
             relativePath = relativePath.orEmpty(),
             displayTitle = resolvedTitle,
             displayArtist = resolvedArtist,

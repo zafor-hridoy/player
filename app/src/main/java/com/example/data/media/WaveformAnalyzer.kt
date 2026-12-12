@@ -76,22 +76,24 @@ object WaveformAnalyzer {
     fun getCachedEnvelope(trackUri: String): LoudnessEnvelope? =
         envelopeMemoryCache.get(normalizeKey(trackUri))
 
-    fun deleteForTrack(context: Context, trackUri: String) {
+    fun deleteForTrack(context: Context, trackUri: String, songId: String? = null) {
         if (trackUri.isBlank()) return
-        val norm = normalizeKey(trackUri)
-        memoryCache.remove(norm)
-        envelopeMemoryCache.remove(norm)
-        inFlight.remove(norm)?.cancel()
-        envelopeInFlight.remove(norm)?.cancel()
-        runCatching {
-            val wf = cacheFile(context, "waveforms", norm, ".bin")
-            if (wf.exists()) wf.delete()
+        com.example.data.model.contentUriVariants(trackUri).forEach { variant ->
+            val norm = normalizeKey(variant)
+            memoryCache.remove(norm)
+            envelopeMemoryCache.remove(norm)
+            inFlight.remove(norm)?.cancel()
+            envelopeInFlight.remove(norm)?.cancel()
+            runCatching {
+                val wf = cacheFile(context, "waveforms", norm, ".bin")
+                if (wf.exists()) wf.delete()
+            }
+            runCatching {
+                val env = cacheFile(context, "envelopes", norm, "_20hz.bin")
+                if (env.exists()) env.delete()
+            }
         }
-        runCatching {
-            val env = cacheFile(context, "envelopes", norm, "_20hz.bin")
-            if (env.exists()) env.delete()
-        }
-        AudioFftSpectrumBeatAnalyzer.deleteForTrack(context, trackUri)
+        AudioFftSpectrumBeatAnalyzer.deleteForTrack(context, trackUri, songId)
     }
 
     suspend fun getOrAnalyze(context: Context, trackUri: String): FloatArray {
@@ -854,7 +856,7 @@ object WaveformAnalyzer {
     }
 
     private fun normalizeKey(key: String): String =
-        key.replace("content://media/external_primary/", "content://media/external/")
+        com.example.data.model.canonicalTrackUri(key)
 
     private fun cacheFile(context: Context, folder: String, key: String, ext: String): File {
         val md = MessageDigest.getInstance("SHA-256").digest(key.toByteArray())

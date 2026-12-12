@@ -81,11 +81,18 @@ class DuplicateGroupingTest {
             sizeBytes = 9_437_184L,
             durationMs = 210_450L // +0.45s (<= 0.5s tolerance)
         )
+        val sameAudioFingerprint: (AudioTrack) -> String? = { "sha256_identical_audio_payload" }
 
-        val assigned = DuplicateSongGrouper.assignGroupIds(listOf(copyA, copyB))
+        val assigned = DuplicateSongGrouper.assignGroupIds(
+            tracks = listOf(copyA, copyB),
+            audioFingerprintProvider = sameAudioFingerprint
+        )
         assertEquals(assigned[0].groupId, assigned[1].groupId)
 
-        val groups = DuplicateSongGrouper.groupTracks(listOf(copyA, copyB))
+        val groups = DuplicateSongGrouper.groupTracks(
+            tracks = listOf(copyA, copyB),
+            audioFingerprintProvider = sameAudioFingerprint
+        )
         assertEquals(1, groups.size)
         assertEquals(2, groups.first().copies.size)
     }
@@ -138,7 +145,7 @@ class DuplicateGroupingTest {
     }
 
     @Test
-    fun primarySelection_followsBitrateThenFolderThenOldestAge() {
+    fun primarySelection_followsBitrateThenFolderThenNewestExistingCopy() {
         // 1. Highest bitrate wins over folder and age
         val lowBitrateMusicOld = track(
             id = 101L,
@@ -210,7 +217,7 @@ class DuplicateGroupingTest {
         ).single()
         assertEquals(inDownloadFolder.contentUri, groupDownloadVsOther.primary.contentUri)
 
-        // 3. Tie on bitrate and folder -> oldest file (smallest dateAddedSec) wins
+        // 3. Tie on bitrate and folder -> newest existing file (largest dateAddedSec) wins
         val newerInMusic = track(
             id = 301L,
             title = " Idioteque ",
@@ -235,7 +242,41 @@ class DuplicateGroupingTest {
         )
 
         val groupAge = DuplicateSongGrouper.groupTracks(listOf(newerInMusic, olderInMusic)).single()
-        assertEquals(olderInMusic.contentUri, groupAge.primary.contentUri)
+        assertEquals(newerInMusic.contentUri, groupAge.primary.contentUri)
+    }
+
+    @Test
+    fun groupTracks_excludesTrashedAndMissingFiles_andNeverHidesSingleExistingCopy() {
+        val trashedOld = track(
+            id = 601L,
+            uri = "content://media/external/audio/media/601",
+            title = "Reckoner",
+            artist = "Radiohead",
+            dateAddedSec = 1_600_000_000L
+        )
+        val nonExistentFile = track(
+            id = 602L,
+            uri = "file:///nonexistent/encorde_missing_602.mp3",
+            title = "Reckoner",
+            artist = "Radiohead",
+            dateAddedSec = 1_650_000_000L
+        )
+        val singleLive = track(
+            id = 603L,
+            uri = "content://media/external_primary/audio/media/603",
+            title = "Reckoner",
+            artist = "Radiohead",
+            dateAddedSec = 1_710_000_000L
+        )
+
+        val groups = DuplicateSongGrouper.groupTracks(
+            tracks = listOf(trashedOld, nonExistentFile, singleLive),
+            trashedUris = setOf("content://media/external_primary/audio/media/601")
+        )
+        assertEquals(1, groups.size)
+        val group = groups.single()
+        assertEquals("content://media/external_primary/audio/media/603", group.primary.contentUri)
+        assertEquals(1, group.copies.size)
     }
 
     @Test
@@ -371,4 +412,131 @@ class DuplicateGroupingTest {
         assertEquals(secondaryCopy.contentUri, remainingGroup.primary.contentUri)
         assertEquals(1, remainingGroup.copies.size)
     }
+
+    @Test
+    fun ghostContentRow_notInLatestScanAndNotOpenable_neverBecomesPrimaryOrHidesRealSong() {
+        val ghostHigherQuality = track(
+            id = 701L,
+            uri = "content://media/external/audio/media/701",
+            title = "Windowlicker",
+            artist = "Aphex Twin",
+            durationMs = 367_000L,
+            sizeBytes = 14_680_000L,
+            folderName = "Music",
+            relativePath = "Music/Encorde",
+            dateAddedSec = 1_750_000_000L,
+            bitrateKbps = 320
+        )
+        val realScannedSong = track(
+            id = 702L,
+            uri = "content://media/external/audio/media/702",
+            title = "Windowlicker",
+            artist = "Aphex Twin",
+            durationMs = 367_200L,
+            sizeBytes = 5_872_000L,
+            folderName = "Download",
+            relativePath = "Download",
+            dateAddedSec = 1_700_000_000L,
+            bitrateKbps = 128
+        )
+
+        val groups = DuplicateSongGrouper.groupTracks(
+            tracks = listOf(ghostHigherQuality, realScannedSong),
+            latestScanPresentUris = setOf(realScannedSong.contentUri),
+            canOpenContentUri = { it.contentUri == realScannedSong.contentUri }
+        )
+
+        assertEquals(1, groups.size)
+        val group = groups.single()
+        assertEquals(realScannedSong.contentUri, group.primary.contentUri)
+        assertEquals(listOf(realScannedSong.contentUri), group.copies.map { it.contentUri })
+    }
+
+    @Test
+    fun unseenContentRows_neverHideAnotherSongWhenNotInLatestScan() {
+        val ghost = track(
+            id = 711L,
+            uri = "content://media/external/audio/media/711",
+            title = "Breathe",
+            artist = "Pink Floyd",
+            folderName = "Music",
+            relativePath = "Music",
+            dateAddedSec = 1_760_000_000L,
+            bitrateKbps = 320
+        )
+        val seenSong = track(
+            id = 712L,
+            uri = "content://media/external/audio/media/712",
+            title = "Breathe",
+            artist = "Pink Floyd",
+            folderName = "Download",
+            relativePath = "Download",
+            dateAddedSec = 1_700_000_000L,
+            bitrateKbps = 128
+        )
+
+        // Even when canOpenContentUri is null, a row absent from latestScanPresentUris cannot hide a seen song
+        val groupsWithSeen = DuplicateSongGrouper.groupTracks(
+            tracks = listOf(ghost, seenSong),
+            latestScanPresentUris = setOf(seenSong.contentUri),
+            canOpenContentUri = null
+        )
+        assertEquals(1, groupsWithSeen.size)
+        assertEquals(seenSong.contentUri, groupsWithSeen.single().primary.contentUri)
+
+        // When neither row was seen in the latest scan and no open-check is supplied, neither hides the other
+        val unverifiedA = track(
+            id = 713L,
+            uri = "content://media/external/audio/media/713",
+            title = "Time",
+            artist = "Pink Floyd",
+            bitrateKbps = 320
+        )
+        val unverifiedB = track(
+            id = 714L,
+            uri = "content://media/external/audio/media/714",
+            title = "Time",
+            artist = "Pink Floyd",
+            bitrateKbps = 128
+        )
+        val groupsBothUnseen = DuplicateSongGrouper.groupTracks(
+            tracks = listOf(unverifiedA, unverifiedB),
+            latestScanPresentUris = setOf("content://media/external/audio/media/999"),
+            canOpenContentUri = null
+        )
+        assertEquals(2, groupsBothUnseen.size)
+        assertEquals(
+            setOf(unverifiedA.contentUri, unverifiedB.contentUri),
+            groupsBothUnseen.map { it.primary.contentUri }.toSet()
+        )
+    }
+
+    @Test
+    fun contentRowNotInLatestScan_canOnlyBePrimaryIfConfirmedOpenable() {
+        val openableTrack = track(
+            id = 721L,
+            uri = "content://media/external/audio/media/721",
+            title = "Eclipse",
+            artist = "Pink Floyd",
+            bitrateKbps = 320
+        )
+        val seenLowerBitrate = track(
+            id = 722L,
+            uri = "content://media/external/audio/media/722",
+            title = "Eclipse",
+            artist = "Pink Floyd",
+            bitrateKbps = 128
+        )
+
+        val groups = DuplicateSongGrouper.groupTracks(
+            tracks = listOf(openableTrack, seenLowerBitrate),
+            latestScanPresentUris = setOf(seenLowerBitrate.contentUri),
+            canOpenContentUri = { it.contentUri == openableTrack.contentUri }
+        )
+
+        assertEquals(1, groups.size)
+        assertEquals(openableTrack.contentUri, groups.single().primary.contentUri)
+        assertEquals(2, groups.single().copies.size)
+    }
 }
+

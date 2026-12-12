@@ -2,6 +2,8 @@ package com.example.downloader
 
 import android.content.ContentValues
 import android.content.Context
+import android.media.MediaMetadataRetriever
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
@@ -11,10 +13,15 @@ import android.webkit.URLUtil
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
 import com.example.BuildConfig
+import com.example.data.local.PulseWaveDatabase
 import com.example.data.media.AlbumArtCache
+import com.example.data.media.FallbackAudioMetadata
+import com.example.data.media.MediaStoreScanner
+import com.example.data.media.MusicRepository
 import com.example.data.media.TrackMetadataParser
 import com.example.data.model.DownloadStatus
 import com.example.data.model.DownloadTask
+import com.example.data.model.canonicalTrackUri
 import com.example.diagnostics.AppDiagnosticsLog
 import com.example.diagnostics.DiagCategory
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -81,7 +88,16 @@ enum class DownloadPipelinePhase {
 }
 
 @Stable
-class DownloadCaptureManager(context: Context) {
+class DownloadCaptureManager(
+    context: Context,
+    private val repositoryProvider: (() -> MusicRepository)? = null
+) {
+
+    internal var testMediaStoreCommitter: ((tempFile: File, fileName: String, mediaTitle: String, mediaArtist: String?, mimeType: String) -> String)? = null
+    internal var testMediaStoreQuery: (suspend (String) -> com.example.data.local.SongEntity?)? = null
+    internal var testRetryDelayMs: Long = 500L
+    internal var testRemoteCoverFetcher: (suspend (String, String) -> String?)? = null
+    internal var testYoutubeCoverFetcher: (suspend (String, String) -> String?)? = null
 
     companion object {
         internal const val MAX_DOWNLOAD_BYTES = DownloadSecurity.MAX_DOWNLOAD_BYTES
@@ -534,7 +550,109 @@ class DownloadCaptureManager(context: Context) {
         val writer: ChunkedBlobWriter
     )
 
+    private data class CommittedMediaStoreAudio(
+        val savedUri: String,
+        val fallbackMetadata: FallbackAudioMetadata,
+        val embeddedArtBytes: ByteArray?
+    )
+
     private val appContext: Context = context.applicationContext ?: context
+    private val defaultRepository by lazy {
+        MusicRepository(
+            PulseWaveDatabase.getInstance(appContext).musicDao(),
+            MediaStoreScanner(appContext)
+        )
+    }
+
+    private fun resolveRepository(): MusicRepository = repositoryProvider?.invoke() ?: defaultRepository
+
+    private fun probeLocalAudioFile(
+        file: File,
+        fileName: String,
+        fallbackTitle: String,
+        fallbackArtist: String?,
+        mimeType: String
+    ): Pair<FallbackAudioMetadata, ByteArray?> {
+        val embeddedBytes = runCatching {
+            AlbumArtCache.extractOriginalEmbeddedArtwork(appContext, Uri.fromFile(file))
+        }.getOrNull()
+        var probedTitle = fallbackTitle
+        var probedArtist = fallbackArtist.orEmpty()
+        var probedAlbum = "Single / Unknown"
+        var durationMs = 0L
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(file.absolutePath)
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
+                ?.trim()?.takeIf { it.isNotEmpty() }?.let { probedTitle = it }
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
+                ?.trim()?.takeIf { it.isNotEmpty() && !it.equals("<unknown>", ignoreCase = true) }
+                ?.let { probedArtist = it }
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
+                ?.trim()?.takeIf { it.isNotEmpty() && !it.equals("<unknown>", ignoreCase = true) }
+                ?.let { probedAlbum = it }
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull()?.coerceAtLeast(0L)?.let { durationMs = it }
+        } catch (_: Throwable) {
+            // Fall back to parsed download metadata
+        } finally {
+            runCatching { retriever.release() }
+        }
+        val fallbackMeta = FallbackAudioMetadata(
+            displayName = fileName,
+            rawTitle = probedTitle,
+            rawArtist = probedArtist,
+            album = probedAlbum,
+            durationMs = durationMs,
+            sizeBytes = file.length().coerceAtLeast(0L),
+            mimeType = mimeType,
+            relativePath = "Music/Encorde",
+            folderName = "Encorde"
+        )
+        return fallbackMeta to embeddedBytes
+    }
+
+    private suspend fun finalizeDownloadedAudio(
+        taskId: String,
+        fileName: String,
+        rawSavedUri: String,
+        sourceUrl: String,
+        fallbackMetadata: FallbackAudioMetadata,
+        embeddedArtBytes: ByteArray?,
+        thumbnailUrl: String? = null,
+        youtubeVideoId: String? = null
+    ): String {
+        val canonicalUri = canonicalTrackUri(rawSavedUri)
+        val importTimeMs = System.currentTimeMillis()
+        runCatching {
+            resolveRepository().persistCompletedDownload(
+                taskId = taskId,
+                fileName = fileName,
+                savedUri = canonicalUri,
+                sourceUrl = sourceUrl,
+                importTimeMs = importTimeMs,
+                fallbackMetadata = fallbackMetadata,
+                mediaStoreQuery = testMediaStoreQuery,
+                retryDelayMs = testRetryDelayMs
+            )
+        }.onFailure { err ->
+            AppDiagnosticsLog.log(
+                DiagCategory.DOWNLOAD,
+                "download_db_persist_failed err=${err.javaClass.simpleName}:${err.message.orEmpty().take(80)}"
+            )
+        }
+        AlbumArtCache.cacheDownloadCoverPreferringEmbedded(
+            context = appContext,
+            trackUri = canonicalUri,
+            embeddedBytes = embeddedArtBytes,
+            thumbnailUrl = thumbnailUrl,
+            youtubeVideoId = youtubeVideoId,
+            remoteFetcher = testRemoteCoverFetcher,
+            youtubeFetcher = testYoutubeCoverFetcher
+        )
+        return canonicalUri
+    }
+
     private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
         if (BuildConfig.DEBUG) {
             android.util.Log.w("DownloadCapture", "Unhandled download coroutine exception", throwable)
@@ -789,7 +907,7 @@ class DownloadCaptureManager(context: Context) {
                     updateTask(taskId) { it.copy(fileName = finalName) }
 
                     var bytesWritten = 0L
-                    val savedUri = writeStreamToMusicMediaStore(
+                    val committed = writeStreamToMusicMediaStore(
                         fileName = finalName,
                         mediaTitle = resolvedMeta.mediaTitle,
                         mediaArtist = resolvedMeta.mediaArtist,
@@ -806,9 +924,15 @@ class DownloadCaptureManager(context: Context) {
                         "MediaStore save ok domain=$finalDomain bytes=$bytesWritten"
                     )
 
-                    if (!youtubeVideoId.isNullOrBlank()) {
-                        AlbumArtCache.cacheCoverFromYoutubeId(appContext, savedUri, youtubeVideoId)
-                    }
+                    val savedUri = finalizeDownloadedAudio(
+                        taskId = taskId,
+                        fileName = finalName,
+                        rawSavedUri = committed.savedUri,
+                        sourceUrl = finalUrlStr,
+                        fallbackMetadata = committed.fallbackMetadata,
+                        embeddedArtBytes = committed.embeddedArtBytes,
+                        youtubeVideoId = youtubeVideoId
+                    )
 
                     _activePhase.value = DownloadPipelinePhase.DONE
                     DownloadDiagnosticsLogger.logFinish(DownloadEngine.WEBSITE, trackSourceUrl)
@@ -1016,7 +1140,7 @@ class DownloadCaptureManager(context: Context) {
                 )
                 val resolvedName = resolvedMeta.fileName
                 updateTask(taskId) { it.copy(fileName = resolvedName) }
-                val savedUri = bytes.inputStream().use { stream ->
+                val committed = bytes.inputStream().use { stream ->
                     writeStreamToMusicMediaStore(
                         fileName = resolvedName,
                         mediaTitle = resolvedMeta.mediaTitle,
@@ -1029,9 +1153,15 @@ class DownloadCaptureManager(context: Context) {
                         }
                     )
                 }
-                if (!youtubeVideoId.isNullOrBlank()) {
-                    AlbumArtCache.cacheCoverFromYoutubeId(appContext, savedUri, youtubeVideoId)
-                }
+                val savedUri = finalizeDownloadedAudio(
+                    taskId = taskId,
+                    fileName = resolvedName,
+                    rawSavedUri = committed.savedUri,
+                    sourceUrl = "portal-blob",
+                    fallbackMetadata = committed.fallbackMetadata,
+                    embeddedArtBytes = committed.embeddedArtBytes,
+                    youtubeVideoId = youtubeVideoId
+                )
                 _activePhase.value = DownloadPipelinePhase.DONE
                 DownloadDiagnosticsLogger.logFinish(DownloadEngine.WEBSITE, sourceUrl)
                 updateTask(taskId) {
@@ -1208,8 +1338,15 @@ class DownloadCaptureManager(context: Context) {
                 )
                 val resolvedName = resolvedMeta.fileName
                 updateTask(sessionId) { it.copy(fileName = resolvedName) }
+                val (fallbackMeta, embeddedArtBytes) = probeLocalAudioFile(
+                    file = tempFile,
+                    fileName = resolvedName,
+                    fallbackTitle = resolvedMeta.mediaTitle,
+                    fallbackArtist = resolvedMeta.mediaArtist,
+                    mimeType = detected.mime
+                )
                 _activePhase.value = DownloadPipelinePhase.SAVING
-                val savedUri = commitTempFileToMusicMediaStore(
+                val rawSavedUri = commitTempFileToMusicMediaStore(
                     tempFile = tempFile,
                     fileName = resolvedName,
                     mediaTitle = resolvedMeta.mediaTitle,
@@ -1223,9 +1360,15 @@ class DownloadCaptureManager(context: Context) {
                     DiagCategory.DOWNLOAD,
                     "MediaStore save ok source=blob bytes=$writtenBytes"
                 )
-                if (!session.youtubeVideoId.isNullOrBlank()) {
-                    AlbumArtCache.cacheCoverFromYoutubeId(appContext, savedUri, session.youtubeVideoId)
-                }
+                val savedUri = finalizeDownloadedAudio(
+                    taskId = sessionId,
+                    fileName = resolvedName,
+                    rawSavedUri = rawSavedUri,
+                    sourceUrl = "portal-blob",
+                    fallbackMetadata = fallbackMeta,
+                    embeddedArtBytes = embeddedArtBytes,
+                    youtubeVideoId = session.youtubeVideoId
+                )
                 _activePhase.value = DownloadPipelinePhase.DONE
                 DownloadDiagnosticsLogger.logFinish(DownloadEngine.WEBSITE, session.sourceUrl)
                 updateTask(sessionId) {
@@ -1348,7 +1491,7 @@ class DownloadCaptureManager(context: Context) {
         inputStream: InputStream,
         onBytesWritten: (Long) -> Unit = {},
         onProgress: (Int) -> Unit
-    ): String {
+    ): CommittedMediaStoreAudio {
         val safeName = DownloadSecurity.sanitizeFileName(fileName, mimeType)
         val tempDir = File(appContext.cacheDir, "dl_tmp")
         val tempFile = downloadStreamAtomicallyToTempFile(
@@ -1359,14 +1502,26 @@ class DownloadCaptureManager(context: Context) {
         )
         onBytesWritten(tempFile.length())
         _activePhase.value = DownloadPipelinePhase.VERIFYING
+        val (fallbackMeta, embeddedArtBytes) = probeLocalAudioFile(
+            file = tempFile,
+            fileName = safeName,
+            fallbackTitle = mediaTitle,
+            fallbackArtist = mediaArtist,
+            mimeType = mimeType
+        )
         _activePhase.value = DownloadPipelinePhase.SAVING
-        return commitTempFileToMusicMediaStore(
+        val savedUri = commitTempFileToMusicMediaStore(
             tempFile = tempFile,
             fileName = safeName,
             mediaTitle = mediaTitle,
             mediaArtist = mediaArtist,
             mimeType = mimeType,
             onProgress = onProgress
+        )
+        return CommittedMediaStoreAudio(
+            savedUri = savedUri,
+            fallbackMetadata = fallbackMeta,
+            embeddedArtBytes = embeddedArtBytes
         )
     }
 
@@ -1379,6 +1534,17 @@ class DownloadCaptureManager(context: Context) {
         mimeType: String,
         onProgress: (Int) -> Unit
     ): String {
+        testMediaStoreCommitter?.let { customCommit ->
+            try {
+                val committed = customCommit(tempFile, fileName, mediaTitle, mediaArtist, mimeType)
+                onProgress(99)
+                return canonicalTrackUri(committed)
+            } finally {
+                if (tempFile.exists()) {
+                    runCatching { tempFile.delete() }
+                }
+            }
+        }
         val safeName = DownloadSecurity.sanitizeFileName(fileName, mimeType)
         val cleanTitle = mediaTitle.trim().ifBlank { safeName.substringBeforeLast('.') }
         val cleanArtist = mediaArtist?.trim()?.takeIf {
@@ -1417,7 +1583,7 @@ class DownloadCaptureManager(context: Context) {
                     }
                     resolver.update(itemUri, doneValues, null, null)
                     onProgress(99)
-                    return itemUri.toString()
+                    return canonicalTrackUri(itemUri.toString())
                 } catch (t: Throwable) {
                     runCatching { resolver.delete(itemUri, null, null) }
                     throw t
@@ -1458,7 +1624,7 @@ class DownloadCaptureManager(context: Context) {
                         out.flush()
                     } ?: error("Failed to open MediaStore output stream")
                     onProgress(99)
-                    return itemUri.toString()
+                    return canonicalTrackUri(itemUri.toString())
                 } catch (t: Throwable) {
                     runCatching { resolver.delete(itemUri, null, null) }
                     runCatching { if (targetFile.exists()) targetFile.delete() }
@@ -1544,7 +1710,15 @@ class DownloadCaptureManager(context: Context) {
             )
         }
 
-        val savedUri = commitTempFileToMusicMediaStore(
+        val (fallbackMeta, embeddedArtBytes) = probeLocalAudioFile(
+            file = sourceFile,
+            fileName = finalName,
+            fallbackTitle = resolvedMeta.mediaTitle,
+            fallbackArtist = resolvedMeta.mediaArtist,
+            mimeType = detected.mime
+        )
+
+        val rawSavedUri = commitTempFileToMusicMediaStore(
             tempFile = sourceFile,
             fileName = finalName,
             mediaTitle = resolvedMeta.mediaTitle,
@@ -1560,13 +1734,16 @@ class DownloadCaptureManager(context: Context) {
             "engine MediaStore save ok domain=${AppDiagnosticsLog.safeDomain(sourceUrl)} bytes=$fileLen"
         )
 
-        var coverCached: String? = null
-        if (!thumbnailUrl.isNullOrBlank() && DownloadSecurity.isSafeHttpUrl(thumbnailUrl)) {
-            coverCached = AlbumArtCache.cacheCoverFromUrl(appContext, savedUri, thumbnailUrl)
-        }
-        if (coverCached == null && !youtubeVideoId.isNullOrBlank()) {
-            AlbumArtCache.cacheCoverFromYoutubeId(appContext, savedUri, youtubeVideoId)
-        }
+        val savedUri = finalizeDownloadedAudio(
+            taskId = taskId,
+            fileName = finalName,
+            rawSavedUri = rawSavedUri,
+            sourceUrl = sourceUrl,
+            fallbackMetadata = fallbackMeta,
+            embeddedArtBytes = embeddedArtBytes,
+            thumbnailUrl = thumbnailUrl,
+            youtubeVideoId = youtubeVideoId
+        )
 
         updateTask(taskId) {
             it.copy(
@@ -1595,6 +1772,24 @@ class DownloadCaptureManager(context: Context) {
 
     private fun removeTask(id: String) {
         _tasks.update { list -> list.filterNot { it.id == id } }
+    }
+
+    fun clearSavedTrackReferences(uris: Collection<String>) {
+        if (uris.isEmpty()) return
+        val targets = uris.mapTo(HashSet(uris.size)) { canonicalTrackUri(it) }
+        _tasks.update { list ->
+            var changed = false
+            val mapped = list.map { task ->
+                val saved = task.savedUri
+                if (saved != null && canonicalTrackUri(saved) in targets) {
+                    changed = true
+                    task.copy(savedUri = null)
+                } else {
+                    task
+                }
+            }
+            if (changed) mapped else list
+        }
     }
 
     private fun updateTask(id: String, transform: (DownloadTask) -> DownloadTask) {

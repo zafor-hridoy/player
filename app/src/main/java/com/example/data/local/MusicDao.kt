@@ -7,6 +7,9 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
+import com.example.data.model.canonicalTrackUri
+import com.example.data.model.contentUriVariants
+import com.example.data.model.expandContentUriVariants
 import kotlinx.coroutines.flow.Flow
 
 @Immutable
@@ -41,11 +44,20 @@ interface MusicDao {
     @Query("SELECT * FROM songs ORDER BY dateAddedSec DESC")
     fun observeSongs(): Flow<List<SongEntity>>
 
+    @Query("SELECT * FROM songs WHERE isTrashed = 0 ORDER BY dateAddedSec DESC")
+    fun observeActiveSongs(): Flow<List<SongEntity>>
+
     @Query("SELECT * FROM songs")
     suspend fun getAllSongsSync(): List<SongEntity>
 
+    @Query("SELECT * FROM songs WHERE isTrashed = 0")
+    suspend fun getActiveSongsSync(): List<SongEntity>
+
     @Query("SELECT * FROM songs WHERE contentUri = :contentUri LIMIT 1")
-    suspend fun getSongByUriSync(contentUri: String): SongEntity?
+    suspend fun getSongByUriRaw(contentUri: String): SongEntity?
+
+    suspend fun getSongByUriSync(contentUri: String): SongEntity? =
+        getSongByUriRaw(canonicalTrackUri(contentUri))
 
     @Query("SELECT DISTINCT rawArtist FROM songs WHERE rawArtist != ''")
     suspend fun getDistinctRawArtistsSync(): List<String>
@@ -58,7 +70,7 @@ interface MusicDao {
             "displayTitle = :displayTitle, displayArtist = :displayArtist, " +
             "metadataVersion = :metadataVersion WHERE contentUri = :contentUri"
     )
-    suspend fun updateSongOriginalTitlePreference(
+    suspend fun updateSongOriginalTitlePreferenceRaw(
         contentUri: String,
         useOriginalTitle: Boolean,
         displayTitle: String,
@@ -66,12 +78,26 @@ interface MusicDao {
         metadataVersion: Int
     )
 
+    suspend fun updateSongOriginalTitlePreference(
+        contentUri: String,
+        useOriginalTitle: Boolean,
+        displayTitle: String,
+        displayArtist: String,
+        metadataVersion: Int
+    ) = updateSongOriginalTitlePreferenceRaw(
+        contentUri = canonicalTrackUri(contentUri),
+        useOriginalTitle = useOriginalTitle,
+        displayTitle = displayTitle,
+        displayArtist = displayArtist,
+        metadataVersion = metadataVersion
+    )
+
     @Query(
         "UPDATE songs SET swapTitleArtist = :swapTitleArtist, " +
             "displayTitle = :displayTitle, displayArtist = :displayArtist, " +
             "metadataVersion = :metadataVersion WHERE contentUri = :contentUri"
     )
-    suspend fun updateSongTitleArtistSwap(
+    suspend fun updateSongTitleArtistSwapRaw(
         contentUri: String,
         swapTitleArtist: Boolean,
         displayTitle: String,
@@ -79,14 +105,58 @@ interface MusicDao {
         metadataVersion: Int
     )
 
+    suspend fun updateSongTitleArtistSwap(
+        contentUri: String,
+        swapTitleArtist: Boolean,
+        displayTitle: String,
+        displayArtist: String,
+        metadataVersion: Int
+    ) = updateSongTitleArtistSwapRaw(
+        contentUri = canonicalTrackUri(contentUri),
+        swapTitleArtist = swapTitleArtist,
+        displayTitle = displayTitle,
+        displayArtist = displayArtist,
+        metadataVersion = metadataVersion
+    )
+
     @Query("SELECT * FROM songs WHERE groupId = :groupId")
-    suspend fun getSongsByGroupIdSync(groupId: String): List<SongEntity>
+    suspend fun getSongsByGroupIdRaw(groupId: String): List<SongEntity>
+
+    suspend fun getSongsByGroupIdSync(groupId: String): List<SongEntity> =
+        getSongsByGroupIdRaw(canonicalTrackUri(groupId))
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertSongs(songs: List<SongEntity>)
+    suspend fun upsertSongsRaw(songs: List<SongEntity>)
+
+    suspend fun upsertSongs(songs: List<SongEntity>) {
+        if (songs.isEmpty()) return
+        upsertSongsRaw(
+            songs.map { song ->
+                val canonicalUri = canonicalTrackUri(song.contentUri)
+                val canonicalGroup = canonicalTrackUri(song.groupId)
+                if (canonicalUri == song.contentUri && canonicalGroup == song.groupId) {
+                    song
+                } else {
+                    song.copy(contentUri = canonicalUri, groupId = canonicalGroup)
+                }
+            }
+        )
+    }
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertSong(song: SongEntity)
+    suspend fun upsertSongRaw(song: SongEntity)
+
+    suspend fun upsertSong(song: SongEntity) {
+        val canonicalUri = canonicalTrackUri(song.contentUri)
+        val canonicalGroup = canonicalTrackUri(song.groupId)
+        upsertSongRaw(
+            if (canonicalUri == song.contentUri && canonicalGroup == song.groupId) {
+                song
+            } else {
+                song.copy(contentUri = canonicalUri, groupId = canonicalGroup)
+            }
+        )
+    }
 
     @Query(
         "SELECT songId AS trackUri, COUNT(*) AS playCount, COALESCE(MAX(playedAt), 0) AS lastPlayedAt " +
@@ -97,13 +167,15 @@ interface MusicDao {
     @Transaction
     suspend fun upsertSongsPreservingStats(songs: List<SongEntity>) {
         if (songs.isEmpty()) return
-        val existingByUri = HashMap<String, SongEntity>(songs.size * 2)
-        for (existing in getAllSongsSync()) {
-            existingByUri[com.example.data.model.canonicalContentUri(existing.contentUri)] = existing
+        val existingSongs = getAllSongsSync()
+        val existingByUri = HashMap<String, SongEntity>(existingSongs.size * 2)
+        for (existing in existingSongs) {
+            val canonical = canonicalTrackUri(existing.contentUri)
+            existingByUri[canonical] = existing
         }
         val playStatsByUri = HashMap<String, PlayHistoryEntity>()
         for (stat in getAllPlayEventStatsSync()) {
-            val canonical = com.example.data.model.canonicalContentUri(stat.trackUri)
+            val canonical = canonicalTrackUri(stat.trackUri)
             val prevStat = playStatsByUri[canonical]
             playStatsByUri[canonical] = if (prevStat == null) {
                 stat.copy(trackUri = canonical)
@@ -115,55 +187,77 @@ interface MusicDao {
                 )
             }
         }
+
         val merged = songs.map { rawSong ->
-            val canonicalUri = com.example.data.model.canonicalContentUri(rawSong.contentUri)
+            val canonicalUri = canonicalTrackUri(rawSong.contentUri)
             val song = if (canonicalUri == rawSong.contentUri) rawSong else rawSong.copy(contentUri = canonicalUri)
             val prev = existingByUri[canonicalUri]
-            val resolvedGroupId = song.groupId.ifBlank {
-                prev?.groupId?.ifBlank { canonicalUri } ?: canonicalUri
+            val resolvedGroupId = canonicalTrackUri(
+                song.groupId.ifBlank {
+                    prev?.groupId?.ifBlank { canonicalUri } ?: canonicalUri
+                }
+            )
+            val resolvedDisplayName = song.displayName.ifBlank { prev?.displayName.orEmpty() }
+            val resolvedDateAddedSec = if (prev != null && !prev.isTrashed && prev.dateAddedSec > 0L) {
+                prev.dateAddedSec
+            } else if (song.dateAddedSec > 0L) {
+                song.dateAddedSec
+            } else {
+                prev?.dateAddedSec ?: 0L
             }
             val resolvedUseOriginalTitle = song.useOriginalTitle || (prev?.useOriginalTitle == true)
             val resolvedSwapTitleArtist = song.swapTitleArtist || (prev?.swapTitleArtist == true)
-            val keepPrevDisplay = ((prev?.useOriginalTitle == true && !song.useOriginalTitle) ||
-                (prev?.swapTitleArtist == true && !song.swapTitleArtist))
-            val resolvedDisplayTitle = if (keepPrevDisplay && !prev?.displayTitle.isNullOrBlank()) {
-                prev!!.displayTitle
+            val keepPrevDisplay = prev != null && (
+                (prev.useOriginalTitle && !song.useOriginalTitle) ||
+                    (prev.swapTitleArtist && !song.swapTitleArtist)
+                )
+            val resolvedDisplayTitle = if (keepPrevDisplay && prev.displayTitle.isNotBlank()) {
+                prev.displayTitle
             } else {
                 song.displayTitle
             }
-            val resolvedDisplayArtist = if (keepPrevDisplay && !prev?.displayArtist.isNullOrBlank()) {
-                prev!!.displayArtist
+            val resolvedDisplayArtist = if (keepPrevDisplay && prev.displayArtist.isNotBlank()) {
+                prev.displayArtist
             } else {
                 song.displayArtist
             }
             val playStat = playStatsByUri[canonicalUri]
             if (playStat != null && playStat.playCount > 0) {
                 song.copy(
+                    isTrashed = song.isTrashed,
+                    dateAddedSec = resolvedDateAddedSec,
                     playCount = playStat.playCount,
                     lastPlayedAt = playStat.lastPlayedAt,
                     groupId = resolvedGroupId,
                     useOriginalTitle = resolvedUseOriginalTitle,
                     swapTitleArtist = resolvedSwapTitleArtist,
                     displayTitle = resolvedDisplayTitle,
-                    displayArtist = resolvedDisplayArtist
+                    displayArtist = resolvedDisplayArtist,
+                    displayName = resolvedDisplayName
                 )
             } else if (prev != null && (prev.playCount > 0 || prev.lastPlayedAt > 0L)) {
                 song.copy(
+                    isTrashed = song.isTrashed,
+                    dateAddedSec = resolvedDateAddedSec,
                     playCount = prev.playCount,
                     lastPlayedAt = prev.lastPlayedAt,
                     groupId = resolvedGroupId,
                     useOriginalTitle = resolvedUseOriginalTitle,
                     swapTitleArtist = resolvedSwapTitleArtist,
                     displayTitle = resolvedDisplayTitle,
-                    displayArtist = resolvedDisplayArtist
+                    displayArtist = resolvedDisplayArtist,
+                    displayName = resolvedDisplayName
                 )
             } else {
                 song.copy(
+                    isTrashed = song.isTrashed,
+                    dateAddedSec = resolvedDateAddedSec,
                     groupId = resolvedGroupId,
                     useOriginalTitle = resolvedUseOriginalTitle,
                     swapTitleArtist = resolvedSwapTitleArtist,
                     displayTitle = resolvedDisplayTitle,
-                    displayArtist = resolvedDisplayArtist
+                    displayArtist = resolvedDisplayArtist,
+                    displayName = resolvedDisplayName
                 )
             }
         }
@@ -173,20 +267,37 @@ interface MusicDao {
     @Transaction
     suspend fun syncScannedSongsTransaction(
         groupedSongs: List<SongEntity>,
-        urisToDelete: List<String>
+        urisToDelete: List<String>,
+        urisToPurgeCompletely: List<String> = emptyList()
     ) {
         if (groupedSongs.isNotEmpty()) {
             upsertSongsPreservingStats(groupedSongs)
         }
         if (urisToDelete.isNotEmpty()) {
-            urisToDelete.chunked(500).forEach { chunk ->
+            val expanded = expandContentUriVariants(urisToDelete)
+            expanded.chunked(500).forEach { chunk ->
                 deleteSongsByUris(chunk)
             }
+        }
+        if (urisToPurgeCompletely.isNotEmpty()) {
+            deleteTracksCompletely(urisToPurgeCompletely)
         }
     }
 
     @Query("DELETE FROM songs WHERE contentUri IN (:trackUris)")
     suspend fun deleteSongsByUris(trackUris: List<String>)
+
+    @Query("UPDATE songs SET isTrashed = :trashed WHERE contentUri IN (:trackUris)")
+    suspend fun updateSongsTrashedByUris(trackUris: List<String>, trashed: Boolean)
+
+    @Transaction
+    suspend fun setSongsTrashed(trackUris: List<String>, trashed: Boolean) {
+        if (trackUris.isEmpty()) return
+        val expanded = expandContentUriVariants(trackUris)
+        expanded.chunked(500).forEach { chunk ->
+            updateSongsTrashedByUris(chunk, trashed)
+        }
+    }
 
     @Query("SELECT * FROM playlists ORDER BY createdAt DESC")
     fun observePlaylists(): Flow<List<PlaylistEntity>>
@@ -204,7 +315,17 @@ interface MusicDao {
     suspend fun insertPlaylist(playlist: PlaylistEntity): Long
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertPlaylistTracks(entries: List<PlaylistTrackEntity>)
+    suspend fun insertPlaylistTracksRaw(entries: List<PlaylistTrackEntity>)
+
+    suspend fun insertPlaylistTracks(entries: List<PlaylistTrackEntity>) {
+        if (entries.isEmpty()) return
+        insertPlaylistTracksRaw(
+            entries.map { entry ->
+                val canonical = canonicalTrackUri(entry.trackUri)
+                if (canonical == entry.trackUri) entry else entry.copy(trackUri = canonical)
+            }
+        )
+    }
 
     @Query("UPDATE playlists SET name = :name WHERE id = :playlistId")
     suspend fun renamePlaylist(playlistId: Long, name: String)
@@ -213,10 +334,18 @@ interface MusicDao {
     suspend fun deletePlaylist(playlistId: Long)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertPlaylistTrack(entry: PlaylistTrackEntity)
+    suspend fun insertPlaylistTrackRaw(entry: PlaylistTrackEntity)
+
+    suspend fun insertPlaylistTrack(entry: PlaylistTrackEntity) {
+        val canonical = canonicalTrackUri(entry.trackUri)
+        insertPlaylistTrackRaw(if (canonical == entry.trackUri) entry else entry.copy(trackUri = canonical))
+    }
 
     @Query("SELECT COUNT(*) FROM playlist_tracks WHERE playlistId = :playlistId AND trackUri = :trackUri")
-    suspend fun countTrackInPlaylist(playlistId: Long, trackUri: String): Int
+    suspend fun countTrackInPlaylistRaw(playlistId: Long, trackUri: String): Int
+
+    suspend fun countTrackInPlaylist(playlistId: Long, trackUri: String): Int =
+        countTrackInPlaylistRaw(playlistId, canonicalTrackUri(trackUri))
 
     @Query("SELECT COALESCE(MAX(position), -1) FROM playlist_tracks WHERE playlistId = :playlistId")
     suspend fun getMaxPlaylistPosition(playlistId: Long): Int
@@ -224,15 +353,16 @@ interface MusicDao {
     @Transaction
     suspend fun addTracksToPlaylistBatch(playlistId: Long, trackUris: List<String>): Int {
         if (trackUris.isEmpty()) return 0
-        val existingUris = getPlaylistTracksSync(playlistId).mapTo(HashSet()) { it.trackUri }
+        val existingUris = getPlaylistTracksSync(playlistId).mapTo(HashSet()) { canonicalTrackUri(it.trackUri) }
         var nextPos = getMaxPlaylistPosition(playlistId) + 1
         val now = System.currentTimeMillis()
         val toInsert = mutableListOf<PlaylistTrackEntity>()
-        for (uri in trackUris) {
-            if (existingUris.add(uri)) {
+        for (rawUri in trackUris) {
+            val canonical = canonicalTrackUri(rawUri)
+            if (existingUris.add(canonical)) {
                 toInsert += PlaylistTrackEntity(
                     playlistId = playlistId,
-                    trackUri = uri,
+                    trackUri = canonical,
                     position = nextPos++,
                     addedAt = now
                 )
@@ -244,21 +374,29 @@ interface MusicDao {
         return toInsert.size
     }
 
-    @Query("DELETE FROM playlist_tracks WHERE playlistId = :playlistId AND trackUri = :trackUri")
-    suspend fun removeTrackFromPlaylist(playlistId: Long, trackUri: String)
+    @Query("DELETE FROM playlist_tracks WHERE playlistId = :playlistId AND trackUri IN (:trackUris)")
+    suspend fun removeTrackFromPlaylistByUrisRaw(playlistId: Long, trackUris: List<String>)
+
+    suspend fun removeTrackFromPlaylist(playlistId: Long, trackUri: String) {
+        val variants = contentUriVariants(trackUri)
+        if (variants.isNotEmpty()) {
+            removeTrackFromPlaylistByUrisRaw(playlistId, variants)
+        }
+    }
 
     @Query("DELETE FROM playlist_tracks WHERE playlistId = :playlistId")
     suspend fun clearPlaylistTracks(playlistId: Long)
 
     @Transaction
     suspend fun reorderPlaylistTracks(playlistId: Long, orderedTrackUris: List<String>) {
-        val existing = getPlaylistTracksSync(playlistId).associateBy { it.trackUri }
+        val existing = getPlaylistTracksSync(playlistId).associateBy { canonicalTrackUri(it.trackUri) }
         clearPlaylistTracks(playlistId)
-        val reordered = orderedTrackUris.mapIndexed { idx, uri ->
-            val old = existing[uri]
+        val reordered = orderedTrackUris.mapIndexed { idx, rawUri ->
+            val canonical = canonicalTrackUri(rawUri)
+            val old = existing[canonical]
             PlaylistTrackEntity(
                 playlistId = playlistId,
-                trackUri = uri,
+                trackUri = canonical,
                 position = idx,
                 addedAt = old?.addedAt ?: System.currentTimeMillis()
             )
@@ -272,7 +410,7 @@ interface MusicDao {
     suspend fun restorePlaylistWithTracks(playlist: PlaylistEntity, entries: List<PlaylistTrackEntity>) {
         insertPlaylist(playlist)
         if (entries.isNotEmpty()) {
-            insertPlaylistTracks(entries.map { it.copy(id = 0) })
+            insertPlaylistTracks(entries.map { it.copy(id = 0, trackUri = canonicalTrackUri(it.trackUri)) })
         }
     }
 
@@ -280,22 +418,43 @@ interface MusicDao {
     fun observeFavoriteUris(): Flow<List<String>>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun addFavorite(favorite: FavoriteTrackEntity)
+    suspend fun addFavoriteRaw(favorite: FavoriteTrackEntity)
+
+    suspend fun addFavorite(favorite: FavoriteTrackEntity) {
+        val canonical = canonicalTrackUri(favorite.trackUri)
+        addFavoriteRaw(if (canonical == favorite.trackUri) favorite else favorite.copy(trackUri = canonical))
+    }
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun addFavoritesBatch(favorites: List<FavoriteTrackEntity>)
+    suspend fun addFavoritesBatchRaw(favorites: List<FavoriteTrackEntity>)
 
-    @Query("DELETE FROM favorite_tracks WHERE trackUri = :trackUri")
-    suspend fun removeFavorite(trackUri: String)
+    suspend fun addFavoritesBatch(favorites: List<FavoriteTrackEntity>) {
+        if (favorites.isEmpty()) return
+        addFavoritesBatchRaw(
+            favorites.map { fav ->
+                val canonical = canonicalTrackUri(fav.trackUri)
+                if (canonical == fav.trackUri) fav else fav.copy(trackUri = canonical)
+            }
+        )
+    }
+
+    suspend fun removeFavorite(trackUri: String) {
+        val variants = contentUriVariants(trackUri)
+        if (variants.isNotEmpty()) {
+            deleteFavoritesByUris(variants)
+        }
+    }
 
     @Transaction
     suspend fun setFavoritesBatch(trackUris: List<String>, makeFavorite: Boolean) {
         if (trackUris.isEmpty()) return
         if (makeFavorite) {
             val now = System.currentTimeMillis()
-            addFavoritesBatch(trackUris.map { FavoriteTrackEntity(trackUri = it, addedAt = now) })
+            val canonicalDistinct = trackUris.map { canonicalTrackUri(it) }.distinct()
+            addFavoritesBatch(canonicalDistinct.map { FavoriteTrackEntity(trackUri = it, addedAt = now) })
         } else {
-            trackUris.chunked(500).forEach { chunk ->
+            val expanded = expandContentUriVariants(trackUris)
+            expanded.chunked(500).forEach { chunk ->
                 deleteFavoritesByUris(chunk)
             }
         }
@@ -308,7 +467,12 @@ interface MusicDao {
     suspend fun getAllImportedTrackUrisSync(): List<String>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertImportedTrack(track: ImportedTrackEntity)
+    suspend fun insertImportedTrackRaw(track: ImportedTrackEntity)
+
+    suspend fun insertImportedTrack(track: ImportedTrackEntity) {
+        val canonical = canonicalTrackUri(track.trackUri)
+        insertImportedTrackRaw(if (canonical == track.trackUri) track else track.copy(trackUri = canonical))
+    }
 
     @Transaction
     suspend fun insertImportedTrackAndSong(imported: ImportedTrackEntity, song: SongEntity) {
@@ -320,12 +484,18 @@ interface MusicDao {
     fun observeDownloadRecords(): Flow<List<DownloadRecordEntity>>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertDownloadRecord(record: DownloadRecordEntity)
+    suspend fun insertDownloadRecordRaw(record: DownloadRecordEntity)
+
+    suspend fun insertDownloadRecord(record: DownloadRecordEntity) {
+        val canonical = canonicalTrackUri(record.savedUri)
+        insertDownloadRecordRaw(if (canonical == record.savedUri) record else record.copy(savedUri = canonical))
+    }
 
     @Query(
         "SELECT songId AS trackUri, COUNT(*) AS playCount, MAX(playedAt) AS lastPlayedAt " +
             "FROM play_events " +
             "WHERE songId NOT IN (SELECT trackUri FROM hidden_tracks) " +
+            "AND songId NOT IN (SELECT contentUri FROM songs WHERE isTrashed = 1) " +
             "GROUP BY songId " +
             "ORDER BY MAX(playedAt) DESC"
     )
@@ -338,6 +508,7 @@ interface MusicDao {
         "SELECT pe.* FROM play_events pe " +
             "INNER JOIN songs s ON pe.songId = s.contentUri " +
             "WHERE s.contentUri IS NOT NULL " +
+            "AND s.isTrashed = 0 " +
             "AND pe.songId NOT IN (SELECT trackUri FROM hidden_tracks) " +
             "ORDER BY pe.playedAt DESC, pe.id DESC"
     )
@@ -355,37 +526,61 @@ interface MusicDao {
             "FROM play_events pe " +
             "INNER JOIN songs s ON pe.songId = s.contentUri " +
             "WHERE s.contentUri IS NOT NULL " +
+            "AND s.isTrashed = 0 " +
             "AND pe.songId NOT IN (SELECT trackUri FROM hidden_tracks) " +
             "ORDER BY pe.playedAt DESC, pe.id DESC"
     )
     fun pagingSourceHistory(): PagingSource<Int, PlayEventHistoryRow>
 
     @Query("SELECT * FROM play_events WHERE songId = :songId ORDER BY playedAt DESC")
-    suspend fun getPlayEventsForSongSync(songId: String): List<PlayEventEntity>
+    suspend fun getPlayEventsForSongRaw(songId: String): List<PlayEventEntity>
+
+    suspend fun getPlayEventsForSongSync(songId: String): List<PlayEventEntity> =
+        getPlayEventsForSongRaw(canonicalTrackUri(songId))
 
     @Insert
-    suspend fun insertPlayEvent(event: PlayEventEntity): Long
+    suspend fun insertPlayEventRaw(event: PlayEventEntity): Long
+
+    suspend fun insertPlayEvent(event: PlayEventEntity): Long {
+        val canonical = canonicalTrackUri(event.songId)
+        return insertPlayEventRaw(if (canonical == event.songId) event else event.copy(songId = canonical))
+    }
 
     @Query("SELECT COUNT(*) FROM play_events WHERE songId = :songId")
-    suspend fun countPlayEventsForSong(songId: String): Int
+    suspend fun countPlayEventsForSongRaw(songId: String): Int
+
+    suspend fun countPlayEventsForSong(songId: String): Int =
+        countPlayEventsForSongRaw(canonicalTrackUri(songId))
 
     @Query("SELECT COALESCE(MAX(playedAt), 0) FROM play_events WHERE songId = :songId")
-    suspend fun maxPlayedAtForSong(songId: String): Long
+    suspend fun maxPlayedAtForSongRaw(songId: String): Long
+
+    suspend fun maxPlayedAtForSong(songId: String): Long =
+        maxPlayedAtForSongRaw(canonicalTrackUri(songId))
 
     @Query(
         "SELECT COUNT(*) FROM play_events " +
             "WHERE songId IN (SELECT contentUri FROM songs WHERE groupId = :groupId)"
     )
-    suspend fun countPlayEventsForGroup(groupId: String): Int
+    suspend fun countPlayEventsForGroupRaw(groupId: String): Int
+
+    suspend fun countPlayEventsForGroup(groupId: String): Int =
+        countPlayEventsForGroupRaw(canonicalTrackUri(groupId))
 
     @Query(
         "SELECT COALESCE(MAX(playedAt), 0) FROM play_events " +
             "WHERE songId IN (SELECT contentUri FROM songs WHERE groupId = :groupId)"
     )
-    suspend fun maxPlayedAtForGroup(groupId: String): Long
+    suspend fun maxPlayedAtForGroupRaw(groupId: String): Long
+
+    suspend fun maxPlayedAtForGroup(groupId: String): Long =
+        maxPlayedAtForGroupRaw(canonicalTrackUri(groupId))
 
     @Query("UPDATE songs SET playCount = :playCount, lastPlayedAt = :lastPlayedAt WHERE contentUri = :songId")
-    suspend fun updateSongPlayStats(songId: String, playCount: Int, lastPlayedAt: Long)
+    suspend fun updateSongPlayStatsRaw(songId: String, playCount: Int, lastPlayedAt: Long)
+
+    suspend fun updateSongPlayStats(songId: String, playCount: Int, lastPlayedAt: Long) =
+        updateSongPlayStatsRaw(canonicalTrackUri(songId), playCount, lastPlayedAt)
 
     @Query("DELETE FROM play_events")
     suspend fun deleteAllPlayEvents()
@@ -406,7 +601,7 @@ interface MusicDao {
         listenedMs: Long = 0L,
         source: String = "library"
     ) {
-        val canonicalUri = com.example.data.model.canonicalContentUri(trackUri)
+        val canonicalUri = canonicalTrackUri(trackUri)
         insertPlayEvent(
             PlayEventEntity(
                 songId = canonicalUri,
@@ -425,10 +620,28 @@ interface MusicDao {
     fun observeHiddenTracks(): Flow<List<HiddenTrackEntity>>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertHiddenTracks(tracks: List<HiddenTrackEntity>)
+    suspend fun insertHiddenTracksRaw(tracks: List<HiddenTrackEntity>)
+
+    suspend fun insertHiddenTracks(tracks: List<HiddenTrackEntity>) {
+        if (tracks.isEmpty()) return
+        insertHiddenTracksRaw(
+            tracks.map { item ->
+                val canonical = canonicalTrackUri(item.trackUri)
+                if (canonical == item.trackUri) item else item.copy(trackUri = canonical)
+            }
+        )
+    }
 
     @Query("DELETE FROM hidden_tracks WHERE trackUri IN (:trackUris)")
-    suspend fun deleteHiddenTracks(trackUris: List<String>)
+    suspend fun deleteHiddenTracksRaw(trackUris: List<String>)
+
+    suspend fun deleteHiddenTracks(trackUris: List<String>) {
+        if (trackUris.isEmpty()) return
+        val expanded = expandContentUriVariants(trackUris)
+        expanded.chunked(500).forEach { chunk ->
+            deleteHiddenTracksRaw(chunk)
+        }
+    }
 
     @Query("DELETE FROM hidden_tracks")
     suspend fun clearHiddenTracks()
@@ -452,17 +665,68 @@ interface MusicDao {
     @Query("DELETE FROM search_index WHERE trackUri IN (:trackUris)")
     suspend fun deleteSearchIndexByUris(trackUris: List<String>)
 
+    @Query("SELECT DISTINCT songId FROM play_events")
+    suspend fun getAllPlayEventSongIdsSync(): List<String>
+
+    @Query("SELECT trackUri FROM favorite_tracks")
+    suspend fun getAllFavoriteUrisSync(): List<String>
+
+    @Query("SELECT DISTINCT trackUri FROM playlist_tracks")
+    suspend fun getAllPlaylistTrackUrisSync(): List<String>
+
+    @Query("SELECT trackUri FROM hidden_tracks")
+    suspend fun getAllHiddenTrackUrisSync(): List<String>
+
+    @Query("SELECT * FROM download_records")
+    suspend fun getAllDownloadRecordsSync(): List<DownloadRecordEntity>
+
+    @Query("SELECT trackUri FROM search_index")
+    suspend fun getAllSearchIndexUrisSync(): List<String>
+
     @Transaction
     suspend fun deleteTracksCompletely(trackUris: List<String>) {
         if (trackUris.isEmpty()) return
-        trackUris.chunked(500).forEach { chunk ->
+        val expanded = expandContentUriVariants(trackUris)
+        expanded.chunked(500).forEach { chunk ->
             deleteSongsByUris(chunk)
             deleteImportedTracksByUris(chunk)
-            deleteHiddenTracks(chunk)
+            deleteHiddenTracksRaw(chunk)
             deleteDownloadRecordsByUris(chunk)
             deletePlaylistTracksByUris(chunk)
             deleteFavoritesByUris(chunk)
             deletePlayEventsByUris(chunk)
+            deleteSearchIndexByUris(chunk)
+        }
+    }
+
+    @Transaction
+    suspend fun resetReaddedTrack(
+        trackUri: String,
+        fileName: String = "",
+        relativePath: String = ""
+    ) {
+        val canonical = canonicalTrackUri(trackUri)
+        val toReset = LinkedHashSet<String>()
+        toReset.addAll(contentUriVariants(canonical))
+        val targetPathKey = com.example.data.model.normalizeTrackPathKey(relativePath, fileName)
+        if (targetPathKey.isNotEmpty()) {
+            for (existing in getAllSongsSync()) {
+                val existingPathKey = com.example.data.model.normalizeTrackPathKey(
+                    existing.relativePath,
+                    existing.displayName
+                )
+                if (existing.isTrashed && existingPathKey == targetPathKey) {
+                    toReset.add(existing.contentUri)
+                }
+            }
+        }
+        val list = toReset.toList()
+        list.chunked(500).forEach { chunk ->
+            deleteSongsByUris(chunk)
+            deleteHiddenTracksRaw(chunk)
+            deletePlayEventsByUris(chunk)
+            deleteFavoritesByUris(chunk)
+            deletePlaylistTracksByUris(chunk)
             deleteSearchIndexByUris(chunk)
         }
     }
@@ -472,7 +736,17 @@ interface MusicDao {
     suspend fun clearSearchIndex()
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertSearchIndexEntries(entries: List<SearchIndexEntity>)
+    suspend fun insertSearchIndexEntriesRaw(entries: List<SearchIndexEntity>)
+
+    suspend fun insertSearchIndexEntries(entries: List<SearchIndexEntity>) {
+        if (entries.isEmpty()) return
+        insertSearchIndexEntriesRaw(
+            entries.map { entry ->
+                val canonical = canonicalTrackUri(entry.trackUri)
+                if (canonical == entry.trackUri) entry else entry.copy(trackUri = canonical)
+            }
+        )
+    }
 
     @Transaction
     suspend fun replaceSearchIndex(entries: List<SearchIndexEntity>) {

@@ -366,33 +366,48 @@ object NowPlayingArtworkProcessor {
 
     fun deleteForTrack(context: Context, trackUri: String) {
         if (trackUri.isBlank()) return
+        com.example.data.model.contentUriVariants(trackUri).forEach { variant ->
+            val norm = normalizeKey(variant)
+            memoryCache.remove(norm)
+            colorCache.remove(norm)
+            rawBitmapCache.remove(norm)
+            origMinDimCache.remove(norm)
+            croppedUriMemoryCache.remove(norm)
+            notifUriMemoryCache.remove(norm)
+            if (lastOpenedTrackKey == norm) {
+                lastOpenedTrackKey = null
+                lastOpenedColors = null
+            }
+            runCatching {
+                val cropped = losslessCacheFile(context, CROPPED_CACHE_FOLDER, norm)
+                if (cropped.exists()) cropped.delete()
+                val dimFile = dimSidecarFile(context, norm)
+                if (dimFile.exists()) dimFile.delete()
+            }
+            runCatching {
+                val blurred = losslessCacheFile(context, BLURRED_CACHE_FOLDER, norm)
+                if (blurred.exists()) blurred.delete()
+            }
+            runCatching {
+                val notif = artworkCacheFile(context, NOTIF_CACHE_FOLDER, norm)
+                if (notif.exists()) notif.delete()
+                val legacyNotif = losslessCacheFile(context, NOTIF_CACHE_FOLDER, norm)
+                if (legacyNotif.exists()) legacyNotif.delete()
+            }
+        }
+    }
+
+    fun getCandidateArtworkFileUris(context: Context, trackUri: String): List<String> {
+        if (trackUri.isBlank()) return emptyList()
         val norm = normalizeKey(trackUri)
-        memoryCache.remove(norm)
-        colorCache.remove(norm)
-        rawBitmapCache.remove(norm)
-        origMinDimCache.remove(norm)
-        croppedUriMemoryCache.remove(norm)
-        notifUriMemoryCache.remove(norm)
-        if (lastOpenedTrackKey == norm) {
-            lastOpenedTrackKey = null
-            lastOpenedColors = null
-        }
-        runCatching {
-            val cropped = losslessCacheFile(context, CROPPED_CACHE_FOLDER, norm)
-            if (cropped.exists()) cropped.delete()
-            val dimFile = dimSidecarFile(context, norm)
-            if (dimFile.exists()) dimFile.delete()
-        }
-        runCatching {
-            val blurred = losslessCacheFile(context, BLURRED_CACHE_FOLDER, norm)
-            if (blurred.exists()) blurred.delete()
-        }
-        runCatching {
-            val notif = artworkCacheFile(context, NOTIF_CACHE_FOLDER, norm)
-            if (notif.exists()) notif.delete()
-            val legacyNotif = losslessCacheFile(context, NOTIF_CACHE_FOLDER, norm)
-            if (legacyNotif.exists()) legacyNotif.delete()
-        }
+        val out = LinkedHashSet<String>()
+        out.add(Uri.fromFile(losslessCacheFile(context, CROPPED_CACHE_FOLDER, norm)).toString())
+        out.add(Uri.fromFile(losslessCacheFile(context, BLURRED_CACHE_FOLDER, norm)).toString())
+        val notif = artworkCacheFile(context, NOTIF_CACHE_FOLDER, norm)
+        out.add(Uri.fromFile(notif).toString())
+        out.add(deterministicNotificationCoverUri(context.packageName, norm))
+        out.add(Uri.fromFile(losslessCacheFile(context, NOTIF_CACHE_FOLDER, norm)).toString())
+        return out.toList()
     }
 
     /**
@@ -1556,7 +1571,7 @@ object NowPlayingArtworkProcessor {
         )
 
     private fun normalizeKey(key: String): String =
-        key.replace("content://media/external_primary/", "content://media/external/")
+        com.example.data.model.canonicalTrackUri(key)
 
     private fun hashKey(key: String): String {
         val md = MessageDigest.getInstance("SHA-256").digest(key.toByteArray())

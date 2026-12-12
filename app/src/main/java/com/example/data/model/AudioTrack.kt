@@ -27,7 +27,8 @@ data class AudioTrack(
     val groupId: String = contentUri,
     val bitrateKbps: Int = 0,
     val useOriginalTitle: Boolean = false,
-    val swapTitleArtist: Boolean = false
+    val swapTitleArtist: Boolean = false,
+    val displayName: String = ""
 ) {
     val formattedDuration: String = formatTrackDuration(durationMs)
     val titleInitial: String = extractInitial(title)
@@ -63,13 +64,61 @@ internal fun formatEpochMonthYear(epochSeconds: Long): String {
     return fmt.format(Date(epochSeconds * 1000L))
 }
 
+private const val EXTERNAL_PRIMARY_URI_PREFIX = "content://media/external_primary/"
+private const val EXTERNAL_URI_PREFIX = "content://media/external/"
+
 /**
- * Single canonical key for every song across MediaStore, Room (`songs`, `play_events`),
- * Media3 queue (`MediaItem.mediaId`), and all UI play-count lookups.
+ * Single canonical key for every song across MediaStore, Room (`songs`, `play_events`,
+ * `favorite_tracks`, `playlist_tracks`, `download_records`, `hidden_tracks`, `imported_tracks`,
+ * `search_index`), DataStore saved sessions, Media3 queue (`MediaItem.mediaId`), and UI lookups.
+ *
+ * Rewrites ONLY a leading `content://media/external_primary/` prefix to
+ * `content://media/external/`, leaving SD card volumes, SAF URIs, `file://` paths,
+ * empty strings, and all other URIs untouched.
  */
-fun canonicalContentUri(uri: String): String {
+fun canonicalTrackUri(uri: String): String {
     if (uri.isEmpty()) return uri
-    return uri.replace("content://media/external_primary/", "content://media/external/")
+    return if (uri.startsWith(EXTERNAL_PRIMARY_URI_PREFIX)) {
+        EXTERNAL_URI_PREFIX + uri.substring(EXTERNAL_PRIMARY_URI_PREFIX.length)
+    } else {
+        uri
+    }
+}
+
+/**
+ * Compatibility alias delegating directly to [canonicalTrackUri].
+ */
+fun canonicalContentUri(uri: String): String = canonicalTrackUri(uri)
+
+fun contentUriVariants(uri: String): List<String> {
+    if (uri.isBlank()) return emptyList()
+    val canonical = canonicalTrackUri(uri)
+    val primaryVariant = if (canonical.startsWith(EXTERNAL_URI_PREFIX)) {
+        EXTERNAL_PRIMARY_URI_PREFIX + canonical.substring(EXTERNAL_URI_PREFIX.length)
+    } else {
+        canonical
+    }
+    return buildList(3) {
+        add(canonical)
+        if (uri != canonical) add(uri)
+        if (primaryVariant != canonical && primaryVariant != uri) add(primaryVariant)
+    }
+}
+
+fun expandContentUriVariants(uris: Collection<String>): List<String> {
+    if (uris.isEmpty()) return emptyList()
+    val out = LinkedHashSet<String>(uris.size * 2)
+    for (uri in uris) {
+        out.addAll(contentUriVariants(uri))
+    }
+    return out.toList()
+}
+
+fun normalizeTrackPathKey(relativePath: String, displayName: String): String {
+    val cleanName = displayName.trim().lowercase()
+    if (cleanName.isEmpty()) return ""
+    val cleanRel = relativePath.replace('\\', '/').trim().trim('/').lowercase()
+    return "$cleanRel/$cleanName"
 }
 
 /**

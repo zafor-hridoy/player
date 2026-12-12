@@ -83,6 +83,7 @@ fun RecentlyDeletedScreen(
 ) {
     var selectedUris by remember { mutableStateOf(emptySet<String>()) }
     var pendingPermanentDeleteUris by remember { mutableStateOf<List<String>>(emptyList()) }
+    var isEmptyingAll by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         onRefresh()
@@ -169,6 +170,7 @@ fun RecentlyDeletedScreen(
                     }
                     IconButton(
                         onClick = {
+                            isEmptyingAll = false
                             pendingPermanentDeleteUris = selectedUris.toList()
                         },
                         modifier = Modifier
@@ -233,7 +235,9 @@ fun RecentlyDeletedScreen(
                         Box {
                             IconButton(
                                 onClick = { headerOverflow = true },
-                                modifier = Modifier.minimumInteractiveComponentSize()
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("recently_deleted_overflow_button")
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.MoreVert,
@@ -254,6 +258,24 @@ fun RecentlyDeletedScreen(
                                         headerOverflow = false
                                         selectedUris = trashedSongs.mapTo(HashSet()) { it.contentUri }
                                     }
+                                )
+                                DropdownMenuItem(
+                                    text = {
+                                        Text("Empty Recently deleted", style = PulseType.body, color = tokens.danger)
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.DeleteForever,
+                                            contentDescription = null,
+                                            tint = tokens.danger
+                                        )
+                                    },
+                                    onClick = {
+                                        headerOverflow = false
+                                        isEmptyingAll = true
+                                        pendingPermanentDeleteUris = trashedSongs.map { it.contentUri }
+                                    },
+                                    modifier = Modifier.testTag("empty_recently_deleted_menu_item")
                                 )
                             }
                         }
@@ -456,6 +478,7 @@ fun RecentlyDeletedScreen(
                                             },
                                             onClick = {
                                                 itemMenuExpanded = false
+                                                isEmptyingAll = false
                                                 pendingPermanentDeleteUris = listOf(song.contentUri)
                                             }
                                         )
@@ -472,19 +495,31 @@ fun RecentlyDeletedScreen(
     if (pendingPermanentDeleteUris.isNotEmpty()) {
         val targets = pendingPermanentDeleteUris
         val count = targets.size
+        val emptying = isEmptyingAll
         AlertDialog(
-            onDismissRequest = { pendingPermanentDeleteUris = emptyList() },
+            onDismissRequest = {
+                pendingPermanentDeleteUris = emptyList()
+                isEmptyingAll = false
+            },
             containerColor = tokens.menuSurface,
             title = {
                 Text(
-                    text = if (count == 1) "Delete permanently?" else "Delete $count songs permanently?",
+                    text = when {
+                        emptying -> "Empty Recently deleted?"
+                        count == 1 -> "Delete permanently?"
+                        else -> "Delete $count songs permanently?"
+                    },
                     style = PulseType.heading,
                     color = tokens.textPrimary
                 )
             },
             text = {
                 Text(
-                    text = "These audio files will be permanently removed from your device and cannot be recovered.",
+                    text = if (emptying) {
+                        "All $count ${if (count == 1) "song" else "songs"} in Recently deleted will be permanently removed from your device and cannot be recovered."
+                    } else {
+                        "These audio files will be permanently removed from your device and cannot be recovered."
+                    },
                     style = PulseType.body,
                     color = tokens.textSecondary
                 )
@@ -493,17 +528,25 @@ fun RecentlyDeletedScreen(
                 TextButton(
                     onClick = {
                         pendingPermanentDeleteUris = emptyList()
+                        isEmptyingAll = false
                         selectedUris = emptySet()
                         onPermanentDeleteSongs(targets)
                     },
                     modifier = Modifier.testTag("confirm_permanent_delete_button")
                 ) {
-                    Text("Delete permanently", style = PulseType.bodyStrong, color = tokens.danger)
+                    Text(
+                        text = if (emptying) "Empty trash" else "Delete permanently",
+                        style = PulseType.bodyStrong,
+                        color = tokens.danger
+                    )
                 }
             },
             dismissButton = {
                 TextButton(
-                    onClick = { pendingPermanentDeleteUris = emptyList() },
+                    onClick = {
+                        pendingPermanentDeleteUris = emptyList()
+                        isEmptyingAll = false
+                    },
                     modifier = Modifier.testTag("cancel_permanent_delete_button")
                 ) {
                     Text("Cancel", style = PulseType.bodyStrong, color = tokens.textSecondary)

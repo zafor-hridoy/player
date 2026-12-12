@@ -23,6 +23,7 @@ import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionToken
 import com.example.data.media.TrackAnalysisCoordinator
 import com.example.data.model.AudioTrack
+import com.example.data.model.canonicalTrackUri
 import com.example.diagnostics.AppDiagnosticsLog
 import com.example.diagnostics.DiagCategory
 import com.google.common.util.concurrent.ListenableFuture
@@ -369,7 +370,7 @@ class PlaybackController(
         val shuffle = player?.shuffleModeEnabled ?: shuffleEnabled.value
         val repeat = player?.repeatMode ?: repeatMode.value
         onSessionPersist?.invoke(
-            activeQueue.map { it.contentUri },
+            activeQueue.map { com.example.data.model.canonicalTrackUri(it.contentUri) },
             idx,
             livePos.coerceAtLeast(0L),
             activeSourceLabel,
@@ -500,11 +501,13 @@ class PlaybackController(
     private fun handlePlayerError(exo: Player, error: PlaybackException) {
         stopTicker()
         val currentIdx = exo.currentMediaItemIndex
-        val currentMediaId = exo.currentMediaItem?.mediaId
-        val failedTrack = activeQueue.firstOrNull { it.contentUri == currentMediaId }
+        val currentMediaId = exo.currentMediaItem?.mediaId?.let(::canonicalTrackUri)
+        val failedTrack = activeQueue.firstOrNull {
+            com.example.data.model.canonicalTrackUri(it.contentUri) == currentMediaId
+        }
             ?: activeQueue.getOrNull(currentIdx)
             ?: _uiState.value.currentTrack
-        val failedUri = failedTrack?.contentUri
+        val failedUri = failedTrack?.contentUri?.let(::canonicalTrackUri)
             ?: currentMediaId?.takeIf { it.isNotBlank() }
             ?: "idx:$currentIdx"
         val failedTitle = failedTrack?.displayTitle?.takeIf { it.isNotBlank() }
@@ -579,10 +582,11 @@ class PlaybackController(
             if (candidate == C.INDEX_UNSET || candidate !in 0 until count || !visited.add(candidate)) {
                 return C.INDEX_UNSET
             }
-            val candidateUri = runCatching { exo.getMediaItemAt(candidate).mediaId }.getOrNull()
+            val candidateUri = (runCatching { exo.getMediaItemAt(candidate).mediaId }.getOrNull()
                 ?.takeIf { it.isNotBlank() }
                 ?: activeQueue.getOrNull(candidate)?.contentUri
-                ?: "idx:$candidate"
+                ?: "idx:$candidate")
+                .let(::canonicalTrackUri)
             if (candidateUri !in failedUrisInErrorBurst) {
                 return candidate
             }
@@ -600,9 +604,12 @@ class PlaybackController(
             val meta = item.mediaMetadata
             val cleanTitle = meta.title?.toString()?.ifBlank { "Unknown track" } ?: "Unknown track"
             val cleanArtist = meta.artist?.toString()?.ifBlank { "Unknown artist" } ?: "Unknown artist"
+            val canonicalUri = com.example.data.model.canonicalTrackUri(
+                item.mediaId.ifBlank { item.localConfiguration?.uri?.toString().orEmpty() }
+            )
             AudioTrack(
                 id = -10_000L - idx,
-                contentUri = item.mediaId.ifBlank { item.localConfiguration?.uri?.toString().orEmpty() },
+                contentUri = canonicalUri,
                 title = cleanTitle,
                 artist = cleanArtist,
                 album = meta.albumTitle?.toString()?.ifBlank { "Single" } ?: "Single",
@@ -614,7 +621,7 @@ class PlaybackController(
                 albumArtUri = meta.extras?.getString(PlaybackService.EXTRA_FALLBACK_ART_URI)
                     ?: meta.artworkUri?.toString(),
                 dateAddedSec = 0L,
-                isFavorite = item.mediaId in lastFavoriteUris,
+                isFavorite = canonicalUri in lastFavoriteUris,
                 displayTitle = cleanTitle,
                 displayArtist = cleanArtist
             )
@@ -631,15 +638,17 @@ class PlaybackController(
         if (activeQueue.isEmpty() && exo.mediaItemCount > 0) {
             activeQueue = rebuildQueueFromPlayer(exo)
         }
-        val currentItemUri = exo.currentMediaItem?.mediaId
+        val currentItemUri = exo.currentMediaItem?.mediaId?.let(::canonicalTrackUri)
         val resolvedIndex = if (isSplicingQueue && !currentItemUri.isNullOrBlank()) {
-            activeQueue.indexOfFirst { it.contentUri == currentItemUri }
+            activeQueue.indexOfFirst { com.example.data.model.canonicalTrackUri(it.contentUri) == currentItemUri }
                 .takeIf { it >= 0 }
                 ?: exo.currentMediaItemIndex
         } else {
             exo.currentMediaItemIndex
         }
-        val track = activeQueue.firstOrNull { it.contentUri == currentItemUri }
+        val track = activeQueue.firstOrNull {
+            com.example.data.model.canonicalTrackUri(it.contentUri) == currentItemUri
+        }
             ?: activeQueue.getOrNull(resolvedIndex)
         val rawPos = exo.currentPosition.coerceAtLeast(0L)
         val pos = resolveEffectivePositionMs(rawPos)
@@ -735,11 +744,12 @@ class PlaybackController(
 
         // Guard against accidental rapid double-tap on the exact same song
         val nowElapsed = SystemClock.elapsedRealtime()
-        val tapKey = "${tappedTrack.contentUri}|$safeIndex|${tracks.size}|$resolvedLabel"
+        val tappedCanonical = com.example.data.model.canonicalTrackUri(tappedTrack.contentUri)
+        val tapKey = "$tappedCanonical|$safeIndex|${tracks.size}|$resolvedLabel"
         if (tapKey == lastPlayTapKey &&
             (nowElapsed - lastPlayTapElapsedMs) in 0L..220L &&
             _uiState.value.isPlaying &&
-            _uiState.value.currentTrack?.contentUri == tappedTrack.contentUri
+            _uiState.value.currentTrack?.contentUri?.let(::canonicalTrackUri) == tappedCanonical
         ) {
             return
         }
@@ -1181,10 +1191,27 @@ class PlaybackController(
     }
 
     fun removeTracksByUris(urisToRemove: Set<String>) {
-        if (urisToRemove.isEmpty() || activeQueue.isEmpty()) return
+        if (urisToRemove.isEmpty()) return
+        val expandedSet = com.example.data.model.expandContentUriVariants(urisToRemove).toHashSet()
+        stoppedSnapshot?.let { snap ->
+            val filteredSnap = snap.queue.filterNot {
+                it.contentUri in expandedSet || com.example.data.model.canonicalContentUri(it.contentUri) in expandedSet
+            }
+            stoppedSnapshot = if (filteredSnap.isEmpty()) {
+                null
+            } else if (filteredSnap.size != snap.queue.size) {
+                snap.copy(
+                    queue = filteredSnap.toImmutableList(),
+                    currentIndex = snap.currentIndex.coerceIn(0, filteredSnap.lastIndex)
+                )
+            } else {
+                snap
+            }
+        }
+        if (activeQueue.isEmpty()) return
         val indicesDesc = computeDescendingRemovalIndices(
-            queueUris = activeQueue.map { it.contentUri },
-            urisToRemove = urisToRemove
+            queueUris = activeQueue.map { com.example.data.model.canonicalContentUri(it.contentUri) },
+            urisToRemove = expandedSet
         )
         if (indicesDesc.isEmpty()) return
 
@@ -1466,13 +1493,18 @@ class PlaybackController(
     }
 
     fun refreshFavoriteFlag(favoriteUris: Set<String>) {
-        lastFavoriteUris = favoriteUris
-        activeQueue = activeQueue.map { it.copy(isFavorite = it.contentUri in favoriteUris) }
+        val canonicalFavs = favoriteUris.mapTo(HashSet(favoriteUris.size)) {
+            com.example.data.model.canonicalTrackUri(it)
+        }
+        lastFavoriteUris = canonicalFavs
+        activeQueue = activeQueue.map {
+            it.copy(isFavorite = com.example.data.model.canonicalTrackUri(it.contentUri) in canonicalFavs)
+        }
         _uiState.update { state ->
             state.copy(
                 queue = activeQueue.toImmutableList(),
                 currentTrack = state.currentTrack?.let { cur ->
-                    cur.copy(isFavorite = cur.contentUri in favoriteUris)
+                    cur.copy(isFavorite = com.example.data.model.canonicalTrackUri(cur.contentUri) in canonicalFavs)
                 }
             )
         }
@@ -1480,10 +1512,15 @@ class PlaybackController(
 
     fun syncTrackMetadata(tracksByUri: Map<String, AudioTrack>) {
         if (activeQueue.isEmpty() || tracksByUri.isEmpty()) return
+        val canonicalByUri = HashMap<String, AudioTrack>(tracksByUri.size)
+        tracksByUri.forEach { (k, v) ->
+            canonicalByUri[com.example.data.model.canonicalTrackUri(k)] = v
+        }
         var changed = false
         val updatedUris = HashSet<String>()
         val updatedQueue = activeQueue.map { existing ->
-            val fresh = tracksByUri[existing.contentUri]
+            val existingCanonical = com.example.data.model.canonicalTrackUri(existing.contentUri)
+            val fresh = canonicalByUri[existingCanonical]
             if (fresh != null &&
                 (fresh.displayTitle != existing.displayTitle ||
                     fresh.displayArtist != existing.displayArtist ||
@@ -1491,7 +1528,7 @@ class PlaybackController(
                     fresh.swapTitleArtist != existing.swapTitleArtist)
             ) {
                 changed = true
-                updatedUris.add(existing.contentUri)
+                updatedUris.add(existingCanonical)
                 existing.copy(
                     title = fresh.displayTitle,
                     artist = fresh.displayArtist,
@@ -1507,18 +1544,22 @@ class PlaybackController(
         if (changed) {
             activeQueue = updatedQueue
             _uiState.update { state ->
-                val curUri = state.currentTrack?.contentUri
-                val freshCur = curUri?.let { uri -> updatedQueue.firstOrNull { it.contentUri == uri } }
-                    ?: state.currentTrack
+                val curUri = state.currentTrack?.contentUri?.let(::canonicalTrackUri)
+                val freshCur = curUri?.let { uri ->
+                    updatedQueue.firstOrNull { com.example.data.model.canonicalTrackUri(it.contentUri) == uri }
+                } ?: state.currentTrack
                 state.copy(queue = updatedQueue.toImmutableList(), currentTrack = freshCur)
             }
             val exo = activePlayer()
             if (exo != null) {
-                val updatedByUri = updatedQueue.associateBy { it.contentUri }
+                val updatedByUri = updatedQueue.associateBy {
+                    com.example.data.model.canonicalTrackUri(it.contentUri)
+                }
                 for (idx in 0 until exo.mediaItemCount) {
                     val item = exo.getMediaItemAt(idx)
-                    if (item.mediaId in updatedUris) {
-                        val updatedTrack = updatedByUri[item.mediaId] ?: continue
+                    val canonicalId = com.example.data.model.canonicalTrackUri(item.mediaId)
+                    if (canonicalId in updatedUris) {
+                        val updatedTrack = updatedByUri[canonicalId] ?: continue
                         runCatching {
                             exo.replaceMediaItem(idx, queueBuilder.buildMediaItem(updatedTrack, activeSourceLabel))
                         }

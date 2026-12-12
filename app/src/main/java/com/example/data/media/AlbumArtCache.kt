@@ -75,17 +75,28 @@ object AlbumArtCache {
 
     fun deleteForTrack(context: Context, trackUri: String) {
         if (trackUri.isBlank()) return
-        val norm = normalizeKey(trackUri)
-        memoryCache.remove(norm)
-        thumbMemoryCache.remove(norm)
-        negativeCache.remove(norm)
-        runCatching {
-            existingCoverFiles(context, norm).forEach { file ->
-                if (file.exists()) file.delete()
+        com.example.data.model.contentUriVariants(trackUri).forEach { variant ->
+            val norm = normalizeKey(variant)
+            memoryCache.remove(norm)
+            thumbMemoryCache.remove(norm)
+            negativeCache.remove(norm)
+            runCatching {
+                existingCoverFiles(context, norm).forEach { file ->
+                    if (file.exists()) file.delete()
+                }
+                val thumbFile = thumbCoverFileForKey(context, norm)
+                if (thumbFile.exists()) thumbFile.delete()
             }
-            val thumbFile = thumbCoverFileForKey(context, norm)
-            if (thumbFile.exists()) thumbFile.delete()
         }
+    }
+
+    fun getCandidateCoverFileUris(context: Context, trackUri: String): List<String> {
+        if (trackUri.isBlank()) return emptyList()
+        val norm = normalizeKey(trackUri)
+        val out = LinkedHashSet<String>()
+        existingCoverFiles(context, norm).forEach { out.add(Uri.fromFile(it).toString()) }
+        out.add(Uri.fromFile(thumbCoverFileForKey(context, norm)).toString())
+        return out.toList()
     }
 
     /**
@@ -109,7 +120,7 @@ object AlbumArtCache {
     }
 
     private fun normalizeKey(key: String): String {
-        return key.replace("content://media/external_primary/", "content://media/external/")
+        return com.example.data.model.canonicalTrackUri(key)
     }
 
     fun getCachedFileUriMemoryOnly(key: String): String? {
@@ -411,6 +422,84 @@ object AlbumArtCache {
         null
     }
 
+    /**
+     * Caches already-extracted embedded cover bytes into `covers_v4` under the canonical track URI,
+     * removing any stale cached cover or small thumb for that track.
+     */
+    fun cacheEmbeddedArtworkBytes(
+        context: Context,
+        trackUri: String,
+        embeddedBytes: ByteArray?
+    ): String? {
+        if (trackUri.isBlank() || embeddedBytes == null || embeddedBytes.isEmpty()) return null
+        if (!isValidImageBytes(embeddedBytes)) return null
+        val norm = normalizeKey(trackUri)
+        return runCatching {
+            val ext = detectImageExtension(embeddedBytes)
+            val outFile = coverFileWithExtension(context, norm, ext)
+            existingCoverFiles(context, norm).forEach { existing ->
+                if (existing.name != outFile.name && existing.exists()) {
+                    existing.delete()
+                }
+            }
+            val thumbFile = thumbCoverFileForKey(context, norm)
+            if (thumbFile.exists()) thumbFile.delete()
+            thumbMemoryCache.remove(norm)
+            saveBytesAtomic(embeddedBytes, outFile)
+            negativeCache.remove(norm)
+            val uriStr = Uri.fromFile(outFile).toString()
+            memoryCache.put(norm, uriStr)
+            uriStr
+        }.getOrNull()
+    }
+
+    /**
+     * Caches cover artwork for a newly downloaded audio track.
+     * If the downloaded file already contains embedded artwork, caches THAT embedded artwork
+     * in `covers_v4` and does NOT overwrite it with a remote thumbnail. Fetches the remote
+     * thumbnail only when no embedded artwork is present.
+     */
+    suspend fun cacheDownloadCoverPreferringEmbedded(
+        context: Context,
+        trackUri: String,
+        embeddedBytes: ByteArray? = null,
+        thumbnailUrl: String? = null,
+        youtubeVideoId: String? = null,
+        remoteFetcher: (suspend (String, String) -> String?)? = null,
+        youtubeFetcher: (suspend (String, String) -> String?)? = null
+    ): String? = withContext(Dispatchers.IO) {
+        val norm = normalizeKey(trackUri)
+        val effectiveEmbedded = embeddedBytes?.takeIf { it.isNotEmpty() && isValidImageBytes(it) }
+            ?: runCatching { extractOriginalEmbeddedArtwork(context, Uri.parse(norm)) }.getOrNull()
+        if (effectiveEmbedded != null && effectiveEmbedded.isNotEmpty()) {
+            val saved = cacheEmbeddedArtworkBytes(context, norm, effectiveEmbedded)
+            if (saved != null) {
+                com.example.diagnostics.AppDiagnosticsLog.log(
+                    com.example.diagnostics.DiagCategory.DOWNLOAD,
+                    "cover cached source=embedded"
+                )
+                return@withContext saved
+            }
+        }
+
+        if (!thumbnailUrl.isNullOrBlank() && com.example.downloader.DownloadSecurity.isSafeHttpUrl(thumbnailUrl)) {
+            val saved = if (remoteFetcher != null) {
+                remoteFetcher(norm, thumbnailUrl)
+            } else {
+                cacheCoverFromUrl(context, norm, thumbnailUrl)
+            }
+            if (saved != null) return@withContext saved
+        }
+        if (!youtubeVideoId.isNullOrBlank()) {
+            return@withContext if (youtubeFetcher != null) {
+                youtubeFetcher(norm, youtubeVideoId)
+            } else {
+                cacheCoverFromYoutubeId(context, norm, youtubeVideoId)
+            }
+        }
+        null
+    }
+
     suspend fun cacheCoverFromUrl(
         context: Context,
         trackUri: String,
@@ -430,6 +519,14 @@ object AlbumArtCache {
                 val square = centerCropSquare(bmp)
                 try {
                     val file = losslessCoverFileForKey(context, norm)
+                    existingCoverFiles(context, norm).forEach { existing ->
+                        if (existing.name != file.name && existing.exists()) {
+                            existing.delete()
+                        }
+                    }
+                    val thumbFile = thumbCoverFileForKey(context, norm)
+                    if (thumbFile.exists()) thumbFile.delete()
+                    thumbMemoryCache.remove(norm)
                     saveLosslessAtomic(square, file)
                     negativeCache.remove(norm)
                     val uriStr = Uri.fromFile(file).toString()

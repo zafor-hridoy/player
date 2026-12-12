@@ -53,6 +53,7 @@ import com.example.data.local.PulseWaveDatabase
 import com.example.data.media.NowPlayingArtworkProcessor
 import com.example.data.media.ReplayGainReader
 import com.example.data.media.TrackAnalysisCoordinator
+import com.example.data.model.canonicalTrackUri
 import com.example.diagnostics.AppDiagnosticsLog
 import com.example.diagnostics.DiagCategory
 import com.example.ui.theme.AppThemeMode
@@ -262,7 +263,7 @@ class PlaybackService : MediaSessionService() {
             ): ListenableFuture<SessionResult> {
                 when (customCommand.customAction) {
                     CMD_TOGGLE_FAVORITE -> {
-                        val currentUri = exoPlayer.currentMediaItem?.mediaId
+                        val currentUri = exoPlayer.currentMediaItem?.mediaId?.let(::canonicalTrackUri)
                         if (!currentUri.isNullOrBlank()) {
                             toggleFavoriteInDb(currentUri)
                         }
@@ -322,7 +323,7 @@ class PlaybackService : MediaSessionService() {
 
         serviceScope.launch {
             musicDao.observeFavoriteUris().collect { uris ->
-                favoriteUris = uris.toSet()
+                favoriteUris = uris.mapTo(HashSet(uris.size)) { canonicalTrackUri(it) }
                 refreshFavoriteButton()
             }
         }
@@ -413,7 +414,7 @@ class PlaybackService : MediaSessionService() {
                     abortCrossfadeAndRestoreVolume()
                 }
                 artworkCoordinator.onTransition()
-                val mediaId = mediaItem?.mediaId?.let { com.example.data.model.canonicalContentUri(it) }
+                val mediaId = mediaItem?.mediaId?.let(::canonicalTrackUri)
                 TrackAnalysisCoordinator.onTrackStarted(mediaId)
                 lastMonitoredUri = mediaId
                 lastMonitoredPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
@@ -439,8 +440,8 @@ class PlaybackService : MediaSessionService() {
                 newPosition: Player.PositionInfo,
                 reason: Int
             ) {
-                val oldUri = oldPosition.mediaItem?.mediaId?.let { com.example.data.model.canonicalContentUri(it) }
-                val newUri = newPosition.mediaItem?.mediaId?.let { com.example.data.model.canonicalContentUri(it) }
+                val oldUri = oldPosition.mediaItem?.mediaId?.let(::canonicalTrackUri)
+                val newUri = newPosition.mediaItem?.mediaId?.let(::canonicalTrackUri)
                 if (oldUri != null &&
                     oldUri == newUri &&
                     reason != Player.DISCONTINUITY_REASON_SEEK
@@ -481,7 +482,7 @@ class PlaybackService : MediaSessionService() {
             }
 
             override fun onMetadata(metadata: Metadata) {
-                val trackUri = exoPlayer.currentMediaItem?.mediaId ?: return
+                val trackUri = exoPlayer.currentMediaItem?.mediaId?.let(::canonicalTrackUri) ?: return
                 for (i in 0 until metadata.length()) {
                     when (val entry = metadata.get(i)) {
                         is TextInformationFrame -> {
@@ -542,7 +543,7 @@ class PlaybackService : MediaSessionService() {
                 if (!hasUiController) {
                     val count = exoPlayer.mediaItemCount
                     val curIdx = exoPlayer.currentMediaItemIndex
-                    val failedId = exoPlayer.currentMediaItem?.mediaId ?: "idx:$curIdx"
+                    val failedId = exoPlayer.currentMediaItem?.mediaId?.let(::canonicalTrackUri) ?: "idx:$curIdx"
                     backgroundFailedUris.add(failedId)
                     backgroundErrorBurstCount++
                     val effectiveRepeat = if (exoPlayer.repeatMode == Player.REPEAT_MODE_ONE) {
@@ -564,7 +565,7 @@ class PlaybackService : MediaSessionService() {
                             if (candidate == C.INDEX_UNSET || candidate == curIdx || candidate !in 0 until count) {
                                 break
                             }
-                            val candidateId = exoPlayer.getMediaItemAt(candidate).mediaId
+                            val candidateId = canonicalTrackUri(exoPlayer.getMediaItemAt(candidate).mediaId)
                             if (candidateId !in backgroundFailedUris) {
                                 nextPlayable = candidate
                                 break
@@ -600,9 +601,7 @@ class PlaybackService : MediaSessionService() {
         if (monitorJob?.isActive == true) return
         monitorJob = serviceScope.launch {
             var lastTickElapsed = SystemClock.elapsedRealtime()
-            lastMonitoredUri = exoPlayer.currentMediaItem?.mediaId?.let {
-                com.example.data.model.canonicalContentUri(it)
-            }
+            lastMonitoredUri = exoPlayer.currentMediaItem?.mediaId?.let(::canonicalTrackUri)
             lastMonitoredPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
             lastMonitoredTickElapsedMs = lastTickElapsed
 
@@ -611,9 +610,7 @@ class PlaybackService : MediaSessionService() {
                 val deltaMs = (nowElapsed - lastTickElapsed).coerceIn(0L, 1200L)
                 lastTickElapsed = nowElapsed
 
-                val currentUri = exoPlayer.currentMediaItem?.mediaId?.let {
-                    com.example.data.model.canonicalContentUri(it)
-                }
+                val currentUri = exoPlayer.currentMediaItem?.mediaId?.let(::canonicalTrackUri)
                 val currentPos = exoPlayer.currentPosition.coerceAtLeast(0L)
 
                 if (BuildConfig.DEBUG && currentUri != null && currentUri == lastMonitoredUri && lastMonitoredTickElapsedMs > 0L) {
@@ -666,7 +663,7 @@ class PlaybackService : MediaSessionService() {
 
     private fun refreshCurrentTrackReplayGain() {
         replayGainJob?.cancel()
-        val uri = exoPlayer.currentMediaItem?.mediaId
+        val uri = exoPlayer.currentMediaItem?.mediaId?.let(::canonicalTrackUri)
         if (!evenOutVolume || uri.isNullOrBlank()) {
             currentReplayGainScale = 1.0f
             if (!isCrossfadingNow) applySteadyTargetVolume()
@@ -674,7 +671,7 @@ class PlaybackService : MediaSessionService() {
         }
         replayGainJob = serviceScope.launch {
             val scale = ReplayGainReader.getVolumeScale(this@PlaybackService, uri)
-            if (exoPlayer.currentMediaItem?.mediaId == uri) {
+            if (exoPlayer.currentMediaItem?.mediaId?.let(::canonicalTrackUri) == uri) {
                 currentReplayGainScale = scale
                 if (!isCrossfadingNow) applySteadyTargetVolume()
             }
@@ -736,11 +733,12 @@ class PlaybackService : MediaSessionService() {
         }
 
         // Pre-prepare outgoing tail player ~1200ms before crossfade boundary
+        val currentCanonicalId = canonicalTrackUri(currentItem.mediaId)
         val startPosTarget = (durationMs - fadeMs).coerceAtLeast(0L)
         if (remainingMs <= fadeMs + 1400L && remainingMs > fadeMs + 150L) {
-            if (outgoingTailPlayer == null || preppedTailTrackUri != currentItem.mediaId) {
+            if (outgoingTailPlayer == null || preppedTailTrackUri != currentCanonicalId) {
                 releaseOutgoingTailPlayer()
-                preppedTailTrackUri = currentItem.mediaId
+                preppedTailTrackUri = currentCanonicalId
                 preppedTailNextIndex = nextIndex
                 preppedTailStartPosMs = startPosTarget
                 val tail = ExoPlayer.Builder(this)
@@ -761,11 +759,11 @@ class PlaybackService : MediaSessionService() {
 
         // Trigger equal-power crossfade once inside the crossfade window
         val tail = outgoingTailPlayer
-        if (remainingMs <= fadeMs && tail != null && preppedTailTrackUri == currentItem.mediaId && preppedTailNextIndex == nextIndex) {
+        if (remainingMs <= fadeMs && tail != null && preppedTailTrackUri == currentCanonicalId && preppedTailNextIndex == nextIndex) {
             startCrossfadeOverlap(
                 tailPlayer = tail,
                 targetNextIndex = nextIndex,
-                nextUri = nextItem.mediaId,
+                nextUri = canonicalTrackUri(nextItem.mediaId),
                 fadeDurationMs = remainingMs.coerceIn(600L, fadeMs),
                 outgoingStartVol = desiredSteadyVolume()
             )
@@ -849,14 +847,15 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun toggleFavoriteInDb(trackUri: String) {
-        val currentlyFavorite = trackUri in favoriteUris
-        favoriteUris = if (currentlyFavorite) favoriteUris - trackUri else favoriteUris + trackUri
+        val canonical = canonicalTrackUri(trackUri)
+        val currentlyFavorite = canonical in favoriteUris
+        favoriteUris = if (currentlyFavorite) favoriteUris - canonical else favoriteUris + canonical
         refreshFavoriteButton()
         serviceScope.launch(Dispatchers.IO) {
             if (currentlyFavorite) {
-                musicDao.removeFavorite(trackUri)
+                musicDao.removeFavorite(canonical)
             } else {
-                musicDao.addFavorite(FavoriteTrackEntity(trackUri = trackUri))
+                musicDao.addFavorite(FavoriteTrackEntity(trackUri = canonical))
             }
         }
     }
@@ -929,7 +928,7 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun isCurrentTrackFavorite(): Boolean {
-        val uri = exoPlayer.currentMediaItem?.mediaId ?: return false
+        val uri = exoPlayer.currentMediaItem?.mediaId?.let(::canonicalTrackUri) ?: return false
         return uri in favoriteUris
     }
 
@@ -978,7 +977,7 @@ class PlaybackService : MediaSessionService() {
             triggerNotificationUpdate()
             return
         }
-        val mediaId = item.mediaId
+        val mediaId = canonicalTrackUri(item.mediaId)
         val fallbackArtUri = item.mediaMetadata.extras?.getString(EXTRA_FALLBACK_ART_URI)
         val title = item.mediaMetadata.title?.toString()?.ifBlank { "Encorde" } ?: "Encorde"
 
@@ -997,7 +996,7 @@ class PlaybackService : MediaSessionService() {
         var wasRegenerated = false
         artworkCoordinator.prepareArtwork(
             mediaId = mediaId,
-            currentMediaIdProvider = { exoPlayer.currentMediaItem?.mediaId },
+            currentMediaIdProvider = { exoPlayer.currentMediaItem?.mediaId?.let(::canonicalTrackUri) },
             loader = {
                 val (uri, regen) = NowPlayingArtworkProcessor.resolveNotificationCoverUriCheckingRegen(
                     context = this@PlaybackService,
@@ -1100,7 +1099,7 @@ class PlaybackService : MediaSessionService() {
         override fun getMediaMetadata(): MediaMetadata {
             val item = delegate.currentMediaItem ?: return MediaMetadata.EMPTY
             val itemMeta = item.mediaMetadata
-            val mediaId = item.mediaId
+            val mediaId = canonicalTrackUri(item.mediaId)
             val resolvedArt = resolvedArtworkUris.get(mediaId)
                 ?: NowPlayingArtworkProcessor.getNotificationFileProviderUriMemoryOnly(mediaId)?.let(Uri::parse)
             val liveDuration = delegate.duration.takeIf { it > 0L } ?: itemMeta.durationMs

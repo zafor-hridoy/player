@@ -24,7 +24,9 @@ data class TrashedSong(
     val artist: String,
     val durationMs: Long,
     val dateExpiresSec: Long,
-    val expiresLabel: String
+    val expiresLabel: String,
+    val relativePath: String = "",
+    val displayName: String = ""
 )
 
 /**
@@ -316,17 +318,25 @@ class AndroidDeviceDeleteGateway(
             return "Deletes in $days days"
         }
 
-        fun queryTrashedSongs(context: Context): List<TrashedSong> {
+        fun queryTrashedSongs(context: Context): List<TrashedSong> =
+            queryTrashedSongsOrNull(context).orEmpty()
+
+        fun queryTrashedSongsOrNull(context: Context): List<TrashedSong>? {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return emptyList()
             val resolver = context.applicationContext?.contentResolver ?: context.contentResolver
-            val projection = arrayOf(
+            val projection = mutableListOf(
                 MediaStore.Audio.Media._ID,
                 MediaStore.Audio.Media.TITLE,
                 MediaStore.Audio.Media.ARTIST,
                 MediaStore.Audio.Media.DISPLAY_NAME,
                 MediaStore.Audio.Media.DURATION,
                 MediaStore.Audio.Media.DATE_EXPIRES
-            )
+            ).apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    add(MediaStore.Audio.Media.RELATIVE_PATH)
+                    add(MediaStore.Audio.Media.VOLUME_NAME)
+                }
+            }.toTypedArray()
             val queryArgs = Bundle().apply {
                 putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_ONLY)
                 putString(
@@ -335,52 +345,114 @@ class AndroidDeviceDeleteGateway(
                 )
             }
             val nowSec = System.currentTimeMillis() / 1000L
-            val results = mutableListOf<TrashedSong>()
-            runCatching {
-                resolver.query(
-                    MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
-                    projection,
-                    queryArgs,
-                    null
-                )?.use { cursor ->
-                    val idCol = cursor.getColumnIndex(MediaStore.Audio.Media._ID)
-                    val titleCol = cursor.getColumnIndex(MediaStore.Audio.Media.TITLE)
-                    val artistCol = cursor.getColumnIndex(MediaStore.Audio.Media.ARTIST)
-                    val nameCol = cursor.getColumnIndex(MediaStore.Audio.Media.DISPLAY_NAME)
-                    val durCol = cursor.getColumnIndex(MediaStore.Audio.Media.DURATION)
-                    val expCol = cursor.getColumnIndex(MediaStore.Audio.Media.DATE_EXPIRES)
-                    if (idCol < 0) return@use
-
-                    while (cursor.moveToNext()) {
-                        val id = cursor.getLong(idCol)
-                        val contentUri = ContentUris.withAppendedId(
-                            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
-                            id
-                        ).toString()
-                        val displayName = if (nameCol >= 0) cursor.getString(nameCol).orEmpty() else ""
-                        val rawTitle = if (titleCol >= 0) cursor.getString(titleCol).orEmpty() else ""
-                        val rawArtist = if (artistCol >= 0) cursor.getString(artistCol).orEmpty().trim() else ""
-                        val parsed = TrackMetadataParser.parse(
-                            rawTitle = rawTitle.ifBlank { displayName.ifBlank { "Unknown track" } },
-                            rawArtist = rawArtist
-                        )
-                        val cleanedTitle = parsed.title.ifBlank { displayName.ifBlank { "Unknown track" } }
-                        val artist = parsed.artist.ifBlank { TrackMetadataParser.UNKNOWN_ARTIST }
-                        val durationMs = if (durCol >= 0) cursor.getLong(durCol).coerceAtLeast(0L) else 0L
-                        val expiresSec = if (expCol >= 0) cursor.getLong(expCol).coerceAtLeast(0L) else 0L
-                        results.add(
-                            TrashedSong(
-                                id = id,
-                                contentUri = com.example.data.model.canonicalContentUri(contentUri),
-                                title = cleanedTitle,
-                                artist = artist,
-                                durationMs = durationMs,
-                                dateExpiresSec = expiresSec,
-                                expiresLabel = formatDeletesInDays(expiresSec, nowSec)
-                            )
-                        )
+            val externalCollectionUri = MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
+            val targets = LinkedHashMap<Uri, String?>().apply {
+                put(externalCollectionUri, null)
+                val volumeNames = runCatching {
+                    MediaStore.getExternalVolumeNames(context)
+                }.getOrDefault(emptySet())
+                for (rawVol in volumeNames) {
+                    val vol = rawVol.trim()
+                    if (vol.isEmpty() ||
+                        vol.equals(MediaStore.VOLUME_EXTERNAL, ignoreCase = true) ||
+                        vol.equals(MediaStore.VOLUME_EXTERNAL_PRIMARY, ignoreCase = true)
+                    ) {
+                        continue
+                    }
+                    runCatching { MediaStore.Audio.Media.getContentUri(vol) }.getOrNull()?.let { uri ->
+                        putIfAbsent(uri, vol)
                     }
                 }
+            }
+
+            val results = mutableListOf<TrashedSong>()
+            val seenCanonicalUris = HashSet<String>()
+            var primaryQuerySucceeded = false
+            var anyQuerySucceeded = false
+
+            for ((collectionUri, fallbackVolumeName) in targets) {
+                val queryOk = runCatching {
+                    val cursor = resolver.query(
+                        collectionUri,
+                        projection,
+                        queryArgs,
+                        null
+                    ) ?: return@runCatching false
+                    cursor.use {
+                        val idCol = it.getColumnIndex(MediaStore.Audio.Media._ID)
+                        val titleCol = it.getColumnIndex(MediaStore.Audio.Media.TITLE)
+                        val artistCol = it.getColumnIndex(MediaStore.Audio.Media.ARTIST)
+                        val nameCol = it.getColumnIndex(MediaStore.Audio.Media.DISPLAY_NAME)
+                        val durCol = it.getColumnIndex(MediaStore.Audio.Media.DURATION)
+                        val expCol = it.getColumnIndex(MediaStore.Audio.Media.DATE_EXPIRES)
+                        val relCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            it.getColumnIndex(MediaStore.Audio.Media.RELATIVE_PATH)
+                        } else -1
+                        val volCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            it.getColumnIndex(MediaStore.Audio.Media.VOLUME_NAME)
+                        } else -1
+                        if (idCol < 0) return@use
+
+                        while (it.moveToNext()) {
+                            val id = it.getLong(idCol)
+                            val rowVolume = if (volCol >= 0) it.getString(volCol).orEmpty().trim() else ""
+                            val effectiveVolume = rowVolume.ifEmpty { fallbackVolumeName.orEmpty() }
+                            val baseUri = if (
+                                effectiveVolume.isNotEmpty() &&
+                                !effectiveVolume.equals(MediaStore.VOLUME_EXTERNAL, ignoreCase = true) &&
+                                !effectiveVolume.equals(MediaStore.VOLUME_EXTERNAL_PRIMARY, ignoreCase = true)
+                            ) {
+                                MediaStore.Audio.Media.getContentUri(effectiveVolume)
+                            } else {
+                                externalCollectionUri
+                            }
+                            val canonicalUri = com.example.data.model.canonicalTrackUri(
+                                ContentUris.withAppendedId(baseUri, id).toString()
+                            )
+                            if (!seenCanonicalUris.add(canonicalUri)) continue
+
+                            val displayName = if (nameCol >= 0) it.getString(nameCol).orEmpty() else ""
+                            val rawTitle = if (titleCol >= 0) it.getString(titleCol).orEmpty() else ""
+                            val rawArtist = if (artistCol >= 0) it.getString(artistCol).orEmpty().trim() else ""
+                            val relPath = if (relCol >= 0) {
+                                it.getString(relCol).orEmpty().trim().trim('/').replace('\\', '/')
+                            } else ""
+                            val parsed = TrackMetadataParser.parse(
+                                rawTitle = rawTitle.ifBlank { displayName.ifBlank { "Unknown track" } },
+                                rawArtist = rawArtist
+                            )
+                            val cleanedTitle = parsed.title.ifBlank { displayName.ifBlank { "Unknown track" } }
+                            val artist = parsed.artist.ifBlank { TrackMetadataParser.UNKNOWN_ARTIST }
+                            val durationMs = if (durCol >= 0) it.getLong(durCol).coerceAtLeast(0L) else 0L
+                            val expiresSec = if (expCol >= 0) it.getLong(expCol).coerceAtLeast(0L) else 0L
+                            results.add(
+                                TrashedSong(
+                                    id = id,
+                                    contentUri = canonicalUri,
+                                    title = cleanedTitle,
+                                    artist = artist,
+                                    durationMs = durationMs,
+                                    dateExpiresSec = expiresSec,
+                                    expiresLabel = formatDeletesInDays(expiresSec, nowSec),
+                                    relativePath = relPath,
+                                    displayName = displayName
+                                )
+                            )
+                        }
+                    }
+                    true
+                }.getOrDefault(false)
+                if (queryOk) {
+                    anyQuerySucceeded = true
+                    if (collectionUri == externalCollectionUri) {
+                        primaryQuerySucceeded = true
+                    }
+                }
+            }
+
+            if (!primaryQuerySucceeded && !anyQuerySucceeded) return null
+            if (targets.size > 1 && results.size > 1) {
+                results.sortWith(compareBy<TrashedSong> { it.dateExpiresSec }.thenBy { it.title.lowercase() })
             }
             return results
         }

@@ -591,17 +591,27 @@ object TrackBitrateCache {
     private const val NO_BITRATE = -1
 
     fun getCached(trackUri: String): Int? {
-        val v = cache.get(trackUri) ?: return null
+        if (trackUri.isBlank()) return null
+        val key = com.example.data.model.canonicalContentUri(trackUri)
+        val v = cache.get(key) ?: cache.get(trackUri) ?: return null
         return if (v == NO_BITRATE) null else v
     }
 
+    fun deleteForTrack(trackUri: String) {
+        if (trackUri.isBlank()) return
+        com.example.data.model.contentUriVariants(trackUri).forEach { variant ->
+            cache.remove(variant)
+        }
+    }
+
     suspend fun getOrLoad(context: Context, trackUri: String): Int? {
-        cache.get(trackUri)?.let { cached ->
+        val key = com.example.data.model.canonicalContentUri(trackUri)
+        cache.get(key)?.let { cached ->
             return if (cached == NO_BITRATE) null else cached
         }
         val appContext = context.applicationContext ?: context
         return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            cache.get(trackUri)?.let { cached ->
+            cache.get(key)?.let { cached ->
                 return@withContext if (cached == NO_BITRATE) null else cached
             }
             val retriever = android.media.MediaMetadataRetriever()
@@ -623,7 +633,7 @@ object TrackBitrateCache {
             } finally {
                 runCatching { retriever.release() }
             }
-            cache.put(trackUri, resolved ?: NO_BITRATE)
+            cache.put(key, resolved ?: NO_BITRATE)
             resolved
         }
     }

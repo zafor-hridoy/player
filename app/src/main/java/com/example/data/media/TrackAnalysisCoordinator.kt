@@ -290,5 +290,5 @@ object TrackAnalysisCoordinator {
     }
 
     private fun normalize(key: String): String =
-        key.replace("content://media/external_primary/", "content://media/external/")
+        com.example.data.model.canonicalTrackUri(key)
 }

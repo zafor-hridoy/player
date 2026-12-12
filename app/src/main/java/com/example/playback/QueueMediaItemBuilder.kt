@@ -39,7 +39,7 @@ class QueueMediaItemBuilder(
         track: AudioTrack,
         sourceLabel: String
     ): MediaItem {
-        val canonicalUri = com.example.data.model.canonicalContentUri(track.contentUri)
+        val canonicalUri = com.example.data.model.canonicalTrackUri(track.contentUri)
         val deterministicCoverUri = NowPlayingArtworkProcessor.deterministicNotificationCoverUri(
             packageName = packageName,
             trackKey = canonicalUri

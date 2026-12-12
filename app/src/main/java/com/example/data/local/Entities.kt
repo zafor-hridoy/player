@@ -18,7 +18,8 @@ import androidx.room.PrimaryKey
         Index(value = ["folderName"]),
         Index(value = ["lastPlayedAt"]),
         Index(value = ["playCount"]),
-        Index(value = ["dateAddedSec"])
+        Index(value = ["dateAddedSec"]),
+        Index(value = ["isTrashed"])
     ]
 )
 data class SongEntity(
@@ -41,7 +42,9 @@ data class SongEntity(
     val lastPlayedAt: Long = 0L,
     val groupId: String = "",
     val useOriginalTitle: Boolean = false,
-    val swapTitleArtist: Boolean = false
+    val swapTitleArtist: Boolean = false,
+    val isTrashed: Boolean = false,
+    val displayName: String = ""
 )
 
 @Immutable

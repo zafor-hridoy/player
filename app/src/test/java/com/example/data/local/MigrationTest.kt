@@ -1,11 +1,22 @@
 package com.example.data.local
 
+import android.content.ContentProvider
+import android.content.ContentValues
 import android.content.Context
+import android.content.pm.ProviderInfo
+import android.database.Cursor
+import android.database.MatrixCursor
+import android.net.Uri
+import android.os.Bundle
+import android.os.CancellationSignal
+import android.os.Environment
+import android.provider.MediaStore
 import androidx.room.Room
 import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
+import com.example.data.media.AndroidDeviceDeleteGateway
 import com.example.data.media.MediaStoreScanner
 import com.example.data.media.MusicRepository
 import kotlinx.coroutines.flow.first
@@ -17,6 +28,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowContentResolver
+import org.robolectric.shadows.ShadowEnvironment
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
@@ -329,6 +342,183 @@ class MigrationTest {
             assertTrue(uris[2] in remainingFavs)
         } finally {
             db.close()
+        }
+    }
+
+    @Test
+    fun `migration 9 to 10 preserves songs play counts history playlists favorites and recently deleted`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        ShadowEnvironment.setExternalStorageState(Environment.MEDIA_MOUNTED)
+        val dbName = "migration_9_10_${System.nanoTime()}.db"
+        val activeUri = "content://media/external/audio/media/910"
+        val trashedWithRowUri = "content://media/external/audio/media/911"
+        val trashedMediaOnlyUri = "content://media/external/audio/media/912"
+
+        val mediaProvider = object : ContentProvider() {
+            override fun onCreate(): Boolean = true
+
+            override fun query(
+                uri: Uri,
+                projection: Array<out String>?,
+                selection: String?,
+                selectionArgs: Array<out String>?,
+                sortOrder: String?
+            ): Cursor = query(uri, projection, null, null)
+
+            override fun query(
+                uri: Uri,
+                projection: Array<out String>?,
+                queryArgs: Bundle?,
+                cancellationSignal: CancellationSignal?
+            ): Cursor {
+                val matchTrashed = queryArgs?.getInt(
+                    MediaStore.QUERY_ARG_MATCH_TRASHED,
+                    MediaStore.MATCH_EXCLUDE
+                ) ?: MediaStore.MATCH_EXCLUDE
+
+                val cols = projection?.toList()?.toTypedArray() ?: arrayOf(
+                    MediaStore.Audio.Media._ID,
+                    MediaStore.Audio.Media.TITLE,
+                    MediaStore.Audio.Media.ARTIST,
+                    MediaStore.Audio.Media.DISPLAY_NAME,
+                    MediaStore.Audio.Media.DURATION,
+                    MediaStore.Audio.Media.DATE_EXPIRES,
+                    MediaStore.Audio.Media.RELATIVE_PATH
+                )
+                val cursor = MatrixCursor(cols)
+                fun addAudioRow(id: Long, title: String, artist: String, displayName: String, exp: Long) {
+                    val values = Array<Any?>(cols.size) { idx ->
+                        when (cols[idx]) {
+                            MediaStore.Audio.Media._ID -> id
+                            MediaStore.Audio.Media.TITLE -> title
+                            MediaStore.Audio.Media.ARTIST -> artist
+                            MediaStore.Audio.Media.DISPLAY_NAME -> displayName
+                            MediaStore.Audio.Media.DURATION -> 240_000L
+                            MediaStore.Audio.Media.DATE_EXPIRES -> exp
+                            MediaStore.Audio.Media.RELATIVE_PATH -> "Music/Encorde/"
+                            else -> null
+                        }
+                    }
+                    cursor.addRow(values)
+                }
+
+                if (matchTrashed == MediaStore.MATCH_ONLY) {
+                    addAudioRow(911L, "Deleted Before Upgrade", "Artist A", "Artist A - Deleted Before Upgrade.mp3", 1_900_000_000L)
+                    addAudioRow(912L, "Trashed Only In MediaStore", "Artist B", "Artist B - Trashed Only.mp3", 1_900_000_100L)
+                } else {
+                    addAudioRow(910L, "Kids", "MGMT", "MGMT - Kids.mp3", 0L)
+                }
+                return cursor
+            }
+
+            override fun getType(uri: Uri): String = "audio/mpeg"
+            override fun insert(uri: Uri, values: ContentValues?): Uri? = null
+            override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
+            override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = 0
+        }
+        mediaProvider.attachInfo(context, ProviderInfo().apply { authority = "media" })
+        ShadowContentResolver.registerProviderInternal("media", mediaProvider)
+
+        val v9Helper = FrameworkSQLiteOpenHelperFactory().create(
+            SupportSQLiteOpenHelper.Configuration.builder(context)
+                .name(dbName)
+                .callback(object : SupportSQLiteOpenHelper.Callback(9) {
+                    override fun onCreate(db: SupportSQLiteDatabase) {
+                        createVersion7Schema(db)
+                        PulseWaveDatabase.MIGRATION_7_8.migrate(db)
+                        PulseWaveDatabase.MIGRATION_8_9.migrate(db)
+                    }
+
+                    override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+                })
+                .build()
+        )
+        v9Helper.use { helper ->
+            val db = helper.writableDatabase
+            db.execSQL(
+                "INSERT INTO `songs` (`contentUri`, `mediaStoreId`, `rawTitle`, `rawArtist`, `displayTitle`, `displayArtist`, `album`, `folderName`, `mimeType`, `durationMs`, `sizeBytes`, `albumArtUri`, `dateAddedSec`, `relativePath`, `metadataVersion`, `playCount`, `lastPlayedAt`, `groupId`, `useOriginalTitle`, `swapTitleArtist`) " +
+                    "VALUES ('$activeUri', 910, 'Kids - MGMT.mp3', 'MGMT', 'Kids', 'MGMT', 'Oracular Spectacular', 'Encorde', 'audio/mpeg', 302000, 7400000, NULL, 1700000100, 'Music/Encorde/', 6, 12, 1700009000, 'grp_910', 0, 0)"
+            )
+            db.execSQL(
+                "INSERT INTO `songs` (`contentUri`, `mediaStoreId`, `rawTitle`, `rawArtist`, `displayTitle`, `displayArtist`, `album`, `folderName`, `mimeType`, `durationMs`, `sizeBytes`, `albumArtUri`, `dateAddedSec`, `relativePath`, `metadataVersion`, `playCount`, `lastPlayedAt`, `groupId`, `useOriginalTitle`, `swapTitleArtist`) " +
+                    "VALUES ('$trashedWithRowUri', 911, 'Deleted Before Upgrade.mp3', 'Artist A', 'Deleted Before Upgrade', 'Artist A', 'Encorde', 'Encorde', 'audio/mpeg', 240000, 5000000, NULL, 1700000050, 'Music/Encorde/', 6, 4, 1700008000, 'grp_911', 0, 0)"
+            )
+            db.execSQL("INSERT INTO `playlists` (`id`, `name`, `createdAt`) VALUES (20, 'Indie Hits', 1700000200)")
+            db.execSQL("INSERT INTO `playlist_tracks` (`id`, `playlistId`, `trackUri`, `position`, `addedAt`) VALUES (1, 20, '$activeUri', 0, 1700000300)")
+            db.execSQL("INSERT INTO `playlist_tracks` (`id`, `playlistId`, `trackUri`, `position`, `addedAt`) VALUES (2, 20, '$trashedWithRowUri', 1, 1700000350)")
+            db.execSQL("INSERT INTO `favorite_tracks` (`trackUri`, `addedAt`) VALUES ('$activeUri', 1700000400)")
+            db.execSQL("INSERT INTO `favorite_tracks` (`trackUri`, `addedAt`) VALUES ('$trashedWithRowUri', 1700000450)")
+            db.execSQL("INSERT INTO `play_events` (`id`, `songId`, `playedAt`, `listenedMs`, `source`) VALUES (1, '$activeUri', 1700009000, 290000, 'Songs')")
+            db.execSQL("INSERT INTO `play_events` (`id`, `songId`, `playedAt`, `listenedMs`, `source`) VALUES (2, '$trashedWithRowUri', 1700008000, 180000, 'Songs')")
+        }
+
+        val roomDb = Room.databaseBuilder(context, PulseWaveDatabase::class.java, dbName)
+            .addMigrations(*PulseWaveDatabase.ALL_MIGRATIONS)
+            .allowMainThreadQueries()
+            .build()
+
+        try {
+            val dao = roomDb.musicDao()
+            val allSongsAfterMigration = dao.getAllSongsSync().associateBy { it.contentUri }
+            assertEquals(2, allSongsAfterMigration.size)
+            assertEquals(12, allSongsAfterMigration.getValue(activeUri).playCount)
+            assertEquals(1700009000L, allSongsAfterMigration.getValue(activeUri).lastPlayedAt)
+            assertFalse(allSongsAfterMigration.getValue(activeUri).isTrashed)
+            assertEquals("", allSongsAfterMigration.getValue(activeUri).displayName)
+
+            assertEquals(4, allSongsAfterMigration.getValue(trashedWithRowUri).playCount)
+            assertEquals(1700008000L, allSongsAfterMigration.getValue(trashedWithRowUri).lastPlayedAt)
+            assertFalse(allSongsAfterMigration.getValue(trashedWithRowUri).isTrashed)
+
+            val playlists = dao.observePlaylists().first()
+            assertEquals(listOf("Indie Hits"), playlists.map { it.name })
+            val playlistTracks = dao.getPlaylistTracksSync(20L)
+            assertEquals(listOf(activeUri, trashedWithRowUri), playlistTracks.map { it.trackUri })
+            assertEquals(setOf(activeUri, trashedWithRowUri), dao.observeFavoriteUris().first().toSet())
+            val historyAfterMigration = dao.observeVisiblePlayEvents().first()
+            assertEquals(setOf(activeUri, trashedWithRowUri), historyAfterMigration.map { it.songId }.toSet())
+
+            // Songs in Recently deleted before upgrade still appear in Recently deleted after migration
+            val trashedAfterMigration = AndroidDeviceDeleteGateway.queryTrashedSongs(context)
+            assertEquals(
+                setOf(trashedWithRowUri, trashedMediaOnlyUri),
+                trashedAfterMigration.map { it.contentUri }.toSet()
+            )
+
+            // Immediately after migration (before the first post-migration scan), repair must skip safely
+            val repo = MusicRepository(dao, MediaStoreScanner(context))
+            val removedBeforeFirstScan = repo.repairOrphanedLibraryData(
+                context = context,
+                hasAudioPermission = true
+            )
+            assertEquals(0, removedBeforeFirstScan)
+            assertEquals(2, dao.getAllSongsSync().size)
+
+            // Once the first post-migration scan completes, repair marks pre-upgrade trashed row
+            // isTrashed=true without removing it or stats
+            val removed = repo.repairOrphanedLibraryData(
+                context = context,
+                hasAudioPermission = true,
+                hasCompletedPostMigrationScan = true
+            )
+            assertEquals(0, removed)
+
+            val trashedAfterRepair = AndroidDeviceDeleteGateway.queryTrashedSongs(context)
+            assertEquals(
+                setOf(trashedWithRowUri, trashedMediaOnlyUri),
+                trashedAfterRepair.map { it.contentUri }.toSet()
+            )
+            val songsAfterRepair = dao.getAllSongsSync().associateBy { it.contentUri }
+            assertFalse(songsAfterRepair.getValue(activeUri).isTrashed)
+            assertTrue(songsAfterRepair.getValue(trashedWithRowUri).isTrashed)
+            assertEquals(12, songsAfterRepair.getValue(activeUri).playCount)
+            assertEquals(4, songsAfterRepair.getValue(trashedWithRowUri).playCount)
+            assertEquals(listOf(activeUri, trashedWithRowUri), dao.getPlaylistTracksSync(20L).map { it.trackUri })
+            assertEquals(setOf(activeUri, trashedWithRowUri), dao.getAllFavoriteUrisSync().toSet())
+            assertEquals(listOf(activeUri), dao.observeActiveSongs().first().map { it.contentUri })
+        } finally {
+            roomDb.close()
+            context.deleteDatabase(dbName)
         }
     }
 }

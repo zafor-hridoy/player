@@ -341,11 +341,24 @@ object AudioFftSpectrumBeatAnalyzer {
 
     fun deleteForTrack(context: Context, trackUriOrId: String, songId: String? = null) {
         if (trackUriOrId.isBlank()) return
-        val norm = normalizeKey(trackUriOrId)
-        memoryCache.remove(norm)
-        inFlight.remove(norm)?.cancel()
+        com.example.data.model.contentUriVariants(trackUriOrId).forEach { variant ->
+            val norm = normalizeKey(variant)
+            memoryCache.remove(norm)
+            inFlight.remove(norm)?.cancel()
+        }
+        if (!songId.isNullOrBlank()) {
+            val normId = normalizeKey(songId)
+            memoryCache.remove(normId)
+            inFlight.remove(normId)?.cancel()
+        }
         val ids = buildSet {
-            add(resolveSongCacheFileKey(trackUriOrId))
+            com.example.data.model.contentUriVariants(trackUriOrId).forEach { variant ->
+                add(resolveSongCacheFileKey(variant))
+            }
+            val trailingId = trackUriOrId.trim().substringAfterLast('/')
+            if (trailingId.isNotBlank() && trailingId.all { it.isDigit() }) {
+                add(trailingId)
+            }
             if (!songId.isNullOrBlank()) add(resolveSongCacheFileKey(songId))
         }
         for (id in ids) {
@@ -1412,5 +1425,5 @@ object AudioFftSpectrumBeatAnalyzer {
     }
 
     private fun normalizeKey(key: String): String =
-        key.replace("content://media/external_primary/", "content://media/external/")
+        com.example.data.model.canonicalTrackUri(key)
 }

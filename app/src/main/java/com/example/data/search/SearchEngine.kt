@@ -216,13 +216,15 @@ object SearchEngine {
         val playlistsByTrackUri = HashMap<String, MutableList<String>>()
         for (playlist in playlists) {
             for (track in playlist.tracks) {
-                playlistsByTrackUri.getOrPut(track.contentUri) { mutableListOf() }.add(playlist.name)
+                val canonical = com.example.data.model.canonicalTrackUri(track.contentUri)
+                playlistsByTrackUri.getOrPut(canonical) { mutableListOf() }.add(playlist.name)
             }
         }
         return tracks.map { track ->
-            val playlistNames = playlistsByTrackUri[track.contentUri]?.joinToString(" ").orEmpty()
+            val canonical = com.example.data.model.canonicalTrackUri(track.contentUri)
+            val playlistNames = playlistsByTrackUri[canonical]?.joinToString(" ").orEmpty()
             SearchIndexEntity(
-                trackUri = track.contentUri,
+                trackUri = canonical,
                 displayTitle = track.displayTitle,
                 displayArtist = track.displayArtist,
                 album = track.album,
@@ -244,16 +246,18 @@ object SearchEngine {
         val playlistsByTrackUri = HashMap<String, MutableList<String>>()
         for (playlist in playlists) {
             for (track in playlist.tracks) {
-                playlistsByTrackUri.getOrPut(track.contentUri) { mutableListOf() }.add(playlist.name)
+                val canonical = com.example.data.model.canonicalTrackUri(track.contentUri)
+                playlistsByTrackUri.getOrPut(canonical) { mutableListOf() }.add(playlist.name)
             }
         }
         return tracks.map { track ->
+            val canonical = com.example.data.model.canonicalTrackUri(track.contentUri)
             val nTitle = normalizeSearchText(track.displayTitle)
             val nArtist = normalizeSearchText(track.displayArtist)
             val nAlbum = normalizeSearchText(track.album)
             val nFolder = normalizeSearchText(track.folderName)
             val nPlaylists = normalizeSearchText(
-                playlistsByTrackUri[track.contentUri]?.joinToString(" ").orEmpty()
+                playlistsByTrackUri[canonical]?.joinToString(" ").orEmpty()
             )
             PreNormalizedSong(
                 track = track,
@@ -450,8 +454,11 @@ object SearchEngine {
             }
         }
 
-        if (best > 0 && ftsMatchedUris != null && song.track.contentUri in ftsMatchedUris) {
-            best += 25
+        if (best > 0 && ftsMatchedUris != null) {
+            val canonical = com.example.data.model.canonicalTrackUri(song.track.contentUri)
+            if (canonical in ftsMatchedUris || song.track.contentUri in ftsMatchedUris) {
+                best += 25
+            }
         }
         return best
     }
